@@ -1,0 +1,74 @@
+FORMAT dicom
+
+%filter whitelist
+
+LABEL Standard Clinical CT
+  contains Modality CT
+  + empty BurnedInAnnotation
+
+LABEL Clean NIfTI
+  contains Modality MR
+
+%filter graylist
+
+LABEL Secondary Reconstructions
+  contains ImageType SECONDARY
+  + contains Modality CT
+
+%filter blacklist
+
+LABEL Burned-in Text
+  contains ImageType SAVE
+  + contains BurnedInAnnotation YES
+
+LABEL Missing Required Tags
+  missing ImageType || empty ImageType
+
+%header
+
+# Patient identifiers
+BLANK PatientName
+BLANK PatientID
+BLANK PatientBirthTime
+BLANK OtherPatientIDs
+BLANK OtherPatientNames
+BLANK IssuerofPatientID
+
+# Physician identifiers
+BLANK ReferringPhysicianName
+BLANK ReferringPhysicianAddress
+BLANK ReferringPhysicianTelephoneNumbers
+BLANK PerformingPhysicianName
+BLANK OperatorsName
+BLANK NameofPhysiciansReadingStudy
+
+# Institution identifiers
+BLANK InstitutionName
+BLANK InstitutionAddress
+BLANK InstitutionalDepartmentName
+
+# Dates - scrub to year only
+REPLACE PatientBirthDate func:set_year
+REPLACE StudyDate func:set_year
+REPLACE SeriesDate func:set_year
+REPLACE AcquisitionDate func:set_year
+REPLACE ContentDate func:set_year
+
+# UIDs and identifiers
+BLANK AccessionNumber
+BLANK StudyID
+BLANK InstanceCreationDate
+BLANK InstanceCreatorUID
+BLANK AcquisitionUID
+
+# Additional fields
+BLANK AdmittingDiagnosesDescription
+BLANK PatientComments
+BLANK RequestedProcedureComments
+BLANK IdentifyingComments
+
+# Remove private tags (odd group numbers)
+REMOVE contains:^.{3}[13579].{4}$
+
+# Remove overlay markers
+REMOVE contains:^60.{2}[34]000$

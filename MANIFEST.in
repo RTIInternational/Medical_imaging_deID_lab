@@ -1,0 +1,4 @@
+include README.md
+include LICENSE
+recursive-include recipes *.dicom
+recursive-include examples *.py *.json

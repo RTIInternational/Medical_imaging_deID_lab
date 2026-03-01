@@ -1,0 +1,234 @@
+"""Recipe parser for pydicom-style de-identification recipes."""
+import re
+from typing import List, Dict, Tuple, Optional
+from deid_lab.types import (
+    Recipe,
+    Rule,
+    FilterType,
+    HeaderAction,
+    ActionType,
+    RegexRemoval,
+    PredicateComparison,
+    Coordinate,
+    FillColor,
+)
+
+
+class RecipeParser:
+    """Parser for pydicom de-identification recipe format."""
+
+    def __init__(self):
+        self.current_filter_type: Optional[FilterType] = None
+
+    def parse(self, recipe_path: str) -> Recipe:
+        """Parse a recipe file and return a Recipe object."""
+        with open(recipe_path, "r", encoding="utf-8") as f:
+            content = f.read()
+
+        recipe = Recipe()
+
+        # Split into sections
+        sections = self._split_sections(content)
+
+        for section_type, lines in sections:
+            if section_type == "filter":
+                self._parse_filter_section(lines, recipe)
+            elif section_type == "header":
+                self._parse_header_section(lines, recipe)
+
+        return recipe
+
+    def _split_sections(self, content: str) -> List[Tuple[str, List[str]]]:
+        """Split content into filter and header sections."""
+        sections = []
+        current_section = None
+        current_lines = []
+
+        for line in content.split("\n"):
+            stripped = line.strip()
+
+            # Check for section markers
+            if stripped.startswith("%filter"):
+                if current_section and current_lines:
+                    sections.append((current_section, current_lines))
+                current_section = "filter"
+                current_lines = []
+                # Extract filter type from the line
+                parts = stripped.split()
+                if len(parts) > 1:
+                    filter_type = parts[1].lower()
+                    self.current_filter_type = FilterType[filter_type.upper()]
+            elif stripped.startswith("%header"):
+                if current_section and current_lines:
+                    sections.append((current_section, current_lines))
+                current_section = "header"
+                current_lines = []
+            elif stripped and not stripped.startswith("#"):
+                # Skip comments and empty lines
+                current_lines.append(line)
+
+        if current_section and current_lines:
+            sections.append((current_section, current_lines))
+
+        return sections
+
+    def _parse_filter_section(self, lines: List[str], recipe: Recipe):
+        """Parse a filter section (whitelist/graylist/blacklist)."""
+        current_label = None
+        predicates = []
+        pixel_coordinates = []
+        fill_color = FillColor.BLACK
+
+        for line in lines:
+            stripped = line.strip()
+
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            if stripped.startswith("LABEL"):
+                # Save previous rule if any
+                if current_label and self.current_filter_type:
+                    rule = Rule(
+                        label=current_label,
+                        filter_type=self.current_filter_type,
+                        predicates=predicates,
+                        pixel_redaction=pixel_coordinates,
+                        fill_color=fill_color,
+                    )
+                    recipe.rules.append(rule)
+
+                # Extract label (everything after LABEL until # or end)
+                match = re.match(r"LABEL\s+(.+?)(?:\s*#.*)?$", stripped)
+                if match:
+                    current_label = match.group(1).strip()
+                predicates = []
+                pixel_coordinates = []
+                fill_color = FillColor.BLACK
+
+            elif stripped.startswith("contains"):
+                comp = self._parse_predicate(stripped)
+                if comp:
+                    predicates.append([comp])
+
+            elif stripped.startswith("missing"):
+                comp = self._parse_predicate(stripped)
+                if comp:
+                    predicates.append([comp])
+
+            elif stripped.startswith("empty"):
+                comp = self._parse_predicate(stripped)
+                if comp:
+                    predicates.append([comp])
+
+            elif stripped.startswith("equals"):
+                comp = self._parse_predicate(stripped)
+                if comp:
+                    predicates.append([comp])
+
+            elif stripped.startswith("+"):
+                # Continuation of previous predicate (AND logic)
+                rest = stripped[1:].strip()
+                comp = self._parse_predicate(rest)
+                if comp and predicates:
+                    predicates[-1].append(comp)
+
+            elif stripped.startswith("||"):
+                # OR logic - not currently used in simple parsing, but noted
+                pass
+
+            elif "coordinates" in stripped.lower():
+                coords = self._parse_coordinates(stripped)
+                if coords:
+                    pixel_coordinates.append(coords)
+
+        # Save final rule
+        if current_label and self.current_filter_type:
+            rule = Rule(
+                label=current_label,
+                filter_type=self.current_filter_type,
+                predicates=predicates,
+                pixel_redaction=pixel_coordinates,
+                fill_color=fill_color,
+            )
+            recipe.rules.append(rule)
+
+    def _parse_header_section(self, lines: List[str], recipe: Recipe):
+        """Parse a header section with de-identification actions."""
+        for line in lines:
+            stripped = line.strip()
+
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            # BLANK tag_name
+            if stripped.startswith("BLANK"):
+                parts = stripped.split()
+                if len(parts) > 1:
+                    tag_name = parts[1]
+                    action = HeaderAction(
+                        tag_name=tag_name, action_type=ActionType.BLANK
+                    )
+                    recipe.header_actions.append(action)
+
+            # REPLACE tag_name function
+            elif stripped.startswith("REPLACE"):
+                parts = stripped.split()
+                if len(parts) >= 3:
+                    tag_name = parts[1]
+                    value = parts[2]
+                    action = HeaderAction(
+                        tag_name=tag_name, action_type=ActionType.REPLACE, value=value
+                    )
+                    recipe.header_actions.append(action)
+
+            # REMOVE pattern_type:pattern
+            elif stripped.startswith("REMOVE"):
+                match = re.search(r"REMOVE\s+contains:(.+)", stripped)
+                if match:
+                    pattern = match.group(1).strip()
+                    removal = RegexRemoval(pattern=pattern)
+                    recipe.regex_removals.append(removal)
+
+    def _parse_predicate(self, line: str) -> Optional[PredicateComparison]:
+        """Parse a single predicate line."""
+        stripped = line.strip()
+
+        # missing tag || empty tag
+        if stripped.startswith("missing"):
+            match = re.match(r"missing\s+(\w+)\s*(?:\|\|\s*empty\s+\w+)?", stripped)
+            if match:
+                return PredicateComparison(operator="missing", tag_name=match.group(1))
+
+        # empty tag
+        if stripped.startswith("empty"):
+            match = re.match(r"empty\s+(\w+)", stripped)
+            if match:
+                return PredicateComparison(operator="empty", tag_name=match.group(1))
+
+        # equals tag value
+        if stripped.startswith("equals"):
+            match = re.match(r"equals\s+(\w+)\s+(\S+)", stripped)
+            if match:
+                return PredicateComparison(
+                    operator="equals", tag_name=match.group(1), value=match.group(2)
+                )
+
+        # contains tag value
+        if stripped.startswith("contains"):
+            match = re.match(r"contains\s+(\w+)\s+(.+)", stripped)
+            if match:
+                value = match.group(2).strip()
+                return PredicateComparison(
+                    operator="contains", tag_name=match.group(1), value=value
+                )
+
+        return None
+
+    def _parse_coordinates(self, line: str) -> Optional[Coordinate]:
+        """Parse coordinate line (x, y, width, height)."""
+        # Match both 'coordinates' and 'ctpcoordinates'
+        match = re.search(r"(?:ctp)?coordinates\s+(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)", line)
+        if match:
+            x, y, w, h = map(int, match.groups())
+            return Coordinate(x=x, y=y, width=w, height=h)
+        return None

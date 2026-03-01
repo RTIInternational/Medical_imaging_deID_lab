@@ -1,0 +1,761 @@
+"""DICOM file processing and de-identification."""
+import logging
+import os
+import re
+from typing import List, Optional, Tuple
+from datetime import datetime
+import pydicom
+from pydicom.dataset import Dataset, FileDataset
+from pydicom.uid import generate_uid
+from pydicom.pixel_data_handlers.util import convert_color_space
+import numpy as np
+import cv2
+
+from deid_lab.types import (
+    Recipe,
+    HeaderAction,
+    ActionType,
+    FileAuditLog,
+    Coordinate,
+    FillColor,
+)
+from deid_lab.recipe.engine import RuleEngine
+from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
+
+logger = logging.getLogger(__name__)
+
+
+def apply_windowing(pixel_array: np.ndarray, window_center, window_width) -> np.ndarray:
+    """Apply windowing to pixel array.
+    
+    Args:
+        pixel_array: Input pixel array
+        window_center: Window center value or array of values
+        window_width: Window width value or array of values
+    
+    Returns:
+        Windowed pixel array
+    """
+    # Handle MultiValue or array of values - use first value
+    if hasattr(window_center, '__iter__') and not isinstance(window_center, str):
+        window_center = float(window_center[0])
+    else:
+        window_center = float(window_center)
+    
+    if hasattr(window_width, '__iter__') and not isinstance(window_width, str):
+        window_width = float(window_width[0])
+    else:
+        window_width = float(window_width)
+    
+    lower = window_center - window_width / 2
+    upper = window_center + window_width / 2
+    return np.clip(pixel_array, lower, upper)
+
+
+def monochrome_to_rgb(ds: Dataset, pixel_array: np.ndarray) -> np.ndarray:
+    """Convert monochrome image to RGB with proper normalization.
+    
+    Args:
+        ds: DICOM dataset containing metadata
+        pixel_array: Monochrome pixel array
+    
+    Returns:
+        RGB pixel array (uint8)
+    """
+    # Apply RescaleSlope and RescaleIntercept if present
+    if 'RescaleSlope' in ds and 'RescaleIntercept' in ds:
+        pixel_array = pixel_array * ds.RescaleSlope + ds.RescaleIntercept
+    
+    # Apply windowing if present
+    if 'WindowCenter' in ds and 'WindowWidth' in ds:
+        pixel_array = apply_windowing(pixel_array, ds.WindowCenter, ds.WindowWidth)
+    
+    # Normalize to 0-255
+    min_val = np.min(pixel_array)
+    max_val = np.max(pixel_array)
+    if max_val > min_val:
+        pixel_array = (pixel_array - min_val) / (max_val - min_val) * 255
+    else:
+        pixel_array = np.zeros_like(pixel_array, dtype=np.float32)
+    
+    # Convert to uint8 and stack to RGB
+    return np.stack((pixel_array.astype(np.uint8),) * 3, axis=-1)
+
+
+class DICOMProcessor:
+    """Process and de-identify DICOM files."""
+
+    def __init__(
+        self,
+        recipe: Recipe,
+        enable_ocr: bool = True,
+        use_gpu: bool = False,
+        compression: Optional[str] = None,
+        lookup_table: Optional[str] = None,
+        mark_pii_mode: bool = False,
+        custom_pii_patterns: Optional[str] = None,
+    ):
+        """
+        Initialize DICOM processor.
+
+        Args:
+            recipe: De-identification recipe
+            mark_pii_mode: If True, draw boxes around PII instead of redacting
+            enable_ocr: Enable OCR-based pixel redaction
+            use_gpu: Use GPU for OCR (not recommended for large batches)
+            compression: Compression method ('none', 'jpeg', 'jpeg2000', 'rle')
+            lookup_table: Path to lookup table TSV file for PatientID/PatientName replacement
+            custom_pii_patterns: Path to JSON file of custom regex PII patterns
+        """
+        self.recipe = recipe
+        self.rule_engine = RuleEngine()
+        self.enable_ocr = enable_ocr
+        self.mark_pii_mode = mark_pii_mode
+        self.compression = (compression or "none").lower()
+        self._validate_compression_method()
+        
+        # Load lookup table if provided
+        self.lookup_table_dict = {}
+        if lookup_table:
+            self._load_lookup_table(lookup_table)
+
+        if enable_ocr:
+            logger.warning("✓ Initializing PII detector...")
+            self.pii_detector = PIIDetector(custom_patterns_path=custom_pii_patterns)
+            logger.warning(
+                f"✓ PII detector initialized (GLiNER enabled: {self.pii_detector.use_gliner})"
+            )
+            logger.warning("✓ Initializing OCR engine...")
+            self.ocr_engine = OCREngine(use_gpu=use_gpu)
+            logger.warning("✓ OCR engine initialized")
+        else:
+            self.ocr_engine = None
+            self.pii_detector = None
+
+    def _validate_compression_method(self):
+        """Validate that the requested compression method is supported."""
+        valid_methods = {"none", "jpeg", "jpeg2000", "rle"}
+        if self.compression not in valid_methods:
+            raise ValueError(
+                f"Invalid compression method '{self.compression}'. "
+                f"Must be one of: {', '.join(sorted(valid_methods))}"
+            )
+    
+    def _load_lookup_table(self, lookup_table_path: str):
+        """Load lookup table from TSV file.
+        
+        Args:
+            lookup_table_path: Path to TSV file with PatientID and LookupID columns
+        """
+        try:
+            with open(lookup_table_path, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
+            
+            # Skip header line
+            if len(lines) < 2:
+                logger.warning(f"Lookup table {lookup_table_path} is empty or has no data rows")
+                return
+            
+            for line in lines[1:]:  # Skip header
+                line = line.strip()
+                if not line:
+                    continue
+                    
+                parts = line.split('\t')
+                if len(parts) >= 2:
+                    patient_id = parts[0].strip()
+                    lookup_id = parts[1].strip()
+                    self.lookup_table_dict[patient_id] = lookup_id
+            
+            logger.warning(f"✓ Loaded {len(self.lookup_table_dict)} entries from lookup table")
+            
+        except Exception as e:
+            logger.error(f"Error loading lookup table {lookup_table_path}: {e}")
+            raise
+
+    def process_file(self, input_path: str, output_path: str) -> FileAuditLog:
+        """
+        De-identify a DICOM file.
+
+        Args:
+            input_path: Path to input DICOM file
+            output_path: Path to output de-identified DICOM file
+
+        Returns:
+            Audit log for the file
+        """
+        start_time = datetime.now()
+        audit = FileAuditLog(
+            file_path=input_path,
+            file_type="dicom",
+            input_hash=self._compute_file_hash(input_path),
+        )
+
+        try:
+            # Read DICOM
+            dcm = pydicom.dcmread(input_path)
+
+            # Apply header de-identification
+            self._apply_header_actions(dcm, audit)
+
+            # Apply pixel redaction if needed
+            pixel_modified = False
+            if self.enable_ocr and self._has_pixel_data(dcm):
+                pixel_modified = self._apply_pixel_redaction(dcm, audit, input_path)
+
+            # Always decompress before applying new compression
+            # This is needed even if no pixels were modified, because we might be
+            # recompressing with a different compression method
+            if self.compression != "none" and self._has_pixel_data(dcm):
+                self._decompress_if_needed(dcm)
+
+            # Apply compression if requested
+            if self.compression != "none":
+                self._apply_compression(dcm)
+
+            # Save de-identified DICOM
+            dcm.save_as(output_path, write_like_original=False)
+            audit.output_hash = self._compute_file_hash(output_path)
+            audit.success = True
+
+        except Exception as e:
+            logger.error(f"Error processing {input_path}: {e}")
+            audit.errors.append(str(e))
+            audit.success = False
+
+        audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
+        return audit
+
+    def _apply_header_actions(self, dcm: Dataset, audit: FileAuditLog):
+        """Apply header de-identification actions."""
+        # Apply lookup table replacement for PatientID and PatientName
+        if self.lookup_table_dict:
+            try:
+                # Get current PatientID
+                current_patient_id = getattr(dcm, 'PatientID', None)
+                
+                if current_patient_id:
+                    # Convert to string and strip whitespace
+                    current_patient_id_str = str(current_patient_id).strip()
+                    
+                    # Look up the replacement ID
+                    if current_patient_id_str in self.lookup_table_dict:
+                        lookup_id = self.lookup_table_dict[current_patient_id_str]
+                        
+                        # Replace both PatientID and PatientName with the lookup ID
+                        dcm.PatientID = lookup_id
+                        dcm.PatientName = lookup_id
+                        
+                        audit.tags_replaced['PatientID'] = lookup_id
+                        audit.tags_replaced['PatientName'] = lookup_id
+                        
+                        logger.info(f"Replaced PatientID '{current_patient_id_str}' with '{lookup_id}'")
+                    else:
+                        logger.warning(f"PatientID '{current_patient_id_str}' not found in lookup table")
+                else:
+                    logger.warning("No PatientID found in DICOM file")
+                    
+            except Exception as e:
+                logger.warning(f"Error applying lookup table replacement: {e}")
+        
+        # Apply BLANK and REPLACE actions
+        for action in self.recipe.header_actions:
+            try:
+                if not hasattr(dcm, action.tag_name):
+                    continue
+
+                if action.action_type == ActionType.BLANK:
+                    setattr(dcm, action.tag_name, None)
+                    audit.tags_blanked.append(action.tag_name)
+
+                elif action.action_type == ActionType.REPLACE:
+                    if action.value == "func:set_year":
+                        # Scrub date to year only
+                        current_value = getattr(dcm, action.tag_name, None)
+                        if current_value:
+                            scrubbed = self._scrub_date_to_year(current_value)
+                            setattr(dcm, action.tag_name, scrubbed)
+                            audit.tags_replaced[action.tag_name] = scrubbed
+
+            except Exception as e:
+                logger.warning(f"Error applying action to {action.tag_name}: {e}")
+
+        # Apply REMOVE (regex-based tag removal)
+        for removal in self.recipe.regex_removals:
+            try:
+                pattern = removal.pattern
+                # Remove tags matching regex
+                tags_to_remove = []
+                for tag in dcm.keys():
+                    tag_str = str(tag)  # e.g., '(0050, 0010)'
+                    # Convert tag to hex string format
+                    tag_hex = f"{tag.group:04x}{tag.elem:04x}"
+                    if re.match(pattern, tag_hex):
+                        tags_to_remove.append(tag)
+
+                for tag in tags_to_remove:
+                    del dcm[tag]
+                    audit.tags_removed.append(str(tag))
+
+            except Exception as e:
+                logger.warning(f"Error applying regex removal '{removal.pattern}': {e}")
+
+    def _apply_pixel_redaction(self, dcm: Dataset, audit: FileAuditLog, input_path: str) -> bool:
+        """Apply pixel-level redaction using OCR and PII detection.
+        
+        Supports two modes:
+        - Redaction mode (default): Fill detected PII regions with a fill value
+        - Marking mode: Draw boxes around detected PII and collect data for spreadsheet
+        
+        Returns:
+            True if pixel data was modified, False otherwise
+        """
+        if not self.ocr_engine or not self.pii_detector:
+            return False
+
+        debug_ocr = os.path.basename(input_path).lower() == "0_original.dcm"
+
+        try:
+            # Extract pixel data
+            original_array = dcm.pixel_array
+            if original_array is None or original_array.size == 0:
+                return False
+
+            # Ensure OCR gets a 2D image or 3-channel image
+            if original_array.ndim > 3:
+                return False
+
+            ocr_array = original_array
+            redaction_target = original_array
+            frame_index = 0
+            if original_array.ndim == 3 and original_array.shape[-1] not in (3, 4):
+                # Likely multi-frame grayscale; use the first frame for OCR/redaction
+                ocr_array = original_array[0]
+                redaction_target = original_array[0]
+                frame_index = 0
+
+            # Normalize to 8-bit for OCR only
+            ocr_input = ocr_array
+            if ocr_input.dtype != np.uint8:
+                ocr_input = self._normalize_to_uint8(ocr_input)
+
+            # Extract text boxes
+            text_boxes = self.ocr_engine.extract_text_boxes(ocr_input)
+            if debug_ocr:
+                logger.warning(
+                    "OCR debug for %s: %d text boxes detected",
+                    input_path,
+                    len(text_boxes),
+                )
+            if not text_boxes:
+                return False
+
+            if self.mark_pii_mode:
+                # Marking mode: Draw boxes around PII
+                try:
+                    marked_array, detected_pii = PixelRedactor.draw_boxes_on_pii(
+                        redaction_target, text_boxes, self.pii_detector
+                    )
+                    
+                    # Collect PII information for export
+                    audit.detected_pii = [
+                        {
+                            "text": box.text,
+                            "pii_type": box.pii_type,
+                            "frame": frame_index,
+                            "x": box.x,
+                            "y": box.y,
+                            "width": box.width,
+                            "height": box.height,
+                        }
+                        for box in detected_pii
+                    ]
+                    
+                    if debug_ocr:
+                        for box in detected_pii:
+                            logger.warning(
+                                "OCR box: text='%s' x=%d y=%d w=%d h=%d pii=%s",
+                                box.text,
+                                box.x,
+                                box.y,
+                                box.width,
+                                box.height,
+                                box.pii_type,
+                            )
+                        logger.warning(
+                            "OCR debug for %s: %d boxes marked",
+                            input_path,
+                            len(detected_pii),
+                        )
+                    
+                    # Update pixel data
+                    if redaction_target is original_array:
+                        final_array = marked_array
+                    else:
+                        final_array = original_array.copy()
+                        final_array[0] = marked_array
+                    
+                    dcm.PixelData = final_array.tobytes()
+                    return True
+                    
+                except Exception as e:
+                    logger.warning(f"Error during PII marking: {e}")
+                    return False
+            else:
+                # Redaction mode: Fill PII regions with a fill value
+                # Pick a fill value that matches the original pixel dtype
+                if np.issubdtype(redaction_target.dtype, np.integer):
+                    fill_value = int(np.iinfo(redaction_target.dtype).max)
+                else:
+                    fill_value = 1.0
+
+                # Detect PII and redact on the original pixel data
+                redacted_array, redacted_boxes = PixelRedactor.redact_detected_pii(
+                    redaction_target, text_boxes, self.pii_detector, fill_value=fill_value
+                )
+
+                if debug_ocr:
+                    for box in text_boxes:
+                        logger.warning(
+                            "OCR box: text='%s' x=%d y=%d w=%d h=%d pii=%s",
+                            box.text,
+                            box.x,
+                            box.y,
+                            box.width,
+                            box.height,
+                            box.pii_type,
+                        )
+                    logger.warning(
+                        "OCR debug for %s: %d boxes redacted",
+                        input_path,
+                        len(redacted_boxes),
+                    )
+
+                # Update pixel data in DICOM
+                if redaction_target is original_array:
+                    final_array = redacted_array
+                else:
+                    final_array = original_array.copy()
+                    final_array[0] = redacted_array
+
+                dcm.PixelData = final_array.tobytes()
+                audit.pixel_regions_redacted = [
+                    {"frame": frame_index, "x": x, "y": y, "width": w, "height": h}
+                    for x, y, w, h in redacted_boxes
+                ]
+                return True
+
+        except Exception as e:
+            logger.warning(f"Error during pixel redaction: {e}")
+            return False
+
+    @staticmethod
+    def _decompress_if_needed(dcm: Dataset):
+        """Decompress to uncompressed transfer syntax if needed after pixel modification.
+        
+        When pixel data is modified in a DICOM with compressed transfer syntax,
+        pydicom requires proper encapsulation. The simplest solution is to switch
+        to an uncompressed transfer syntax.
+        """
+        from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian
+        
+        # Set TransferSyntaxUID to ExplicitVRLittleEndian for proper decompression
+        if hasattr(dcm, 'file_meta'):
+            dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        
+        # Check if current transfer syntax is compressed
+        if not hasattr(dcm, 'file_meta') or not hasattr(dcm.file_meta, 'TransferSyntaxUID'):
+            # No transfer syntax info, assume uncompressed
+            return
+            
+        ts_uid = dcm.file_meta.TransferSyntaxUID
+        
+        # List of common compressed transfer syntaxes
+        compressed_ts = [
+            '1.2.840.10008.1.2.4.50',   # JPEG Baseline (Process 1)
+            '1.2.840.10008.1.2.4.51',   # JPEG Extended (Process 2 & 4)
+            '1.2.840.10008.1.2.4.57',   # JPEG Lossless, Non-Hierarchical (Process 14)
+            '1.2.840.10008.1.2.4.70',   # JPEG Lossless, Non-Hierarchical, First-Order Prediction
+            '1.2.840.10008.1.2.4.80',   # JPEG-LS Lossless
+            '1.2.840.10008.1.2.4.81',   # JPEG-LS Lossy (Near-Lossless)
+            '1.2.840.10008.1.2.4.90',   # JPEG 2000 Lossless Only
+            '1.2.840.10008.1.2.4.91',   # JPEG 2000
+            '1.2.840.10008.1.2.5',      # RLE Lossless
+        ]
+        
+        if str(ts_uid) in compressed_ts:
+            logger.info(f"Decompressing from {ts_uid.name} to ExplicitVRLittleEndian")
+            # Decompress pixel data by accessing pixel_array and reassigning as raw bytes
+            try:
+                pixel_array = dcm.pixel_array
+                dcm.PixelData = pixel_array.tobytes()
+                dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+                logger.debug(f"Pixel data decompressed successfully")
+            except Exception as e:
+                logger.warning(f"Failed to decompress pixel data: {e}. Leaving as-is.")
+
+    @staticmethod
+    def _apply_windowing(pixel_array, window_center, window_width):
+        """Apply windowing to pixel array.
+        
+        Args:
+            pixel_array: numpy array of pixel data
+            window_center: center of the window
+            window_width: width of the window
+            
+        Returns:
+            Windowed pixel array
+        """
+        lower = window_center - window_width / 2
+        upper = window_center + window_width / 2
+        pixel_array = np.clip(pixel_array, lower, upper)
+        return pixel_array
+
+    @staticmethod
+    def _monochrome_to_rgb(dcm: Dataset, pixel_array):
+        """Convert monochrome DICOM image to RGB with proper windowing and rescaling.
+        
+        Args:
+            dcm: DICOM dataset
+            pixel_array: numpy array of pixel data
+            
+        Returns:
+            RGB pixel array (height, width, 3) as uint8
+        """
+        # Apply RescaleSlope and RescaleIntercept
+        if 'RescaleSlope' in dcm and 'RescaleIntercept' in dcm:
+            pixel_array = pixel_array * dcm.RescaleSlope + dcm.RescaleIntercept
+        
+        # Apply windowing
+        if 'WindowCenter' in dcm and 'WindowWidth' in dcm:
+            window_center = dcm.WindowCenter
+            window_width = dcm.WindowWidth
+            # Handle MultiValue arrays
+            if isinstance(window_center, pydicom.multival.MultiValue):
+                window_center = window_center[0]
+            if isinstance(window_width, pydicom.multival.MultiValue):
+                window_width = window_width[0]
+            pixel_array = DICOMProcessor._apply_windowing(pixel_array, window_center, window_width)
+        
+        # Normalize to 0-255
+        pixel_array = (pixel_array - np.min(pixel_array)) / (np.max(pixel_array) - np.min(pixel_array)) * 255
+        pixel_array = pixel_array.astype(np.uint8)
+        
+        # Stack to RGB
+        rgb_image = np.stack((pixel_array,) * 3, axis=-1)
+        return rgb_image
+
+    def _prepare_for_compression(self, dcm: Dataset):
+        """Prepare DICOM image for compression by converting to RGB if needed.
+        
+        JPEG2000 works best with RGB images. This converts grayscale to RGB with
+        proper windowing/rescaling, and converts YBR color spaces to RGB.
+        """
+        if not self._has_pixel_data(dcm):
+            return
+        
+        try:
+            # Only prepare for JPEG2000
+            if self.compression != "jpeg2000":
+                return
+            
+            # Get current photometric interpretation
+            photo_interp = getattr(dcm, 'PhotometricInterpretation', 'MONOCHROME2')
+            
+            # Convert YBR color spaces to RGB using pydicom's built-in conversion
+            if photo_interp == 'YBR_FULL' or photo_interp == 'YBR_FULL_422':
+                logger.info(f"Converting {photo_interp} to RGB for JPEG2000 compression")
+                
+                try:
+                    # Try to get pixel array - pydicom may auto-convert YBR to RGB
+                    try:
+                        image = dcm.pixel_array
+                    except Exception as pixel_err:
+                        # If pixel_array fails due to size mismatch, the data might already be RGB
+                        # Try reading it as RGB directly
+                        logger.info(f"Pixel array access failed ({pixel_err}), trying as RGB...")
+                        # Temporarily change the photometric interpretation
+                        dcm.PhotometricInterpretation = "RGB"
+                        image = dcm.pixel_array
+                        # Don't change it back since we're keeping it as RGB
+                    
+                    # Ensure uint8
+                    if image.dtype != np.uint8:
+                        # Normalize to 0-255
+                        img_min = image.min()
+                        img_max = image.max()
+                        if img_max > img_min:
+                            image = ((image.astype(float) - img_min) / (img_max - img_min) * 255).astype(np.uint8)
+                        else:
+                            image = np.zeros_like(image, dtype=np.uint8)
+                    
+                    # Update pixel data and tags
+                    dcm.PixelData = image.tobytes()
+                    dcm.PhotometricInterpretation = "RGB"
+                    dcm.SamplesPerPixel = 3
+                    dcm.BitsAllocated = 8
+                    dcm.BitsStored = 8
+                    dcm.HighBit = 7
+                    dcm.PlanarConfiguration = 0
+                    dcm.PixelRepresentation = 0
+                    dcm.WindowCenter = 128
+                    dcm.WindowWidth = 256
+                    
+                    logger.info(f"{photo_interp} image converted to RGB")
+                    
+                except Exception as e:
+                    logger.warning(f"Failed to convert {photo_interp} to RGB: {e}. Skipping compression for this file.")
+                    # Don't compress if we can't convert
+                    return
+                    
+            # Convert MONOCHROME to RGB with proper windowing and rescaling
+            elif photo_interp == 'MONOCHROME1' or photo_interp == 'MONOCHROME2':
+                logger.info(f"Converting {photo_interp} to RGB for JPEG2000 compression")
+                
+                # Get pixel array
+                image = dcm.pixel_array
+                
+                # Invert MONOCHROME1
+                if photo_interp == 'MONOCHROME1':
+                    image = np.max(image) - image
+                
+                # Convert to RGB with proper windowing and rescaling
+                image = monochrome_to_rgb(dcm, image)
+                
+                # Update pixel data
+                dcm.PixelData = image.tobytes()
+                
+                # Update DICOM tags for RGB
+                dcm.PhotometricInterpretation = "RGB"
+                dcm.SamplesPerPixel = 3
+                dcm.BitsAllocated = 8
+                dcm.BitsStored = 8
+                dcm.HighBit = 7
+                dcm.PlanarConfiguration = 0
+                dcm.PixelRepresentation = 0
+                dcm.WindowCenter = 128
+                dcm.WindowWidth = 256
+                
+                logger.info("MONOCHROME image converted to RGB with windowing/rescaling")
+                
+            # RGB files are already compatible with JPEG2000
+            elif photo_interp == 'RGB':
+                logger.info("Image is already RGB - ready for JPEG2000 compression")
+                # No conversion needed, will compress as-is
+                
+            else:
+                logger.warning(f"Unsupported photometric interpretation for JPEG2000: {photo_interp}")
+                return
+                
+        except Exception as e:
+            logger.warning(f"Failed to prepare image for compression: {e}. Proceeding with original format.")
+    
+    def _apply_compression(self, dcm: Dataset):
+        """Apply compression to the DICOM file using pydicom.
+        
+        Args:
+            dcm: pydicom Dataset to compress
+        """
+        from pydicom.uid import (
+            JPEG2000Lossless,
+            JPEGBaseline8Bit,
+            RLELossless,
+            ExplicitVRLittleEndian,
+        )
+        from pydicom.pixels import compress
+        
+        if not self._has_pixel_data(dcm):
+            return
+        
+        # Map compression methods to UIDs
+        compression_map = {
+            "jpeg": JPEGBaseline8Bit,
+            "jpeg2000": JPEG2000Lossless,
+            "rle": RLELossless,
+            "none": ExplicitVRLittleEndian,
+        }
+        
+        try:
+            if self.compression == "none":
+                return
+            
+            # Prepare image for compression if needed
+            self._prepare_for_compression(dcm)
+            
+            target_uid = compression_map.get(self.compression, ExplicitVRLittleEndian)
+            
+            logger.info(
+                f"Applying {self.compression} compression using pydicom.pixels.compress"
+            )
+            
+            # Use pydicom's compress() function which handles encoding and encapsulation
+            compress(dcm, target_uid)
+            logger.debug(f"Transfer syntax set to {target_uid.name}")
+            
+        except Exception as e:
+            logger.warning(
+                f"Could not apply {self.compression} compression: {e}. "
+                f"Keeping file uncompressed."
+            )
+            # Fallback: keep it uncompressed
+            dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+
+    @staticmethod
+    def _has_pixel_data(dcm: Dataset) -> bool:
+        """Check if DICOM has pixel data."""
+        return hasattr(dcm, "PixelData") and dcm.PixelData is not None
+
+    @staticmethod
+    def get_available_compression_methods() -> dict:
+        """Return a dictionary of available compression methods and descriptions."""
+        return {
+            "none": "No compression (Explicit VR Little Endian)",
+            "jpeg": "JPEG Baseline (8-bit, lossy)",
+            "jpeg2000": "JPEG 2000 (lossless)",
+            "rle": "RLE Lossless (Run-Length Encoding)",
+        }
+
+    @staticmethod
+    def _normalize_to_uint8(array: np.ndarray) -> np.ndarray:
+        """Normalize array to uint8 range."""
+        if array.size == 0:
+            return array
+        min_val = array.min()
+        max_val = array.max()
+        if max_val > min_val:
+            normalized = ((array - min_val) / (max_val - min_val) * 255).astype(np.uint8)
+        else:
+            normalized = np.zeros_like(array, dtype=np.uint8)
+        return normalized
+
+    @staticmethod
+    def _scrub_date_to_year(value) -> str:
+        """Scrub a date field to first of the year (YYYYMMDD format).
+        
+        Converts dates to January 1st of the original year to comply with
+        DICOM VR DA format (YYYYMMDD) while maintaining year-level privacy.
+        
+        Args:
+            value: Date value (string or any type)
+        
+        Returns:
+            Date in YYYYMMDD format (first of year) or '00000101' if year cannot be extracted
+        """
+        value_str = str(value)
+        # Try to extract year (first 4 digits that look like a year)
+        match = re.search(r"(19|20)\d{2}", value_str)
+        if match:
+            year = match.group(0)
+            return f"{year}0101"  # First of the year in YYYYMMDD format
+        return "00000101"  # Default to January 1, year 0000
+
+    @staticmethod
+    def _compute_file_hash(file_path: str) -> str:
+        """Compute SHA256 hash of file."""
+        import hashlib
+
+        sha256_hash = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            for byte_block in iter(lambda: f.read(4096), b""):
+                sha256_hash.update(byte_block)
+        return sha256_hash.hexdigest()
