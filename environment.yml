@@ -4,7 +4,7 @@ channels:
 dependencies:
   - python>=3.9
   - pip
-  - numpy>=1.24.0
+  - numpy==1.26.4
   - pydicom>=2.4.0
   - nibabel>=5.0.0
   - opencv>=4.8.0
