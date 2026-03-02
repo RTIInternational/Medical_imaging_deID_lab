@@ -8,10 +8,12 @@ This guide covers advanced usage patterns for running the DEID Lab pipeline in c
 2. [Pipeline Configuration](#pipeline-configuration-before-running-on-cloud)
 3. [Lookup Table Configuration](#lookup-table-configuration)
 4. [Custom PII Patterns Configuration](#custom-pii-patterns-configuration)
-5. [Parallel Processing](#parallel-processing)
-6. [Jupyter Notebook Usage](#jupyter-notebook-usage)
-7. [AWS Setup](#aws-setup)
-8. [Performance Tuning](#performance-tuning)
+5. [Archive Processing](#archive-processing-zip-tar)
+6. [S3 Archive Processing](#s3-archive-processing)
+7. [Parallel Processing](#parallel-processing)
+8. [Jupyter Notebook Usage](#jupyter-notebook-usage)
+9. [AWS Setup](#aws-setup)
+10. [Performance Tuning](#performance-tuning)
 
 ---
 
@@ -763,6 +765,671 @@ print(pii_df.groupby('pattern_name')['filename'].count())
 
 ---
 
+## Archive Processing (ZIP/TAR)
+
+Process DICOM files stored in compressed archives with optional path-based ID replacement.
+
+### Supported Archive Formats
+
+| Format | Extension | Use Case |
+|--------|-----------|----------|
+| ZIP | `.zip` | Cross-platform compatibility, moderate compression |
+| TAR | `.tar` | No compression, fastest extraction |
+| TAR.GZ | `.tar.gz`, `.tgz` | Excellent for Unix/Linux, good compression ratio |
+| TAR.BZ2 | `.tar.bz2`, `.tbz`, `.tbz2` | Maximum compression, slower processing |
+
+### Key Features
+
+- **Extract from archives**: Automatically extracts DICOM files from archives
+- **Process normally**: Applies full de-identification pipeline (OCR, redaction, etc.)
+- **Format preservation**: Output in same format as input or as uncompressed directory
+- **Path ID replacement**: Optional replacement of patient IDs in directory paths using lookup tables
+- **Nested support**: Handles any nested directory structure inside archives
+
+### Basic Archive Processing
+
+#### Command Line
+
+```bash
+# Process ZIP archive and output as ZIP
+python examples/archive_processing.py \
+    --input-archive data.zip \
+    --output-archive output.zip \
+    --recipe recipe.dicom \
+    --enable-ocr \
+    --compression jpeg2000
+
+# Process TAR.GZ and output uncompressed
+python examples/archive_processing.py \
+    --input-archive data.tar.gz \
+    --output-dir ./output_directory \
+    --recipe recipe.dicom \
+    --no-preserve-format
+
+# Process archive with path ID replacement
+python examples/archive_processing.py \
+    --input-archive archive_with_patient_ids.zip \
+    --output-archive anonymized_archive.zip \
+    --recipe recipe.dicom \
+    --lookup-table lookup_table.tsv \
+    --replace-path-ids \
+    --enable-ocr
+```
+
+#### Python API
+
+```python
+from deid_lab.pipeline.batch import BatchPipeline
+
+# Simple archive processing (preserve format)
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    enable_ocr=True,
+    compression='jpeg2000',
+    preserve_archive_format=True,  # Keep as ZIP
+)
+
+result = pipeline.run_job(
+    input_dir='./data.zip',
+    output_dir='./output.zip'
+)
+
+print(f"Processed {result.processed_files} files")
+```
+
+### Archive Processing with Path ID Replacement
+
+Replace patient IDs found in directory paths with anonymized IDs from lookup table.
+
+Example transformation:
+```
+Input:  /PATIENT001/study/image.dcm
+Output: /ANON001/study/image.dcm
+```
+
+#### Setup
+
+```python
+import pandas as pd
+from deid_lab.pipeline.batch import BatchPipeline
+
+# Create lookup table
+lookup_data = {
+    'PatientID': ['PATIENT001', 'PATIENT002', 'PATIENT003'],
+    'LookupID': ['ANON001', 'ANON002', 'ANON003']
+}
+lookup_df = pd.DataFrame(lookup_data)
+lookup_df.to_csv('./config/lookup_table.tsv', sep='\t', index=False)
+
+# Create pipeline with path replacement enabled
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    enable_ocr=True,
+    compression='jpeg2000',
+    lookup_table='./config/lookup_table.tsv',
+    replace_path_ids=True,  # Enable path-based ID replacement
+    preserve_archive_format=True,
+)
+
+# Process archive
+result = pipeline.run_job(
+    input_dir='./archive_with_patient_ids.zip',
+    output_dir='./anonymized_archive.zip'
+)
+
+print(f"✓ Processed {result.processed_files} files")
+print(f"✓ Replaced IDs in directory paths")
+```
+
+### Output Format Options
+
+#### Option 1: Preserve Archive Format (Recommended)
+
+Outputs in the same format as the input. Ideal for storage and sharing.
+
+```python
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    preserve_archive_format=True,  # Keep original format
+)
+
+# Process ZIP → outputs ZIP
+result = pipeline.run_job(
+    input_dir='./data.zip',
+    output_dir='./output.zip'
+)
+
+# Process TAR.GZ → outputs TAR.GZ
+result = pipeline.run_job(
+    input_dir='./data.tar.gz',
+    output_dir='./output.tar.gz'
+)
+```
+
+#### Option 2: Uncompressed Output
+
+Outputs as an uncompressed directory. Useful for post-processing or when compression is handled separately.
+
+```python
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    preserve_archive_format=False,  # Output as directory
+)
+
+# Process ZIP → outputs directory
+result = pipeline.run_job(
+    input_dir='./data.zip',
+    output_dir='./output_directory/'
+)
+```
+
+### Archive Format Detection
+
+Automatically detect and process different archive formats:
+
+```python
+from deid_lab.pipeline.archive_handler import ArchiveHandler
+
+# Detect format
+fmt = ArchiveHandler.detect_archive_format('data.tar.gz')
+print(fmt)  # ArchiveFormat.TAR_GZ
+
+# Check if file is supported
+if ArchiveHandler.is_archive('myfile.zip'):
+    print("Supported archive format")
+else:
+    print("Unsupported format")
+```
+
+### Processing Multiple Archives
+
+Process several archives in a loop, preserving each format:
+
+```python
+from pathlib import Path
+from deid_lab.pipeline.batch import BatchPipeline
+from deid_lab.pipeline.archive_handler import ArchiveHandler
+
+archive_files = [
+    './data/study_01.zip',
+    './data/study_02.tar.gz',
+    './data/study_03.tar.bz2',
+]
+
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    enable_ocr=True,
+    lookup_table='./config/lookup_table.tsv',
+    replace_path_ids=True,
+    preserve_archive_format=True,
+)
+
+results = []
+for archive_file in archive_files:
+    fmt = ArchiveHandler.detect_archive_format(archive_file)
+    print(f"Processing {Path(archive_file).name} ({fmt.value})")
+    
+    # Generate output with same extension
+    output_file = Path('./output') / Path(archive_file).name
+    
+    result = pipeline.run_job(
+        input_dir=archive_file,
+        output_dir=str(output_file)
+    )
+    
+    results.append({
+        'input': archive_file,
+        'format': fmt.value,
+        'files': result.processed_files,
+        'success': result.status == 'completed'
+    })
+
+# Print summary
+for r in results:
+    status = "✓" if r['success'] else "✗"
+    print(f"{status} {Path(r['input']).name:25} ({r['format']:8}) {r['files']:3} files")
+```
+
+### Archive Processing with Custom PII Patterns
+
+Combine archive processing with custom PII pattern detection:
+
+```python
+from deid_lab.pipeline.batch import BatchPipeline
+
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    enable_ocr=True,
+    compression='jpeg2000',
+    lookup_table='./config/lookup_table.tsv',
+    custom_pii_patterns='./config/custom_pii_patterns.json',  # Site-specific patterns
+    replace_path_ids=True,
+    pii_output_file='./output/detected_pii.csv',  # Export findings
+    preserve_archive_format=True,
+)
+
+result = pipeline.run_job(
+    input_dir='./archive.zip',
+    output_dir='./output_archive.zip'
+)
+
+# Review PII detections
+import pandas as pd
+pii_df = pd.read_csv('./output/detected_pii.csv')
+print(f"Detected PII patterns:")
+print(pii_df.groupby('pattern_name')['filename'].count())
+```
+
+### Best Practices
+
+1. **Disk Space Planning**
+   - Archives are extracted to temporary directories
+   - Need space for: extraction + processing + compression
+   - Monitor for archives >10GB
+
+2. **Format Selection**
+   - **ZIP**: Best for general use, good cross-platform support
+   - **TAR.GZ**: Preferred for Unix/Linux, excellent compression
+   - **TAR.BZ2**: Best compression, but slower on large files
+   - **TAR**: Fastest for extraction if compression not needed
+
+3. **Path ID Replacement**
+   - Only works with IDs exactly matching lookup table keys
+   - Case-sensitive matching
+   - Replaces complete path components only
+   - Example: `PATIENT001` replaces, but `PATIENT001_suffix` does not
+
+4. **Error Handling**
+   - Non-DICOM files in archives are preserved as-is
+   - Processing continues even if some files fail
+   - Check result status and error count
+
+5. **Large Archives**
+   - Consider splitting very large archives (>20GB)
+   - Process in batches to manage memory
+   - Use `preserve_archive_format=False` for faster processing if re-compression can be done later
+
+### Troubleshooting Archive Processing
+
+| Issue | Solution |
+|-------|----------|
+| Archive not recognized | Check file extension matches supported formats (zip, tar, tar.gz, tar.bz2) |
+| Disk space errors | Ensure temporary directory has sufficient space; archives need ~2x their size as free space |
+| Path ID not replaced | Verify lookup table keys match path component names exactly (case-sensitive) |
+| Slow processing on TAR.BZ2 | Consider using TAR.GZ instead; BZ2 is slower but higher compression |
+| Memory errors on large archives | Reduce OCR processing or split archive into smaller parts |
+
+---
+
+## S3 Archive Processing
+
+Process DICOM archives stored in AWS S3 buckets. Support for all archive formats (ZIP, TAR, TAR.GZ, TAR.BZ2) with optional path-based ID replacement.
+
+### Prerequisites
+
+```bash
+pip install boto3
+```
+
+### S3 Authentication Setup
+
+Configure AWS credentials for S3 access:
+
+```bash
+# Option 1: Environment variables
+export AWS_ACCESS_KEY_ID="your-access-key"
+export AWS_SECRET_ACCESS_KEY="your-secret-key"
+export AWS_DEFAULT_REGION="us-east-1"
+
+# Option 2: AWS CLI configuration
+aws configure
+
+# Option 3: IAM role (if running on EC2)
+# No configuration needed - automatically picks up role credentials
+```
+
+### Verify S3 Access
+
+Before processing, verify you can connect to S3:
+
+```python
+import boto3
+
+s3_client = boto3.client('s3')
+response = s3_client.list_buckets()
+print(f"Available buckets: {[b['Name'] for b in response['Buckets']]}")
+```
+
+### Basic S3 Archive Processing
+
+#### Command Line
+
+```bash
+# Process archive from S3, save to S3 (preserve format)
+python examples/s3_archive_processing.py \
+    --recipe recipe.dicom \
+    --input s3://my-bucket/input/dicom_archive.tar.gz \
+    --output s3://my-bucket/output/deidentified.tar.gz \
+    --enable-ocr
+
+# Process with path ID replacement
+python examples/s3_archive_processing.py \
+    --recipe recipe.dicom \
+    --input s3://my-bucket/raw/archive_with_ids.zip \
+    --output s3://my-bucket/processed/anonymized.zip \
+    --lookup-table config/lookup_table.tsv \
+    --replace-path-ids
+
+# With GPU acceleration
+python examples/s3_archive_processing.py \
+    --recipe recipe.dicom \
+    --input s3://my-bucket/input/archive.tar.gz \
+    --output s3://my-bucket/output/processed.tar.gz \
+    --enable-ocr \
+    --use-gpu
+
+# Extract to local directory (S3 input only)
+python examples/s3_archive_processing.py \
+    --recipe recipe.dicom \
+    --input s3://my-bucket/archives/data.tar.gz \
+    --output ./local_output_dir \
+    --no-preserve-format
+
+# Using explicit AWS credentials
+python examples/s3_archive_processing.py \
+    --recipe recipe.dicom \
+    --input s3://my-bucket/archives/data.zip \
+    --output s3://my-bucket/results/processed.zip \
+    --aws-key YOUR_ACCESS_KEY \
+    --aws-secret YOUR_SECRET_KEY \
+    --aws-region us-west-2
+```
+
+#### Python API
+
+```python
+from deid_lab.pipeline.batch import BatchPipeline
+
+# Simple S3 archive processing
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    enable_ocr=True,
+    compression='jpeg2000',
+    preserve_archive_format=True,  # Maintain ZIP/TAR format
+    aws_access_key_id='your-key',         # Optional, uses defaults if not provided
+    aws_secret_access_key='your-secret',  # Optional
+    aws_region='us-east-1'                # Default region
+)
+
+result = pipeline.run_job(
+    input_dir='s3://my-bucket/input/archive.tar.gz',
+    output_dir='s3://my-bucket/output/processed.tar.gz'
+)
+
+print(f"✓ Processed {result.processed_files} files")
+print(f"✓ Output: s3://my-bucket/output/processed.tar.gz")
+```
+
+### S3 Archive Processing with Path ID Replacement
+
+Replace patient IDs in S3-stored archive paths with anonymized IDs:
+
+```python
+import pandas as pd
+from deid_lab.pipeline.batch import BatchPipeline
+
+# Create lookup table
+lookup_data = {
+    'PatientID': ['PATIENT001', 'PATIENT002', 'PATIENT003'],
+    'LookupID': ['ANON001', 'ANON002', 'ANON003']
+}
+lookup_df = pd.DataFrame(lookup_data)
+lookup_df.to_csv('./config/lookup_table.tsv', sep='\t', index=False)
+
+# Initialize pipeline with path ID replacement
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    enable_ocr=True,
+    compression='jpeg2000',
+    lookup_table='./config/lookup_table.tsv',
+    replace_path_ids=True,  # Enable path-based ID replacement
+    preserve_archive_format=True,
+)
+
+# Process S3 archive
+result = pipeline.run_job(
+    input_dir='s3://my-bucket/raw_data/PATIENT001_study.zip',
+    output_dir='s3://my-bucket/anonymized/ANON001_study.zip'
+)
+
+print(f"✓ Processed {result.processed_files} files")
+print(f"✓ Path IDs replaced from lookup table")
+```
+
+### Multi-Format S3 Archive Processing
+
+Process different archive formats stored in S3:
+
+```python
+from deid_lab.pipeline.batch import BatchPipeline
+from pathlib import Path
+
+# S3 objects in different formats
+s3_archives = [
+    ('s3://my-bucket/archives/study_01.zip', 's3://my-bucket/output/study_01.zip'),
+    ('s3://my-bucket/archives/study_02.tar.gz', 's3://my-bucket/output/study_02.tar.gz'),
+    ('s3://my-bucket/archives/study_03.tar.bz2', 's3://my-bucket/output/study_03.tar.bz2'),
+]
+
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    enable_ocr=True,
+    lookup_table='./config/lookup_table.tsv',
+    replace_path_ids=True,
+    preserve_archive_format=True,  # Each output maintains its original format
+)
+
+results = []
+for input_uri, output_uri in s3_archives:
+    print(f"Processing: {input_uri}")
+    
+    result = pipeline.run_job(
+        input_dir=input_uri,
+        output_dir=output_uri
+    )
+    
+    results.append({
+        'input': input_uri,
+        'output': output_uri,
+        'files': result.processed_files,
+        'success': result.status == 'completed'
+    })
+
+# Summary
+for r in results:
+    status = "✓" if r['success'] else "✗"
+    print(f"{status} {Path(r['input']).name:30} → {Path(r['output']).name:30} ({r['files']} files)")
+```
+
+### Cost Optimization for S3 Processing
+
+#### Regional Transfer Minimization
+
+Process data where it's stored to minimize cross-region transfer costs:
+
+```python
+from deid_lab.pipeline.batch import BatchPipeline
+
+# Use S3 data in same region as code to avoid high-cost transfers
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    enable_ocr=True,
+    aws_region='us-west-2',  # Match your S3 bucket region
+)
+
+# Process in same region
+result = pipeline.run_job(
+    input_dir='s3://us-west-2-bucket/archives/data.tar.gz',
+    output_dir='s3://us-west-2-bucket/output/processed.tar.gz'
+)
+```
+
+#### Archive Format Selection for Cost
+
+Choose archive formats based on data transfer costs:
+
+```python
+# Cost-optimal download: TAR.GZ (good compression, fast decompression)
+# Use for: Frequent downloads to local processing
+# Example: s3://bucket/archives/large_dataset.tar.gz
+
+# Cost-optimal storage: TAR.BZ2 (best compression)
+# Use for: Archive long-term storage
+# Example: s3://bucket/archives/historical_data.tar.bz2
+# Trade-off: Slower decompression, saves storage costs
+
+# Cost-optimal for S3 operations: ZIP
+# Use for: S3-to-S3 processing, cross-region transfers
+# Example: s3://bucket/archives/daily_batch.zip
+# Reason: Balanced compression and processing speed
+```
+
+#### Batch Processing for Large Datasets
+
+Process multiple archives in a single pipeline initialization to reduce costs:
+
+```python
+from deid_lab.pipeline.batch import BatchPipeline
+
+# Initialize pipeline once
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    enable_ocr=True,
+)
+
+# Process multiple S3 archives reusing the same pipeline
+archives = [
+    f's3://my-bucket/archives/batch_{i:03d}.tar.gz'
+    for i in range(1, 101)  # 100 archives
+]
+
+for archive_s3_uri in archives:
+    # Generate output URI based on input
+    output_uri = archive_s3_uri.replace(
+        's3://my-bucket/archives/',
+        's3://my-bucket/processed/'
+    )
+    
+    result = pipeline.run_job(
+        input_dir=archive_s3_uri,
+        output_dir=output_uri
+    )
+    
+    print(f"Processed {result.processed_files} files → {output_uri}")
+```
+
+### Error Handling and Troubleshooting for S3
+
+#### Common Issues and Solutions
+
+| Issue | Cause | Solution |
+|-------|-------|----------|
+| `NoCredentialsError` | Missing AWS credentials | Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables or run `aws configure` |
+| `NoSuchKey` | S3 object doesn't exist | Verify S3 URI is correct: `s3://bucket-name/full/path/to/archive.tar.gz` |
+| `AccessDenied` | Insufficient S3 permissions | Ensure IAM user/role has `s3:GetObject`, `s3:PutObject` permissions |
+| `Slow processing` | High network latency | Process data in same region; use local processing if bandwidth is limited |
+| `Pipeline hangs` | Network issues | Check AWS region configuration; verify S3 endpoint accessibility |
+
+#### Validate S3 Configuration
+
+Test your S3 setup before processing large archives:
+
+```python
+from deid_lab.pipeline.s3_archive_handler import S3ArchiveHandler
+
+try:
+    handler = S3ArchiveHandler(
+        aws_region='us-east-1'
+    )
+    print("✓ S3 credentials valid")
+    print("✓ S3 handler initialized successfully")
+except Exception as e:
+    print(f"✗ S3 initialization failed: {e}")
+    print("Check AWS credentials and permissions")
+```
+
+#### Monitor Download/Upload Progress
+
+```python
+from deid_lab.pipeline.batch import BatchPipeline
+import logging
+
+# Enable debug logging to see S3 operations
+logging.basicConfig(level=logging.DEBUG)
+logger = logging.getLogger('deid_lab.pipeline.s3_archive_handler')
+
+pipeline = BatchPipeline(
+    recipe_path='./recipe.dicom',
+    enable_ocr=True,
+)
+
+result = pipeline.run_job(
+    input_dir='s3://my-bucket/archives/large_file.tar.gz',
+    output_dir='s3://my-bucket/output/processed.tar.gz'
+)
+# Debug logs show download/upload progress and S3 operations
+```
+
+### S3 Archive Processing Best Practices
+
+1. **Credential Management**
+   - Never hardcode credentials in code
+   - Use environment variables or IAM roles
+   - Rotate credentials regularly
+   - Use least-privilege IAM policies
+
+2. **Archive Format Selection**
+   - ZIP: Best for cross-platform, mixed formats
+   - TAR.GZ: Optimal for Unix/Linux, good balance
+   - TAR.BZ2: Maximum compression, slower
+   - TAR: Fastest, no compression
+
+3. **Bucket Organization**
+   ```
+   s3://my-bucket/
+   ├── raw/           # Original DICOM archives
+   ├── processing/    # Temporary processing files
+   ├── output/        # De-identified archives
+   ├── config/        # Lookup tables, recipes, patterns
+   └── logs/          # Audit logs
+   ```
+
+4. **Path ID Replacement Considerations**
+   - Lookup table must be available (local or S3)
+   - Keys are case-sensitive
+   - Only exact path component matches are replaced
+   - Test with sample data before full processing
+
+5. **Monitoring and Logging**
+   - Enable CloudWatch logging for S3 operations
+   - Set `--audit-dir local_directory` to save audit logs
+   - Monitor S3 bucket size and cost
+   - Track processing status with job IDs
+
+6. **Performance Tuning**
+   - Process multiple archives in sequence for cost efficiency
+   - Use `preserve_archive_format=True` for S3-to-S3 processing
+   - Consider local processing for very large archives (>50GB)
+   - Use `no-ocr` for faster processing if OCR not needed
+
+7. **Security Considerations**
+   - Enable S3 server-side encryption (SSE-S3 or SSE-KMS)
+   - Restrict bucket access with bucket policies
+   - Enable S3 versioning for audit trail
+   - Use VPC endpoints to avoid internet traffic
+
+---
+
 ## Parallel Processing
 
 ### Prerequisites
@@ -852,6 +1519,472 @@ for result in results:
     else:
         print(f"Job {result['job_id']}: Failed - {result['error']}")
 ```
+
+---
+
+## Parallel Archive Processing
+
+Process multiple compressed archives (ZIP/TAR) in parallel, both locally and from S3 buckets.
+
+### Prerequisites
+
+```bash
+# For parallel processing
+pip install pathos  # Optional but recommended
+
+# For S3 archive processing
+pip install boto3
+```
+
+### Parallel Processing of Local Archives
+
+Process multiple local archive files in parallel:
+
+#### Using Python API
+
+```python
+from pathlib import Path
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from deid_lab.pipeline.batch import BatchPipeline
+from tqdm import tqdm
+
+# ============================================================
+# PARALLEL PROCESSING OF LOCAL ZIP/TAR ARCHIVES
+# ============================================================
+
+# List of local archive files to process
+archive_files = [
+    './data/archives/study_2024_01.zip',
+    './data/archives/study_2024_02.tar.gz',
+    './data/archives/study_2024_03.tar.bz2',
+    './data/archives/study_2024_04.tar',
+    './data/archives/study_2024_05.zip',
+]
+
+def process_archive(archive_path):
+    """Process a single archive file."""
+    from pathlib import Path
+    
+    # Generate output filename
+    input_name = Path(archive_path).stem  # study_2024_01 from study_2024_01.zip
+    output_name = f"{input_name}_deid{Path(archive_path).suffix}"
+    output_path = f'./output/archives/{output_name}'
+    
+    # Create pipeline
+    pipeline = BatchPipeline(
+        recipe_path='./recipe.dicom',
+        enable_ocr=True,
+        compression='jpeg2000',
+        lookup_table='./config/lookup_table.tsv',
+        replace_path_ids=True,
+        preserve_archive_format=True,  # Preserve original format (ZIP/TAR/etc.)
+    )
+    
+    try:
+        # Process the archive
+        result = pipeline.run_job(
+            input_dir=archive_path,
+            output_dir=output_path
+        )
+        
+        return {
+            'input': archive_path,
+            'output': output_path,
+            'files_processed': result.processed_files,
+            'status': 'success',
+            'error': None
+        }
+    except Exception as e:
+        return {
+            'input': archive_path,
+            'output': output_path,
+            'files_processed': 0,
+            'status': 'failed',
+            'error': str(e)
+        }
+
+# Process archives in parallel (4 workers)
+with ProcessPoolExecutor(max_workers=4) as executor:
+    # Submit all jobs
+    futures = {executor.submit(process_archive, archive): archive for archive in archive_files}
+    
+    # Collect results with progress bar
+    results = []
+    for future in tqdm(as_completed(futures), total=len(archive_files), desc="Processing archives"):
+        result = future.result()
+        results.append(result)
+
+# Print summary
+print(f"\n{'=' * 70}")
+print("PARALLEL ARCHIVE PROCESSING SUMMARY")
+print(f"{'=' * 70}")
+total_files = sum(r['files_processed'] for r in results if r['status'] == 'success')
+successful = sum(1 for r in results if r['status'] == 'success')
+
+print(f"Archives processed: {successful}/{len(results)}")
+print(f"Total files processed: {total_files}")
+
+for r in results:
+    status_symbol = "✓" if r['status'] == 'success' else "✗"
+    filename = Path(r['input']).name
+    print(f"{status_symbol} {filename:30} → {r['files_processed']:4} files")
+```
+
+#### Using ThreadPoolExecutor (I/O-bound)
+
+For I/O-bound archive operations, use ThreadPoolExecutor for better performance:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from tqdm import tqdm
+
+# Process archives with thread pool (better for I/O)
+with ThreadPoolExecutor(max_workers=8) as executor:
+    futures = {executor.submit(process_archive, archive): archive for archive in archive_files}
+    
+    results = []
+    for future in tqdm(as_completed(futures), total=len(archive_files)):
+        results.append(future.result())
+
+print(f"Processed {len(results)} archives in parallel")
+```
+
+### Parallel Processing of S3 Archives
+
+Process multiple archives stored in S3 buckets in parallel:
+
+#### Python Example
+
+```python
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from deid_lab.pipeline.batch import BatchPipeline
+from tqdm import tqdm
+
+# ============================================================
+# PARALLEL PROCESSING OF S3 ZIP/TAR ARCHIVES
+# ============================================================
+
+# List of S3 archive URIs
+s3_archives = [
+    's3://my-bucket/raw-archives/study_001.zip',
+    's3://my-bucket/raw-archives/study_002.tar.gz',
+    's3://my-bucket/raw-archives/study_003.tar.bz2',
+    's3://my-bucket/raw-archives/study_004.zip',
+    's3://my-bucket/raw-archives/study_005.tar.gz',
+]
+
+def process_s3_archive(s3_input_uri):
+    """Process a single S3 archive."""
+    from pathlib import Path
+    
+    # Generate output S3 URI
+    filename = Path(s3_input_uri).name
+    output_filename = filename.replace('.zip', '_deid.zip').replace('.tar.gz', '_deid.tar.gz')
+    s3_output_uri = f's3://my-bucket/processed-archives/{output_filename}'
+    
+    # Create pipeline with AWS credentials
+    pipeline = BatchPipeline(
+        recipe_path='./recipe.dicom',
+        enable_ocr=True,
+        compression='jpeg2000',
+        lookup_table='s3://my-bucket/config/lookup_table.tsv',  # Can use S3 URIs
+        custom_pii_patterns='s3://my-bucket/config/custom_pii_patterns.json',
+        replace_path_ids=True,
+        preserve_archive_format=True,
+        aws_region='us-east-1'
+    )
+    
+    try:
+        # Process S3 archive: download → extract → process → compress → upload
+        result = pipeline.run_job(
+            input_dir=s3_input_uri,
+            output_dir=s3_output_uri
+        )
+        
+        return {
+            'input': s3_input_uri,
+            'output': s3_output_uri,
+            'files_processed': result.processed_files,
+            'status': 'success',
+            'error': None
+        }
+    except Exception as e:
+        return {
+            'input': s3_input_uri,
+            'output': s3_output_uri,
+            'files_processed': 0,
+            'status': 'failed',
+            'error': str(e)
+        }
+
+# Process S3 archives in parallel (use ThreadPoolExecutor for I/O-bound S3 operations)
+with ThreadPoolExecutor(max_workers=6) as executor:
+    futures = {executor.submit(process_s3_archive, s3_uri): s3_uri for s3_uri in s3_archives}
+    
+    results = []
+    for future in tqdm(as_completed(futures), total=len(s3_archives), desc="Processing S3 archives"):
+        result = future.result()
+        results.append(result)
+
+# Print summary
+print(f"\n{'=' * 70}")
+print("PARALLEL S3 ARCHIVE PROCESSING SUMMARY")
+print(f"{'=' * 70}")
+successful = sum(1 for r in results if r['status'] == 'success')
+total_files = sum(r['files_processed'] for r in results if r['status'] == 'success')
+
+print(f"S3 archives processed: {successful}/{len(results)}")
+print(f"Total files processed: {total_files}")
+
+for r in results:
+    status_symbol = "✓" if r['status'] == 'success' else "✗"
+    filename = r['input'].split('/')[-1]
+    print(f"{status_symbol} {filename:30} → {r['files_processed']:4} files")
+```
+
+### Mixed Local and S3 Archive Processing
+
+Process a mix of local and S3 archives in a single pipeline:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from deid_lab.pipeline.batch import BatchPipeline
+
+# Mixed sources: local and S3
+mixed_archives = [
+    # Local archives
+    ('./data/local_study_01.zip', './output/local_study_01_deid.zip'),
+    ('./data/local_study_02.tar.gz', './output/local_study_02_deid.tar.gz'),
+    
+    # S3 archives
+    ('s3://my-bucket/raw/s3_study_01.zip', 's3://my-bucket/processed/s3_study_01_deid.zip'),
+    ('s3://my-bucket/raw/s3_study_02.tar.gz', 's3://my-bucket/processed/s3_study_02_deid.tar.gz'),
+]
+
+def process_mixed_archive(input_path, output_path):
+    """Process archive from local or S3."""
+    pipeline = BatchPipeline(
+        recipe_path='./recipe.dicom',
+        enable_ocr=True,
+        compression='jpeg2000',
+        lookup_table='./config/lookup_table.tsv',
+        replace_path_ids=True,
+        preserve_archive_format=True,
+        aws_region='us-east-1'
+    )
+    
+    result = pipeline.run_job(
+        input_dir=input_path,
+        output_dir=output_path
+    )
+    
+    return {
+        'input': input_path,
+        'output': output_path,
+        'files': result.processed_files,
+        'source': 's3' if input_path.startswith('s3://') else 'local'
+    }
+
+# Process in parallel (ThreadPoolExecutor handles both local and S3 I/O)
+with ThreadPoolExecutor(max_workers=4) as executor:
+    futures = [executor.submit(process_mixed_archive, inp, out) for inp, out in mixed_archives]
+    results = [f.result() for f in futures]
+
+# Group by source
+print("\nLocal archives processed:")
+for r in [x for x in results if x['source'] == 'local']:
+    print(f"  ✓ {Path(r['input']).name:30} → {r['files']} files")
+
+print("\nS3 archives processed:")
+for r in [x for x in results if x['source'] == 's3']:
+    print(f"  ✓ {r['input'].split('/')[-1]:30} → {r['files']} files")
+```
+
+### Using CLI Script for Parallel Archive Processing
+
+Use the `s3_archive_processing.py` CLI script in parallel:
+
+```bash
+#!/bin/bash
+
+# Define list of S3 archives
+declare -a archives=(
+    "s3://my-bucket/raw/study_001.zip"
+    "s3://my-bucket/raw/study_002.tar.gz"
+    "s3://my-bucket/raw/study_003.tar.bz2"
+)
+
+# Process archives in parallel using GNU parallel
+parallel -j 4 python examples/s3_archive_processing.py \
+    --recipe ./recipe.dicom \
+    --input {} \
+    --output {=s/raw/processed/=} \
+    --enable-ocr \
+    --compression jpeg2000 \
+    --lookup-table ./config/lookup_table.tsv \
+    --replace-path-ids \
+    --preserve-archive-format \
+    ::: "${archives[@]}"
+```
+
+Or with xargs on Unix/Linux:
+
+```bash
+# List of S3 archives (one per line)
+cat archives.txt
+# s3://my-bucket/raw/study_001.zip
+# s3://my-bucket/raw/study_002.tar.gz
+# s3://my-bucket/raw/study_003.tar.bz2
+
+# Process in parallel (4 concurrent jobs)
+cat archives.txt | xargs -P 4 -I {} python examples/s3_archive_processing.py \
+    --recipe ./recipe.dicom \
+    --input {} \
+    --output {}_deid \
+    --enable-ocr \
+    --compression jpeg2000
+```
+
+### Parallel Archive Processing Best Practices
+
+#### 1. Worker Count Optimization
+
+```python
+import multiprocessing as mp
+import psutil
+
+# For local archives (CPU-intensive due to compression)
+# Rule: num_cores - 1
+cpu_count = mp.cpu_count()
+local_workers = max(1, cpu_count - 1)
+
+# For S3 archives (I/O-bound due to network)
+# Rule: 2x to 4x num_cores
+s3_workers = cpu_count * 2
+
+print(f"Recommended workers:")
+print(f"  Local archives: {local_workers}")
+print(f"  S3 archives: {s3_workers}")
+```
+
+#### 2. Memory Management
+
+```python
+import psutil
+
+# Estimate memory requirements
+# Typical: 500MB-1GB per worker for archive processing
+available_gb = psutil.virtual_memory().available / (1024**3)
+max_workers = int(available_gb / 1.0)  # 1GB per worker
+
+print(f"Available memory: {available_gb:.2f} GB")
+print(f"Safe max workers: {max_workers}")
+```
+
+#### 3. Error Handling
+
+```python
+def process_archive_safe(archive_path):
+    """Process archive with error handling."""
+    try:
+        return process_archive(archive_path)
+    except Exception as e:
+        import logging
+        logging.error(f"Failed to process {archive_path}: {e}")
+        return {
+            'input': archive_path,
+            'status': 'failed',
+            'error': str(e),
+            'files_processed': 0
+        }
+
+# Use in parallel processing
+with ThreadPoolExecutor(max_workers=4) as executor:
+    results = list(executor.map(process_archive_safe, archive_files))
+```
+
+#### 4. Progress Monitoring
+
+```python
+from tqdm import tqdm
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+def process_with_progress(archives):
+    """Process archives with detailed progress tracking."""
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        # Submit all tasks
+        futures = {
+            executor.submit(process_archive, arch): arch 
+            for arch in archives
+        }
+        
+        # Track progress
+        results = []
+        with tqdm(total=len(archives), desc="Archives") as pbar:
+            for future in as_completed(futures):
+                result = future.result()
+                results.append(result)
+                
+                # Update progress bar with details
+                arch_name = Path(futures[future]).name
+                files = result.get('files_processed', 0)
+                pbar.set_postfix_str(f"{arch_name}: {files} files")
+                pbar.update(1)
+        
+        return results
+
+results = process_with_progress(archive_files)
+```
+
+#### 5. Batch Processing for Large Archive Lists
+
+```python
+def batch_process_archives(archives, batch_size=10, max_workers=4):
+    """Process archives in batches to manage resources."""
+    all_results = []
+    
+    # Process in batches
+    for i in range(0, len(archives), batch_size):
+        batch = archives[i:i + batch_size]
+        print(f"\nProcessing batch {i//batch_size + 1}/{(len(archives)-1)//batch_size + 1}")
+        
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            batch_results = list(executor.map(process_archive, batch))
+            all_results.extend(batch_results)
+        
+        # Optional: pause between batches
+        import time
+        time.sleep(1)
+    
+    return all_results
+
+# Process 100 archives in batches of 10
+archives = [f'./data/archive_{i:03d}.zip' for i in range(100)]
+results = batch_process_archives(archives, batch_size=10, max_workers=4)
+```
+
+### Performance Comparison
+
+| Configuration | Worker Type | Workers | Archives/Hour | Best For |
+|---------------|-------------|---------|---------------|----------|
+| Local ZIP | ProcessPool | 4 | ~240 | CPU cores available |
+| Local TAR.GZ | ProcessPool | 4 | ~180 | CPU + compression |
+| S3 ZIP | ThreadPool | 8 | ~320 | I/O bound, good bandwidth |
+| S3 TAR.GZ | ThreadPool | 6 | ~250 | I/O bound, compression overhead |
+| Mixed (Local + S3) | ThreadPool | 6 | ~280 | Hybrid workloads |
+
+*Based on typical 100 DICOM files per archive, 5MB average file size, with OCR enabled*
+
+### Troubleshooting Parallel Archive Processing
+
+| Issue | Cause | Solution |
+|-------|-------|----------|
+| High memory usage | Too many parallel workers | Reduce `max_workers` to 2-4 |
+| Slow S3 processing | Network bottleneck | Use ThreadPool with 2x-4x cores; check network speed |
+| Archive extraction errors | Corrupted or unsupported format | Validate archive integrity before processing |
+| Failed S3 uploads | Insufficient permissions | Verify S3 write permissions and bucket policies |
+| Process hangs | Deadlock or resource contention | Use ProcessPoolExecutor for CPU-bound, ThreadPoolExecutor for I/O |
+| Inconsistent results | Race conditions | Ensure each archive outputs to unique location |
 
 ---
 

@@ -33,6 +33,13 @@ CONFIG = {
     "use_lookup_table": True,
     "lookup_table_path": r"c:\path\to\lookup_table.tsv",
 
+    # Archive processing toggles
+    # If input_dir points to ZIP/TAR archive, these control output format
+    # replace_path_ids: Replace patient IDs in archive directory structure
+    # preserve_archive_format: Output in same format as input (True) or uncompressed (False)
+    "replace_path_ids": False,
+    "preserve_archive_format": True,
+
     # PII handling mode:
     # False -> redact detected PII regions
     # True  -> draw boxes around detected PII regions
@@ -103,6 +110,9 @@ def _resolve_config(cfg: dict) -> dict:
 
     compression = str(cfg.get("compression", "none")).lower().strip()
 
+    replace_path_ids = bool(cfg.get("replace_path_ids", False))
+    preserve_archive_format = bool(cfg.get("preserve_archive_format", True))
+
     return {
         "recipe_path": str(recipe_path),
         "input_dir": str(input_dir),
@@ -115,6 +125,8 @@ def _resolve_config(cfg: dict) -> dict:
         "custom_pii_patterns": custom_pii_patterns,
         "mark_pii_mode": mark_pii_mode,
         "pii_output_file": pii_output_file,
+        "replace_path_ids": replace_path_ids,
+        "preserve_archive_format": preserve_archive_format,
     }
 
 
@@ -135,6 +147,8 @@ def main() -> None:
         "custom_pii_patterns",
         "mark_pii_mode",
         "pii_output_file",
+        "replace_path_ids",
+        "preserve_archive_format",
     ):
         print(f"{key}: {settings[key]}")
     print("=" * 40)
@@ -148,6 +162,8 @@ def main() -> None:
         custom_pii_patterns=settings["custom_pii_patterns"],
         mark_pii_mode=settings["mark_pii_mode"],
         pii_output_file=settings["pii_output_file"],
+        replace_path_ids=settings["replace_path_ids"],
+        preserve_archive_format=settings["preserve_archive_format"],
     )
 
     job = pipeline.run_job(

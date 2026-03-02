@@ -63,6 +63,10 @@ class ProcessingJob:
     compression: Optional[str] = None
     custom_pii_patterns: Optional[str] = None
     pii_output_file: Optional[str] = None
+    # Archive-specific parameters
+    lookup_table: Optional[str] = None
+    replace_path_ids: bool = False
+    preserve_archive_format: bool = True
 
 
 def process_single_job(job: ProcessingJob) -> Dict:
@@ -82,28 +86,35 @@ def process_single_job(job: ProcessingJob) -> Dict:
         logger.info(f"  Input:  {job.input_path}")
         logger.info(f"  Output: {job.output_path}")
         
-        # Ensure output directory exists
-        job.output_path.mkdir(parents=True, exist_ok=True)
+        # Ensure output directory/parent exists
+        job.output_path.parent.mkdir(parents=True, exist_ok=True)
         
         # Run pipeline
         pipeline = BatchPipeline(
             recipe_path=str(job.recipe_path),
-            input_dir=str(job.input_path),
-            output_dir=str(job.output_path),
             enable_ocr=job.enable_ocr,
             compression=job.compression,
             custom_pii_patterns=job.custom_pii_patterns,
-            pii_output_file=job.pii_output_file
+            pii_output_file=job.pii_output_file,
+            lookup_table=job.lookup_table,
+            replace_path_ids=job.replace_path_ids,
+            preserve_archive_format=job.preserve_archive_format
         )
-        pipeline.run()
+        
+        result = pipeline.run_job(
+            input_dir=str(job.input_path),
+            output_dir=str(job.output_path)
+        )
         
         elapsed = time.time() - start_time
-        logger.info(f"Job {job.job_id}: Completed in {elapsed:.2f}s")
+        logger.info(f"Job {job.job_id}: Completed in {elapsed:.2f}s - {result.processed_files} files processed")
         
         return {
             'job_id': job.job_id,
-            'success': True,
+            'success': result.status == 'completed',
             'elapsed_time': elapsed,
+            'files_processed': result.processed_files,
+            'files_failed': result.failed_files,
             'input_path': str(job.input_path),
             'output_path': str(job.output_path),
             'error': None
@@ -117,6 +128,8 @@ def process_single_job(job: ProcessingJob) -> Dict:
             'job_id': job.job_id,
             'success': False,
             'elapsed_time': elapsed,
+            'files_processed': 0,
+            'files_failed': 0,
             'input_path': str(job.input_path),
             'output_path': str(job.output_path),
             'error': str(e)

@@ -1,6 +1,13 @@
 #!/usr/bin/env python
 """
 Quick start example: De-identify DICOM files
+
+Supported Input Formats:
+  - Directory with DICOM files
+  - ZIP archives (.zip)
+  - TAR archives (.tar)
+  - TAR.GZ archives (.tar.gz, .tgz)
+  - TAR.BZ2 archives (.tar.bz2, .tbz, .tbz2)
 """
 import tempfile
 import os
@@ -38,7 +45,8 @@ def main():
         print("\nNote: This is a demo with empty input directory.")
         print("To process real files:")
         print(f"  1. Place DICOM files in {input_dir}")
-        print(f"  2. Run the pipeline as shown below:")
+        print(f"  2. (Or use ZIP/TAR archives - see examples below)")
+        print(f"  3. Run the pipeline as shown below:")
         
         # Initialize pipeline
         try:
@@ -67,9 +75,31 @@ def main():
             traceback.print_exc()
     
     print("\n" + "=" * 50)
-    print("For full usage, run:")
-    print("  deid-lab run --help")
-    print("  deid-lab report --help")
+    print("USAGE EXAMPLES:")
+    print("\n1. Process directory:")
+    print("   pipeline = BatchPipeline(recipe_path='recipe.dicom')")
+    print("   job = pipeline.run_job(input_dir='./input', output_dir='./output')")
+    
+    print("\n2. Process ZIP archive (preserve format):")
+    print("   pipeline = BatchPipeline(recipe_path='recipe.dicom')")
+    print("   job = pipeline.run_job(input_dir='data.zip', output_dir='output.zip')")
+    
+    print("\n3. Process TAR.GZ archive (output uncompressed):")
+    print("   pipeline = BatchPipeline('recipe.dicom', preserve_archive_format=False)")
+    print("   job = pipeline.run_job(input_dir='data.tar.gz', output_dir='./output')")
+    
+    print("\n4. Process with lookup table & path ID replacement:")
+    print("   pipeline = BatchPipeline(")
+    print("       recipe_path='recipe.dicom',")
+    print("       lookup_table='lookup_table.tsv',")
+    print("       replace_path_ids=True")
+    print("   )")
+    print("   job = pipeline.run_job(input_dir='data.zip', output_dir='output.zip')")
+    
+    print("\nFor full usage, run:")
+    print("  python -m deid_lab --help")
+    print("  python examples/archive_processing.py --help")
 
 if __name__ == "__main__":
     main()
+
