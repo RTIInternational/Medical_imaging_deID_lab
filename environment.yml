@@ -5,6 +5,7 @@ dependencies:
   - python>=3.9
   - pip
   - numpy==1.26.4
+  - numba==0.58.1
   - pydicom>=2.4.0
   - nibabel>=5.0.0
   - opencv>=4.8.0

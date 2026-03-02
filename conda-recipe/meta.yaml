@@ -26,6 +26,7 @@ requirements:
     - pydicom >=2.4.0
     - nibabel >=5.0.0
     - numpy ==1.26.4
+    - numba ==0.58.1
     - opencv >=4.8.0
     - click >=8.1.0
     - pydantic >=2.0.0
