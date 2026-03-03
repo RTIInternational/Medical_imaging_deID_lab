@@ -136,7 +136,6 @@ Thumbs.db
 # Project-specific
 output_files/
 input_files/
-audit/
 *.dcm
 *.nii
 *.nii.gz
