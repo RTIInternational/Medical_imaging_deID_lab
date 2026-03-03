@@ -16,6 +16,7 @@ import os
 import logging
 import tempfile
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Dict, Callable
 from urllib.parse import urlparse
