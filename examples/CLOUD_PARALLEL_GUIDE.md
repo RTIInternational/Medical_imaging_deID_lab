@@ -21,9 +21,7 @@ This guide covers advanced usage patterns for running the DEID Lab pipeline in c
 
 ### Prerequisites
 
-```bash
-pip install boto3
-```
+All required dependencies (including `boto3` for S3, `paddlepaddle` for OCR, and `pylibjpeg` libraries for JPEG2000 compression) are automatically installed with the package.
 
 ### AWS Credentials Setup
 
