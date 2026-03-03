@@ -2022,13 +2022,14 @@ def process_s3_archive_to_files(s3_input_uri, s3_output_prefix, aws_region='us-e
     s3_handler = S3ArchiveHandler(aws_region=aws_region)
     archive_handler = ArchiveHandler()
     
-    # Get archive namefor use as parent folder
+    # Get archive name for use as parent folder
     archive_name = Path(s3_input_uri).stem  # e.g., "study_001" from "study_001.zip"
+    archive_filename = Path(s3_input_uri).name  # e.g., "study_001.zip" (preserve extension)
     
     # Create temporary directories
     with tempfile.TemporaryDirectory() as temp_dir:
-        # Download archive
-        local_archive = os.path.join(temp_dir, "input_archive")
+        # Download archive (preserve extension for format detection)
+        local_archive = os.path.join(temp_dir, archive_filename)
         s3_handler.download_archive(s3_input_uri, local_archive)
         
         # Extract archive
@@ -2163,9 +2164,10 @@ import os
 def process_archive_extract_to_s3(s3_archive_uri, s3_output_prefix):
     """Process S3 archive and upload files individually."""
     with tempfile.TemporaryDirectory() as temp_dir:
-        # Download and extract
+        # Download and extract (preserve extension for format detection)
         s3_handler = S3ArchiveHandler(aws_region='us-east-1')
-        local_archive = os.path.join(temp_dir, 'archive')
+        archive_filename = Path(s3_archive_uri).name  # Preserve extension
+        local_archive = os.path.join(temp_dir, archive_filename)
         s3_handler.download_archive(s3_archive_uri, local_archive)
         
         # Extract locally
