@@ -1986,6 +1986,272 @@ results = batch_process_archives(archives, batch_size=10, max_workers=4)
 | Process hangs | Deadlock or resource contention | Use ProcessPoolExecutor for CPU-bound, ThreadPoolExecutor for I/O |
 | Inconsistent results | Race conditions | Ensure each archive outputs to unique location |
 
+### S3 Archives to Individual Files (No Re-archiving)
+
+Extract and process files from S3 archives, then upload each processed file individually to S3 while preserving directory structure:
+
+```python
+import os
+import tempfile
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from deid_lab.pipeline.batch import BatchPipeline
+from deid_lab.pipeline.s3_archive_handler import S3ArchiveHandler
+from deid_lab.pipeline.archive_handler import ArchiveHandler
+from tqdm import tqdm
+
+# ============================================================
+# S3 ARCHIVE → INDIVIDUAL S3 FILES (NO RE-ARCHIVING)
+# ============================================================
+# Process archives from S3 and upload files individually,
+# preserving directory structure under archive name folder
+
+def process_s3_archive_to_files(s3_input_uri, s3_output_prefix, aws_region='us-east-1'):
+    """
+    Download S3 archive, process files, upload individually to S3.
+    
+    Args:
+        s3_input_uri: S3 URI of input archive (e.g., s3://bucket/raw/study_001.zip)
+        s3_output_prefix: S3 prefix for output files (e.g., s3://bucket/processed/)
+        aws_region: AWS region
+        
+    Returns:
+        Processing result dictionary
+    """
+    # Initialize handlers
+    s3_handler = S3ArchiveHandler(aws_region=aws_region)
+    archive_handler = ArchiveHandler()
+    
+    # Get archive namefor use as parent folder
+    archive_name = Path(s3_input_uri).stem  # e.g., "study_001" from "study_001.zip"
+    
+    # Create temporary directories
+    with tempfile.TemporaryDirectory() as temp_dir:
+        # Download archive
+        local_archive = os.path.join(temp_dir, "input_archive")
+        s3_handler.download_archive(s3_input_uri, local_archive)
+        
+        # Extract archive
+        extracted_dir = os.path.join(temp_dir, "extracted")
+        archive_handler.extract_archive(local_archive, extracted_dir)
+        
+        # Process files
+        output_dir = os.path.join(temp_dir, "processed")
+        pipeline = BatchPipeline(
+            recipe_path='./recipe.dicom',
+            enable_ocr=True,
+            compression='jpeg2000',
+            lookup_table='./config/lookup_table.tsv',
+            replace_path_ids=True,  # Replace IDs in filenames/paths
+            preserve_archive_format=False,  # Output individual files
+            aws_region=aws_region
+        )
+        
+        result = pipeline.run_job(
+            input_dir=extracted_dir,
+            output_dir=output_dir
+        )
+        
+        # Upload processed files individually to S3
+        uploaded_files = []
+        for root, dirs, files in os.walk(output_dir):
+            for filename in files:
+                local_file = os.path.join(root, filename)
+                
+                # Preserve directory structure relative to output_dir
+                rel_path = os.path.relpath(local_file, output_dir)
+                
+                # Replace IDs in path if lookup table was used
+                if pipeline.lookup_table_dict and pipeline.replace_path_ids:
+                    for old_id, new_id in pipeline.lookup_table_dict.items():
+                        rel_path = rel_path.replace(old_id, new_id)
+                
+                # Build S3 key: output_prefix/archive_name/relative_path
+                # e.g., s3://bucket/processed/study_001/PATIENT001/series1/image1.dcm
+                s3_key = f"{s3_output_prefix.rstrip('/')}/{archive_name}/{rel_path.replace(os.sep, '/')}"
+                
+                # Upload file
+                s3_uri = f"s3://{s3_output_prefix.split('//')[1].split('/')[0]}/{'/'.join(s3_key.split('/')[1:])}" if s3_key.startswith('s3://bucket/') else s3_key
+                
+                # Properly construct S3 URI
+                bucket, _ = s3_handler.parse_s3_uri(s3_output_prefix)
+                key_path = '/'.join([p for p in [
+                    s3_output_prefix.split(bucket + '/')[1] if bucket in s3_output_prefix else '',
+                    archive_name,
+                    rel_path.replace(os.sep, '/')
+                ] if p])
+                
+                s3_uri = f"s3://{bucket}/{key_path}"
+                s3_handler.upload_archive(local_file, s3_uri)  # Reusing upload method for individual files
+                uploaded_files.append(s3_uri)
+        
+        return {
+            'input': s3_input_uri,
+            'output_prefix': f"{s3_output_prefix}/{archive_name}/",
+            'files_processed': result.processed_files,
+            'files_uploaded': len(uploaded_files),
+            'status': 'success',
+            'error': None
+        }
+
+# List of S3 archives to process
+s3_archives = [
+    's3://my-bucket/raw-archives/study_001.tar.gz',
+    's3://my-bucket/raw-archives/study_002.zip',
+    's3://my-bucket/raw-archives/study_003.tar.bz2',
+]
+
+# S3 output location (individual files will be organized under archive name)
+s3_output_prefix = 's3://my-bucket/processed-files/'
+
+# Process archives in parallel
+print("Processing S3 archives and uploading individual files...")
+with ThreadPoolExecutor(max_workers=4) as executor:
+    futures = {
+        executor.submit(process_s3_archive_to_files, s3_uri, s3_output_prefix): s3_uri
+        for s3_uri in s3_archives
+    }
+    
+    results = []
+    for future in tqdm(as_completed(futures), total=len(s3_archives), desc="Archives"):
+        try:
+            result = future.result()
+            results.append(result)
+        except Exception as e:
+            s3_uri = futures[future]
+            results.append({
+                'input': s3_uri,
+                'output_prefix': '',
+                'files_processed': 0,
+                'files_uploaded': 0,
+                'status': 'failed',
+                'error': str(e)
+            })
+
+# Print summary
+print(f"\n{'=' * 80}")
+print("S3 ARCHIVE → INDIVIDUAL FILES PROCESSING SUMMARY")
+print(f"{'=' * 80}")
+successful = sum(1 for r in results if r['status'] == 'success')
+total_files = sum(r['files_processed'] for r in results if r['status'] == 'success')
+total_uploaded = sum(r['files_uploaded'] for r in results if r['status'] == 'success')
+
+print(f"Archives processed: {successful}/{len(results)}")
+print(f"Total DICOM files processed: {total_files}")
+print(f"Total files uploaded to S3: {total_uploaded}\n")
+
+for r in results:
+    status_symbol = "✓" if r['status'] == 'success' else "✗"
+    archive_name = r['input'].split('/')[-1]
+    if r['status'] == 'success':
+        print(f"{status_symbol} {archive_name:40} → {r['files_uploaded']:4} files uploaded to {r['output_prefix']}")
+    else:
+        print(f"{status_symbol} {archive_name:40} → Failed: {r['error']}")
+```
+
+#### Simpler Approach Using Pipeline Directly
+
+For a more integrated approach where the pipeline handles both processing and S3 upload:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from deid_lab.pipeline.batch import BatchPipeline
+from deid_lab.pipeline.s3_archive_handler import S3ArchiveHandler
+import tempfile
+import os
+
+def process_archive_extract_to_s3(s3_archive_uri, s3_output_prefix):
+    """Process S3 archive and upload files individually."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        # Download and extract
+        s3_handler = S3ArchiveHandler(aws_region='us-east-1')
+        local_archive = os.path.join(temp_dir, 'archive')
+        s3_handler.download_archive(s3_archive_uri, local_archive)
+        
+        # Extract locally
+        from deid_lab.pipeline.archive_handler import ArchiveHandler
+        archive_handler = ArchiveHandler()
+        extract_dir = os.path.join(temp_dir, 'extracted')
+        archive_handler.extract_archive(local_archive, extract_dir)
+        
+        # Process and upload to S3 output location
+        # Use archive name as folder in S3
+        archive_name = Path(s3_archive_uri).stem
+        s3_output_uri = f"{s3_output_prefix.rstrip('/')}/{archive_name}/"
+        
+        pipeline = BatchPipeline(
+            recipe_path='./recipe.dicom',
+            enable_ocr=True,
+            compression='jpeg2000',
+            lookup_table='./config/lookup_table.tsv',
+            replace_path_ids=True,
+            preserve_archive_format=False,  # Output individual files
+            aws_region='us-east-1'
+        )
+        
+        # Process files
+        output_dir = os.path.join(temp_dir, 'processed')
+        result = pipeline.run_job(
+            input_dir=extract_dir,
+            output_dir=output_dir
+        )
+        
+        # Upload each file to S3 maintaining structure
+        bucket, base_key = s3_handler.parse_s3_uri(s3_output_uri)
+        for root, _, files in os.walk(output_dir):
+            for file in files:
+                local_path = os.path.join(root, file)
+                rel_path = os.path.relpath(local_path, output_dir)
+                s3_key = f"{base_key}{rel_path.replace(os.sep, '/')}"
+                s3_handler.s3_client.upload_file(local_path, bucket, s3_key)
+        
+        return result.processed_files
+
+# Process multiple archives
+archives = ['s3://bucket/raw/study1.zip', 's3://bucket/raw/study2.tar.gz']
+output_prefix = 's3://bucket/processed/'
+
+with ThreadPoolExecutor(max_workers=4) as executor:
+    results = list(executor.map(
+        lambda uri: process_archive_extract_to_s3(uri, output_prefix),
+        archives
+    ))
+
+print(f"Processed {sum(results)} files from {len(archives)} archives")
+```
+
+#### Output Structure Example
+
+When processing `s3://my-bucket/raw/study_001.tar.gz` with output prefix `s3://my-bucket/processed/`:
+
+```
+Input archive structure:
+  study_001.tar.gz
+    └── PATIENT001/
+        ├── series_001/
+        │   ├── image001.dcm
+        │   └── image002.dcm
+        └── series_002/
+            └── image001.dcm
+
+Output S3 structure (with replace_path_ids=True, PATIENT001→ANON001):
+  s3://my-bucket/processed/study_001/
+    └── ANON001/
+        ├── series_001/
+        │   ├── image001.dcm
+        │   └── image002.dcm
+        └── series_002/
+            └── image001.dcm
+```
+
+#### Performance Notes
+
+- **ThreadPoolExecutor recommended**: File uploads to S3 are I/O-bound
+- **Workers**: Use 4-8 workers for optimal throughput
+- **Memory**: Each worker needs ~1-2GB depending on archive size
+- **Network**: Upload speed directly impacts performance; ensure sufficient bandwidth
+- **Batch uploads**: For very large numbers of files, consider batching uploads or using S3 multipart upload
+
 ---
 
 ## Jupyter Notebook Usage
