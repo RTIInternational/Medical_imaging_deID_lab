@@ -2,7 +2,8 @@
 import logging
 import os
 import re
-from typing import List, Optional, Tuple
+from __future__ import annotations
+
 from datetime import datetime
 import pydicom
 from pydicom.dataset import Dataset, FileDataset
@@ -459,11 +460,7 @@ class DICOMProcessor:
         """
         from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian
         
-        # Set TransferSyntaxUID to ExplicitVRLittleEndian for proper decompression
-        if hasattr(dcm, 'file_meta'):
-            dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
-        
-        # Check if current transfer syntax is compressed
+        # Check if current transfer syntax is compressed BEFORE overwriting
         if not hasattr(dcm, 'file_meta') or not hasattr(dcm.file_meta, 'TransferSyntaxUID'):
             # No transfer syntax info, assume uncompressed
             return
@@ -493,6 +490,9 @@ class DICOMProcessor:
                 logger.debug(f"Pixel data decompressed successfully")
             except Exception as e:
                 logger.warning(f"Failed to decompress pixel data: {e}. Leaving as-is.")
+        else:
+            # Already uncompressed — just ensure consistent transfer syntax
+            dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
 
     @staticmethod
     def _apply_windowing(pixel_array, window_center, window_width):

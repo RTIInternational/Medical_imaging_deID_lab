@@ -4,7 +4,7 @@ import os
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Dict
+from __future__ import annotations
 from tqdm import tqdm
 
 from deid_lab.recipe.parser import RecipeParser

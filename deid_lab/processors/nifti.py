@@ -2,7 +2,8 @@
 import logging
 import json
 import os
-from typing import Optional
+from __future__ import annotations
+
 from datetime import datetime
 import nibabel as nib
 import numpy as np

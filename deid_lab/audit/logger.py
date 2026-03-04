@@ -3,7 +3,8 @@ import json
 import logging
 import os
 from datetime import datetime
-from typing import List
+from __future__ import annotations
+
 from pathlib import Path
 import csv
 

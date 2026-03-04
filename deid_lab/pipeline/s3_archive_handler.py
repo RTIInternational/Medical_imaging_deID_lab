@@ -17,7 +17,9 @@ import logging
 import tempfile
 import shutil
 from pathlib import Path
-from typing import Optional, Dict, Callable
+from __future__ import annotations
+
+from collections.abc import Callable
 from urllib.parse import urlparse
 
 try:
@@ -235,8 +237,10 @@ class S3ArchiveHandler:
             else:
                 temp_base = tempfile.mkdtemp()
 
-            # Download archive from S3
-            local_input_archive = os.path.join(temp_base, "input_archive")
+            # Download archive from S3 — preserve extension for format detection
+            _, s3_key = self.parse_s3_uri(input_s3_uri)
+            s3_filename = os.path.basename(s3_key)
+            local_input_archive = os.path.join(temp_base, s3_filename)
             self.download_archive(input_s3_uri, local_input_archive)
 
             # Detect archive format
@@ -244,39 +248,23 @@ class S3ArchiveHandler:
             if archive_format == ArchiveFormat.UNKNOWN:
                 raise ValueError(f"Unknown archive format for: {input_s3_uri}")
 
-            # Use ArchiveHandler to process the archive
-            processed_dir = os.path.join(temp_base, "processed")
-            os.makedirs(processed_dir, exist_ok=True)
-
-            result = ArchiveHandler.process_archive(
-                input_archive=local_input_archive,
-                output_directory=processed_dir,
-                callback=callback,
-                replace_path_ids=replace_path_ids,
-                lookup_table_dict=lookup_table_dict,
-                preserve_archive_format=preserve_archive_format,
-            )
-
             # Determine output archive path
             if preserve_archive_format:
-                # Get extension from input archive
                 input_ext = self._get_archive_extension(archive_format)
                 local_output_archive = os.path.join(temp_base, f"output{input_ext}")
-                
-                # Re-compress to original format
-                ArchiveHandler.compress_to_archive(
-                    processed_dir,
-                    local_output_archive,
-                    target_format=archive_format,
-                )
             else:
-                # Just use the directory as output - needs to be compressed to upload
                 local_output_archive = os.path.join(temp_base, "output.tar.gz")
-                ArchiveHandler.compress_to_archive(
-                    processed_dir,
-                    local_output_archive,
-                    target_format=ArchiveFormat.TAR_GZ,
-                )
+
+            # Use ArchiveHandler to process the archive
+            # process_archive handles extract → callback → recompress internally
+            ArchiveHandler.process_archive(
+                archive_path=local_input_archive,
+                output_path=local_output_archive,
+                processor_callback=callback,
+                replace_path_ids=replace_path_ids,
+                lookup_table_dict=lookup_table_dict,
+                preserve_format=preserve_archive_format,
+            )
 
             # Upload results to S3
             self.upload_archive(local_output_archive, output_s3_uri)
@@ -285,11 +273,8 @@ class S3ArchiveHandler:
             return {
                 "input_archive": input_s3_uri,
                 "output_archive": output_s3_uri,
-                "extracted_files": result.get("extracted_files", 0),
-                "processed_files": result.get("processed_files", 0),
                 "archive_format": archive_format.value,
                 "output_format": archive_format.value if preserve_archive_format else "tar.gz",
-                "path_ids_replaced": result.get("path_ids_replaced", 0),
             }
 
         except Exception as e:

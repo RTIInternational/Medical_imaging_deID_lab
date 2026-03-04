@@ -1,6 +1,7 @@
 """Recipe parser for pydicom-style de-identification recipes."""
+from __future__ import annotations
+
 import re
-from typing import List, Dict, Tuple, Optional
 from deid_lab.types import (
     Recipe,
     Rule,

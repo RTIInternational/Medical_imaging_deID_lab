@@ -13,12 +13,14 @@ Features:
 
 import os
 import logging
+import sys
 import tempfile
 import shutil
 import zipfile
 import tarfile
 from pathlib import Path
-from typing import Optional, Tuple, Dict, List
+from __future__ import annotations
+
 from enum import Enum
 
 logger = logging.getLogger(__name__)
@@ -119,7 +121,11 @@ class ArchiveHandler:
                     mode = 'r:bz2'
                 
                 with tarfile.open(archive_path, mode) as archive:
-                    archive.extractall(extract_dir)
+                    # Use filter='data' on Python 3.11.4+ for security (PEP 706)
+                    if sys.version_info >= (3, 11, 4):
+                        archive.extractall(extract_dir, filter='data')
+                    else:
+                        archive.extractall(extract_dir)
                 logger.info(f"✓ Extracted TAR archive: {archive_path} → {extract_dir}")
             
             return True
