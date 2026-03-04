@@ -48,9 +48,20 @@ class OCREngine:
                     logger.info("PaddleOCR initialized (CPU-only fallback)")
                 else:
                     raise
-        except ImportError:
-            logger.error("PaddleOCR not installed. Install with: pip install paddleocr")
-            self.ocr = None
+        except ImportError as exc:
+            logger.error(
+                "PaddleOCR import failed: %s. "
+                "Install with: pip install 'paddleocr>=2.9.0' paddlepaddle",
+                exc,
+            )
+            raise
+        except Exception as exc:
+            logger.error(
+                "PaddleOCR initialization failed (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+            raise
 
     def extract_text_boxes(self, image: np.ndarray) -> List[TextBox]:
         """Extract text boxes from image using PaddleOCR."""
