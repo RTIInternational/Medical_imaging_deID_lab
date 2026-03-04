@@ -41,10 +41,23 @@ def setup_logging_to_file(output_dir: str = "./pipeline_logs"):
         
         def close(self):
             self.log.close()
+        
+        def isatty(self):
+            return hasattr(self.terminal, 'isatty') and self.terminal.isatty()
+        
+        @property
+        def encoding(self):
+            return getattr(self.terminal, 'encoding', 'utf-8')
     
-    # Redirect stdout and stderr
-    sys.stdout = DualWriter(log_file, sys.stdout)
-    sys.stderr = DualWriter(log_file, sys.stderr)
+    # Save original streams (guard against re-running)
+    if not hasattr(sys, '_original_stdout'):
+        sys._original_stdout = sys.stdout
+    if not hasattr(sys, '_original_stderr'):
+        sys._original_stderr = sys.stderr
+    
+    # Redirect stdout and stderr (always from originals to prevent nesting)
+    sys.stdout = DualWriter(log_file, sys._original_stdout)
+    sys.stderr = DualWriter(log_file, sys._original_stderr)
     
     print(f"✓ Logging initialized. Output will be saved to: {log_file}")
     return log_file
@@ -203,16 +216,19 @@ def monitor_pipeline_execution(pipeline, input_dir, output_dir, log_dir="./pipel
     def monitor_resources():
         """Background thread to monitor CPU, memory, disk."""
         while not stop_monitoring.is_set():
-            resource_info = {
-                "timestamp": datetime.now().isoformat(),
-                "cpu_percent": psutil.cpu_percent(interval=1),
-                "memory_percent": psutil.virtual_memory().percent,
-                "memory_available_gb": psutil.virtual_memory().available / (1024**3),
-                "disk_usage_percent": psutil.disk_usage('/').percent,
-            }
-            
-            with open(monitor_log, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(resource_info) + "\n")
+            try:
+                resource_info = {
+                    "timestamp": datetime.now().isoformat(),
+                    "cpu_percent": psutil.cpu_percent(interval=1),
+                    "memory_percent": psutil.virtual_memory().percent,
+                    "memory_available_gb": round(psutil.virtual_memory().available / (1024**3), 2),
+                    "disk_usage_percent": psutil.disk_usage('/').percent,
+                }
+                
+                with open(monitor_log, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps(resource_info) + "\n")
+            except Exception:
+                pass  # Don't let monitoring errors crash the pipeline
             
             time.sleep(check_interval)
     
