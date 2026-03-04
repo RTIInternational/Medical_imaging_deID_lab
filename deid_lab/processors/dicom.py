@@ -19,9 +19,14 @@ from deid_lab.types import (
     FileAuditLog,
     Coordinate,
     FillColor,
+    BoundingBoxRule,
 )
 from deid_lab.recipe.engine import RuleEngine
 from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
+from deid_lab.redaction.tag_based_boxes import (
+    evaluate_and_draw as _evaluate_and_draw_boxes,
+    load_rules_from_json as load_box_rules_from_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +100,8 @@ class DICOMProcessor:
         lookup_table: Optional[str] = None,
         mark_pii_mode: bool = False,
         custom_pii_patterns: Optional[str] = None,
+        bounding_box_rules: Optional[list[BoundingBoxRule]] = None,
+        bounding_box_rules_path: Optional[str] = None,
     ):
         """
         Initialize DICOM processor.
@@ -107,6 +114,10 @@ class DICOMProcessor:
             compression: Compression method ('none', 'jpeg', 'jpeg2000', 'rle')
             lookup_table: Path to lookup table TSV file for PatientID/PatientName replacement
             custom_pii_patterns: Path to JSON file of custom regex PII patterns
+            bounding_box_rules: Pre-built list of BoundingBoxRule objects that
+                draw custom boxes on images based on DICOM tag values.
+            bounding_box_rules_path: Path to a JSON file defining bounding-box
+                rules.  Ignored when *bounding_box_rules* is provided.
         """
         self.recipe = recipe
         self.rule_engine = RuleEngine()
@@ -119,6 +130,20 @@ class DICOMProcessor:
         self.lookup_table_dict = {}
         if lookup_table:
             self._load_lookup_table(lookup_table)
+
+        # --- Bounding-box rules (tag-based) --------------------------------
+        if bounding_box_rules is not None:
+            self.bounding_box_rules: list[BoundingBoxRule] = list(bounding_box_rules)
+        elif bounding_box_rules_path is not None:
+            self.bounding_box_rules = load_box_rules_from_json(bounding_box_rules_path)
+        else:
+            self.bounding_box_rules = []
+
+        if self.bounding_box_rules:
+            logger.warning(
+                "✓ Loaded %d tag-based bounding-box rule(s)",
+                len(self.bounding_box_rules),
+            )
 
         if enable_ocr:
             logger.warning("✓ Initializing PII detector...")
@@ -198,6 +223,11 @@ class DICOMProcessor:
 
             # Apply header de-identification
             self._apply_header_actions(dcm, audit)
+
+            # Apply tag-based bounding boxes (before OCR so the boxes don't
+            # get picked up by the text detector).
+            if self.bounding_box_rules and self._has_pixel_data(dcm):
+                self._apply_tag_based_boxes(dcm, audit)
 
             # Apply pixel redaction if needed
             pixel_modified = False
@@ -300,6 +330,60 @@ class DICOMProcessor:
 
             except Exception as e:
                 logger.warning(f"Error applying regex removal '{removal.pattern}': {e}")
+
+    def _apply_tag_based_boxes(self, dcm: Dataset, audit: FileAuditLog) -> bool:
+        """Draw custom bounding boxes on the image based on DICOM header tags.
+
+        Evaluates every :class:`BoundingBoxRule` against the dataset.  For each
+        rule whose conditions match, the specified boxes are drawn on the pixel
+        data in either ``filled`` (obscure) or ``outline`` mode.
+
+        Returns:
+            True if pixel data was modified, False otherwise.
+        """
+        try:
+            pixel_array = dcm.pixel_array
+            if pixel_array is None or pixel_array.size == 0:
+                return False
+
+            # For multi-frame, operate on the first frame
+            target = pixel_array
+            multi_frame = False
+            if pixel_array.ndim == 3 and pixel_array.shape[-1] not in (3, 4):
+                target = pixel_array[0]
+                multi_frame = True
+            elif pixel_array.ndim > 3:
+                return False
+
+            modified, audit_entries = _evaluate_and_draw_boxes(
+                dcm, target, self.bounding_box_rules
+            )
+
+            if not audit_entries:
+                return False
+
+            # Write modified pixels back
+            if multi_frame:
+                final = pixel_array.copy()
+                final[0] = modified
+            else:
+                final = modified
+
+            dcm.PixelData = final.tobytes()
+
+            # Record in audit log
+            if not hasattr(audit, "tag_based_boxes_drawn"):
+                audit.tag_based_boxes_drawn = []
+            audit.tag_based_boxes_drawn = audit_entries  # type: ignore[attr-defined]
+
+            logger.info(
+                "Tag-based bounding boxes: drew %d box(es)", len(audit_entries)
+            )
+            return True
+
+        except Exception as exc:
+            logger.warning("Error applying tag-based bounding boxes: %s", exc)
+            return False
 
     def _apply_pixel_redaction(self, dcm: Dataset, audit: FileAuditLog, input_path: str) -> bool:
         """Apply pixel-level redaction using OCR and PII detection.

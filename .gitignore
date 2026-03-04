@@ -143,3 +143,4 @@ input_files/
 *.csv
 !recipes/*.dicom
 !examples/
+!examples/*.json

@@ -27,6 +27,12 @@ class FillColor(str, Enum):
     WHITE = "white"
 
 
+class BoxMode(str, Enum):
+    """Drawing mode for tag-based bounding boxes."""
+    OUTLINE = "outline"
+    FILLED = "filled"
+
+
 @dataclass
 class Coordinate:
     """Rectangle coordinates (x, y, width, height)."""
@@ -52,6 +58,31 @@ class Rule:
     predicates: List[List[PredicateComparison]]  # List of AND groups; outer list is OR
     pixel_redaction: List[Coordinate] = field(default_factory=list)
     fill_color: FillColor = FillColor.BLACK
+
+
+@dataclass
+class BoundingBoxRule:
+    """Rule to draw bounding boxes on an image based on DICOM header tag values.
+
+    When all conditions in an AND-group are satisfied (groups are OR-ed),
+    the specified boxes are drawn on the image in the chosen mode.
+
+    Attributes:
+        name: Human-readable name for this rule (e.g. "GE Ultrasound Patient Banner").
+        conditions: Predicate groups using the same structure as recipe rules —
+                    outer list is OR, inner list is AND.
+        boxes: Bounding box coordinates to draw when conditions are met.
+        mode: ``BoxMode.OUTLINE`` draws a rectangle border;
+              ``BoxMode.FILLED`` fills the rectangle to obscure content.
+        color: RGB tuple for the box colour (default black).
+        thickness: Line thickness in pixels for outline mode (ignored when filled).
+    """
+    name: str
+    conditions: List[List[PredicateComparison]]
+    boxes: List[Coordinate]
+    mode: BoxMode = BoxMode.FILLED
+    color: tuple = (0, 0, 0)
+    thickness: int = 2
 
 
 @dataclass
@@ -103,6 +134,7 @@ class FileAuditLog:
     tags_replaced: Dict[str, Any] = field(default_factory=dict)
     tags_removed: List[str] = field(default_factory=list)
     pixel_regions_redacted: List[Dict[str, int]] = field(default_factory=list)
+    tag_based_boxes_drawn: List[Dict[str, Any]] = field(default_factory=list)
     detected_pii: List[Dict[str, Any]] = field(default_factory=list)
     processing_time_sec: float = 0.0
     errors: List[str] = field(default_factory=list)

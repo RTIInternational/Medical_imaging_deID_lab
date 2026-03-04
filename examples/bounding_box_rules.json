@@ -1,0 +1,66 @@
+[
+  {
+    "name": "GE Ultrasound Patient Banner",
+    "conditions": [
+      [
+        {"operator": "contains", "tag": "Manufacturer", "value": "GE"},
+        {"operator": "equals",   "tag": "Modality",     "value": "US"}
+      ]
+    ],
+    "boxes": [
+      {"x": 0, "y": 0, "width": 640, "height": 60},
+      {"x": 0, "y": 420, "width": 200, "height": 60}
+    ],
+    "mode": "filled",
+    "color": [0, 0, 0],
+    "thickness": 2
+  },
+  {
+    "name": "Philips MR Header Strip",
+    "conditions": [
+      [
+        {"operator": "contains", "tag": "Manufacturer", "value": "Philips"},
+        {"operator": "equals",   "tag": "Modality",     "value": "MR"}
+      ]
+    ],
+    "boxes": [
+      {"x": 0, "y": 0, "width": 512, "height": 40}
+    ],
+    "mode": "filled",
+    "color": [0, 0, 0]
+  },
+  {
+    "name": "Secondary Capture Burned-In Annotation Outline",
+    "conditions": [
+      [
+        {"operator": "equals", "tag": "BurnedInAnnotation", "value": "YES"},
+        {"operator": "equals", "tag": "Modality",            "value": "SC"}
+      ]
+    ],
+    "boxes": [
+      {"x": 0, "y": 0, "width": 800, "height": 80}
+    ],
+    "mode": "outline",
+    "color": [255, 0, 0],
+    "thickness": 3
+  },
+  {
+    "name": "Siemens CT Scout – OR conditions example",
+    "conditions": [
+      [
+        {"operator": "contains", "tag": "Manufacturer", "value": "SIEMENS"},
+        {"operator": "contains", "tag": "SeriesDescription", "value": "Scout"}
+      ],
+      [
+        {"operator": "contains", "tag": "Manufacturer", "value": "SIEMENS"},
+        {"operator": "contains", "tag": "SeriesDescription", "value": "Topogram"}
+      ]
+    ],
+    "boxes": [
+      {"x": 0, "y": 0, "width": 512, "height": 50},
+      {"x": 0, "y": 462, "width": 512, "height": 50}
+    ],
+    "mode": "filled",
+    "color": [0, 0, 0]
+  }
+]
