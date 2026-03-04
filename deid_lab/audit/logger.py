@@ -1,10 +1,10 @@
 """Audit logging and reporting."""
+from __future__ import annotations
+
 import json
 import logging
 import os
 from datetime import datetime
-from __future__ import annotations
-
 from pathlib import Path
 import csv
 

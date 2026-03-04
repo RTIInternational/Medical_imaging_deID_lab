@@ -11,6 +11,8 @@ Features:
     - Support for both compressed and uncompressed output
 """
 
+from __future__ import annotations
+
 import os
 import logging
 import sys
@@ -19,8 +21,6 @@ import shutil
 import zipfile
 import tarfile
 from pathlib import Path
-from __future__ import annotations
-
 from enum import Enum
 
 logger = logging.getLogger(__name__)

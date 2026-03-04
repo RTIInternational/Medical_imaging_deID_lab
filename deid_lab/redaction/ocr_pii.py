@@ -1,4 +1,5 @@
 """Pixel redaction using PaddleOCR and GLiNER for PII detection."""
+from __future__ import annotations
 
 import logging
 import os
@@ -7,7 +8,6 @@ import sys
 import traceback
 import json
 from dataclasses import dataclass
-from __future__ import annotations
 
 import cv2
 import numpy as np

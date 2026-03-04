@@ -12,13 +12,13 @@ Features:
     - Credentials from environment, config, or explicit parameters
 """
 
+from __future__ import annotations
+
 import os
 import logging
 import tempfile
 import shutil
 from pathlib import Path
-from __future__ import annotations
-
 from collections.abc import Callable
 from urllib.parse import urlparse
 

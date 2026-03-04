@@ -1,9 +1,9 @@
 """DICOM file processing and de-identification."""
+from __future__ import annotations
+
 import logging
 import os
 import re
-from __future__ import annotations
-
 from datetime import datetime
 import pydicom
 from pydicom.dataset import Dataset, FileDataset

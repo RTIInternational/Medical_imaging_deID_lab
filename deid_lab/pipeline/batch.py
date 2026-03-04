@@ -1,10 +1,11 @@
 """Pipeline orchestration for batch de-identification."""
+from __future__ import annotations
+
 import logging
 import os
 import uuid
 from datetime import datetime
 from pathlib import Path
-from __future__ import annotations
 from tqdm import tqdm
 
 from deid_lab.recipe.parser import RecipeParser
