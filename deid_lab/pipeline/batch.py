@@ -55,6 +55,7 @@ class BatchPipeline:
         aws_access_key_id: Optional[str] = None,
         aws_secret_access_key: Optional[str] = None,
         aws_region: str = "us-east-1",
+        detect_all_text: bool = False,
     ):
         """
         Initialize batch pipeline.
@@ -73,6 +74,8 @@ class BatchPipeline:
             aws_access_key_id: AWS access key ID for S3 operations (optional, uses default credential chain if not provided)
             aws_secret_access_key: AWS secret access key for S3 operations (optional)
             aws_region: AWS region for S3 operations (default: us-east-1)
+            detect_all_text: If True, record ALL OCR-detected text (not just PII)
+                in audit logs and CSV exports.  Requires mark_pii_mode=True.
         """
         self.recipe_path = recipe_path
         self.enable_ocr = enable_ocr
@@ -84,6 +87,7 @@ class BatchPipeline:
         self.custom_pii_patterns = custom_pii_patterns
         self.replace_path_ids = replace_path_ids
         self.preserve_archive_format = preserve_archive_format
+        self.detect_all_text = detect_all_text
         
         # Load lookup table for path replacement
         self.lookup_table_dict: Dict[str, str] = {}
@@ -103,6 +107,7 @@ class BatchPipeline:
             lookup_table=lookup_table,
             mark_pii_mode=mark_pii_mode,
             custom_pii_patterns=custom_pii_patterns,
+            detect_all_text=detect_all_text,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         
@@ -443,9 +448,11 @@ class BatchPipeline:
             # Generate report
             self._generate_job_report(audit_dir, job_id)
             
-            # Export detected PII if marking mode is enabled
+            # Export detected PII / text if marking mode is enabled
             if self.mark_pii_mode and self.pii_output_file:
-                self._export_detected_pii(audit_dir, self.pii_output_file)
+                self._export_detected_pii(
+                    audit_dir, self.pii_output_file, include_all_text=self.detect_all_text
+                )
 
         except Exception as e:
             logger.error(f"Job {job_id} failed: {e}")
@@ -569,12 +576,19 @@ class BatchPipeline:
         summary = report_gen.generate_summary()
         logger.info(f"Job {job_id} summary: {summary}")
 
-    def _export_detected_pii(self, audit_dir: str, output_file: str):
-        """Export all detected PII to a CSV file.
+    def _export_detected_pii(
+        self,
+        audit_dir: str,
+        output_file: str,
+        include_all_text: bool = False,
+    ):
+        """Export detected PII (or all OCR text) to a CSV file.
         
         Args:
             audit_dir: Directory containing audit.jsonl file
             output_file: Path to output CSV file
+            include_all_text: If True, export ALL detected text (from the
+                ``detected_text`` audit field) instead of only PII.
         """
         import json
         import csv
@@ -584,48 +598,71 @@ class BatchPipeline:
             logger.warning(f"Audit file not found: {audit_jsonl}")
             return
         
-        pii_records = []
+        records: list[dict] = []
         
         try:
             with open(audit_jsonl, 'r') as f:
                 for line in f:
                     try:
                         entry = json.loads(line)
-                        if entry.get('detected_pii'):
+                        file_basename = os.path.basename(entry.get('file_path', 'unknown'))
+                        file_path = entry.get('file_path', '')
+
+                        if include_all_text and entry.get('detected_text'):
+                            # Export every OCR text box (PII and non-PII)
+                            for text_entry in entry['detected_text']:
+                                records.append({
+                                    'filename': file_basename,
+                                    'filepath': file_path,
+                                    'frame': text_entry.get('frame', 0),
+                                    'is_pii': text_entry.get('is_pii', False),
+                                    'pii_type': text_entry.get('pii_type') or '',
+                                    'detected_text': text_entry.get('text', ''),
+                                    'x': text_entry.get('x', ''),
+                                    'y': text_entry.get('y', ''),
+                                    'width': text_entry.get('width', ''),
+                                    'height': text_entry.get('height', ''),
+                                })
+                        elif entry.get('detected_pii'):
+                            # Export PII-only records
                             for pii in entry['detected_pii']:
-                                record = {
-                                    'filename': os.path.basename(entry.get('file_path', 'unknown')),
-                                    'filepath': entry.get('file_path', ''),
+                                records.append({
+                                    'filename': file_basename,
+                                    'filepath': file_path,
                                     'frame': pii.get('frame', 0),
+                                    'is_pii': True,
                                     'pii_type': pii.get('pii_type', 'unknown'),
                                     'detected_text': pii.get('text', ''),
                                     'x': pii.get('x', ''),
                                     'y': pii.get('y', ''),
                                     'width': pii.get('width', ''),
                                     'height': pii.get('height', ''),
-                                }
-                                pii_records.append(record)
+                                })
                     except json.JSONDecodeError:
                         continue
             
             # Write to CSV
-            if pii_records:
-                output_dir = os.path.dirname(output_file)
-                if output_dir:
-                    os.makedirs(output_dir, exist_ok=True)
+            if records:
+                output_dir_path = os.path.dirname(output_file)
+                if output_dir_path:
+                    os.makedirs(output_dir_path, exist_ok=True)
 
+                fieldnames = [
+                    'filename', 'filepath', 'frame', 'is_pii',
+                    'pii_type', 'detected_text', 'x', 'y', 'width', 'height',
+                ]
                 with open(output_file, 'w', newline='', encoding='utf-8') as f:
-                    fieldnames = ['filename', 'filepath', 'frame', 'pii_type', 'detected_text', 'x', 'y', 'width', 'height']
                     writer = csv.DictWriter(f, fieldnames=fieldnames)
                     writer.writeheader()
-                    writer.writerows(pii_records)
+                    writer.writerows(records)
                 
-                logger.info(f"✓ Exported {len(pii_records)} detected PII entries to {output_file}")
+                label = "text" if include_all_text else "PII"
+                logger.info(f"✓ Exported {len(records)} detected {label} entries to {output_file}")
             else:
-                logger.info("No PII detected in any files")
+                logger.info("No text detected in any files")
                 
         except Exception as e:
-            logger.error(f"Error exporting detected PII: {e}")
+            logger.error(f"Error exporting detected text/PII: {e}")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

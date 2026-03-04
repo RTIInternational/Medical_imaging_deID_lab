@@ -102,6 +102,7 @@ class DICOMProcessor:
         custom_pii_patterns: Optional[str] = None,
         bounding_box_rules: Optional[list[BoundingBoxRule]] = None,
         bounding_box_rules_path: Optional[str] = None,
+        detect_all_text: bool = False,
     ):
         """
         Initialize DICOM processor.
@@ -118,11 +119,15 @@ class DICOMProcessor:
                 draw custom boxes on images based on DICOM tag values.
             bounding_box_rules_path: Path to a JSON file defining bounding-box
                 rules.  Ignored when *bounding_box_rules* is provided.
+            detect_all_text: If True, record *all* OCR-detected text in the
+                audit log (``detected_text`` field), not only PII.  Requires
+                ``mark_pii_mode=True``.
         """
         self.recipe = recipe
         self.rule_engine = RuleEngine()
         self.enable_ocr = enable_ocr
         self.mark_pii_mode = mark_pii_mode
+        self.detect_all_text = detect_all_text
         self.compression = (compression or "none").lower()
         self._validate_compression_method()
         
@@ -455,6 +460,26 @@ class DICOMProcessor:
                         }
                         for box in detected_pii
                     ]
+
+                    # Record ALL text boxes when detect_all_text is enabled
+                    if self.detect_all_text:
+                        # Run PII detection on boxes that weren't already classified
+                        for box in text_boxes:
+                            if box.pii_type is None:
+                                box.pii_type = self.pii_detector.detect_pii(box.text)
+                        audit.detected_text = [
+                            {
+                                "text": box.text,
+                                "pii_type": box.pii_type,
+                                "is_pii": box.pii_type is not None,
+                                "frame": frame_index,
+                                "x": box.x,
+                                "y": box.y,
+                                "width": box.width,
+                                "height": box.height,
+                            }
+                            for box in text_boxes
+                        ]
                     
                     if debug_ocr:
                         for box in detected_pii:

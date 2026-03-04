@@ -136,6 +136,7 @@ class FileAuditLog:
     pixel_regions_redacted: List[Dict[str, int]] = field(default_factory=list)
     tag_based_boxes_drawn: List[Dict[str, Any]] = field(default_factory=list)
     detected_pii: List[Dict[str, Any]] = field(default_factory=list)
+    detected_text: List[Dict[str, Any]] = field(default_factory=list)
     processing_time_sec: float = 0.0
     errors: List[str] = field(default_factory=list)
     success: bool = True
