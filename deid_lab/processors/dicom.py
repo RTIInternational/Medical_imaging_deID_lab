@@ -239,10 +239,10 @@ class DICOMProcessor:
             if self.enable_ocr and self._has_pixel_data(dcm):
                 pixel_modified = self._apply_pixel_redaction(dcm, audit, input_path)
 
-            # Always decompress before applying new compression
-            # This is needed even if no pixels were modified, because we might be
-            # recompressing with a different compression method
-            if self.compression != "none" and self._has_pixel_data(dcm):
+            # If any step modified pixels (tag-based boxes, OCR, etc.) the raw
+            # bytes were written back to PixelData.  The transfer syntax must
+            # be switched to uncompressed so pydicom can save the file.
+            if self._has_pixel_data(dcm):
                 self._decompress_if_needed(dcm)
 
             # Apply compression if requested
