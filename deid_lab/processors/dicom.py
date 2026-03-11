@@ -1,10 +1,14 @@
 """DICOM file processing and de-identification."""
 from __future__ import annotations
 
+import hashlib
+import io
 import logging
 import os
 import re
 from datetime import datetime
+from typing import Optional, Tuple
+
 import pydicom
 from pydicom.dataset import Dataset, FileDataset
 from pydicom.uid import generate_uid
@@ -261,6 +265,85 @@ class DICOMProcessor:
 
         audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
         return audit
+
+    def process_bytes(
+        self,
+        data: bytes,
+        file_label: str,
+        output_path: Optional[str] = None,
+    ) -> Tuple[FileAuditLog, Optional[bytes]]:
+        """Process a DICOM file from raw bytes without requiring disk I/O.
+
+        This method mirrors :meth:`process_file` but accepts the file content
+        as a ``bytes`` object (e.g. streamed from S3).  When *output_path* is
+        ``None`` the processed DICOM is returned as bytes; otherwise it is
+        written to *output_path* on disk.
+
+        Args:
+            data: Raw DICOM file bytes.
+            file_label: Human-readable label used in the audit log (e.g. the
+                S3 key or original filename).
+            output_path: Optional filesystem path.  When provided the
+                processed DICOM is saved here **and** returned as bytes.
+
+        Returns:
+            A 2-tuple ``(audit, output_bytes)`` where *output_bytes* is the
+            serialised DICOM (or ``None`` when processing fails).
+        """
+        start_time = datetime.now()
+
+        input_hash = hashlib.sha256(data).hexdigest()
+        audit = FileAuditLog(
+            file_path=file_label,
+            file_type="dicom",
+            input_hash=input_hash,
+        )
+
+        output_bytes: Optional[bytes] = None
+
+        try:
+            # Read DICOM from bytes
+            dcm = pydicom.dcmread(io.BytesIO(data), force=True)
+
+            # Apply header de-identification
+            self._apply_header_actions(dcm, audit)
+
+            # Apply tag-based bounding boxes
+            if self.bounding_box_rules and self._has_pixel_data(dcm):
+                self._apply_tag_based_boxes(dcm, audit)
+
+            # Apply pixel redaction / marking
+            pixel_modified = False
+            if self.enable_ocr and self._has_pixel_data(dcm):
+                pixel_modified = self._apply_pixel_redaction(dcm, audit, file_label)
+
+            if self._has_pixel_data(dcm):
+                self._decompress_if_needed(dcm)
+
+            if self.compression != "none":
+                self._apply_compression(dcm)
+
+            # Serialise processed DICOM to bytes
+            buf = io.BytesIO()
+            dcm.save_as(buf, write_like_original=False)
+            output_bytes = buf.getvalue()
+
+            # Optionally persist to disk as well
+            if output_path:
+                os.makedirs(os.path.dirname(output_path), exist_ok=True)
+                with open(output_path, "wb") as fh:
+                    fh.write(output_bytes)
+
+            audit.output_hash = hashlib.sha256(output_bytes).hexdigest()
+            audit.success = True
+
+        except Exception as e:
+            logger.error(f"Error processing {file_label}: {e}")
+            audit.errors.append(str(e))
+            audit.success = False
+
+        audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
+        return audit, output_bytes
 
     def _apply_header_actions(self, dcm: Dataset, audit: FileAuditLog):
         """Apply header de-identification actions."""

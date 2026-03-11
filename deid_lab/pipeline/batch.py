@@ -564,6 +564,26 @@ class BatchPipeline:
 
         return audit
 
+    def process_dicom_bytes(
+        self,
+        data: bytes,
+        file_label: str,
+        output_path: str | None = None,
+    ) -> tuple:
+        """Process a single DICOM from raw bytes (e.g. streamed from S3).
+
+        Delegates to ``DICOMProcessor.process_bytes()``.
+
+        Args:
+            data: Raw DICOM file content.
+            file_label: Identifier for audit/logging (e.g. S3 key).
+            output_path: Optional path to persist the processed file.
+
+        Returns:
+            ``(FileAuditLog, bytes | None)``
+        """
+        return self.dicom_processor.process_bytes(data, file_label, output_path)
+
     def _generate_job_report(self, audit_dir: str, job_id: str):
         """Generate job report."""
         report_gen = ReportGenerator(audit_dir)
