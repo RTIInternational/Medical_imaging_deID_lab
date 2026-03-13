@@ -1,22 +1,556 @@
-"""Command-line interface for DEID Lab."""
+"""Command-line interface for DEID Lab.
+
+Provides ``scan`` and ``redact`` subcommands that mirror the
+functionality of the unified Jupyter notebook, plus a ``report``
+command and a deprecated ``run`` alias for backward compatibility.
+"""
+from __future__ import annotations
+
+import csv
+import json
 import logging
+import os
+import re
 import sys
+import tempfile
+import time
+import warnings
+from datetime import datetime
 from pathlib import Path
+from typing import List, Optional, Tuple
 
 import click
+from tqdm import tqdm
 
 from deid_lab import __version__
 from deid_lab.pipeline.batch import BatchPipeline
+from deid_lab.pipeline.archive_handler import ArchiveHandler
 from deid_lab.audit.logger import ReportGenerator
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
 logger = logging.getLogger(__name__)
 
+# ────────────────────────────────────────────────────────────
+# Constants
+# ────────────────────────────────────────────────────────────
+DICOM_EXTENSIONS = {".dcm", ".dicom", ".ima", ""}
+ARCHIVE_EXTENSIONS = {".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2"}
 
+
+# ────────────────────────────────────────────────────────────
+# Helpers — file classification & discovery
+# ────────────────────────────────────────────────────────────
+def _is_dicom_file(filename: str) -> bool:
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in DICOM_EXTENSIONS and ext != "":
+        return True
+    basename = os.path.basename(filename)
+    if "." in basename and re.match(r"^[\d.]+$", basename):
+        return True
+    if ext == "" and basename and not basename.startswith("."):
+        return True
+    return False
+
+
+def _is_archive_file(filename: str) -> bool:
+    fl = filename.lower()
+    return any(fl.endswith(ext) for ext in ARCHIVE_EXTENSIONS)
+
+
+def _discover_local_files(root_dir: str) -> Tuple[List[str], List[str]]:
+    """Walk *root_dir* and return ``(dicom_files, archive_files)``."""
+    dicom_files: list[str] = []
+    archive_files: list[str] = []
+    for root, _dirs, files in os.walk(root_dir):
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            if _is_archive_file(fname):
+                archive_files.append(fpath)
+            elif _is_dicom_file(fname):
+                dicom_files.append(fpath)
+    return dicom_files, archive_files
+
+
+def _list_s3_objects(
+    bucket: str,
+    prefix: str,
+    exclude_dir: Optional[str],
+    s3_client,
+) -> Tuple[List[str], List[str]]:
+    """List S3 objects under *prefix*, split into loose DICOM and archives."""
+    paginator = s3_client.get_paginator("list_objects_v2")
+    loose: list[str] = []
+    archives: list[str] = []
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if key.endswith("/"):
+                continue
+            if exclude_dir and exclude_dir in key:
+                continue
+            fname = os.path.basename(key)
+            if _is_archive_file(fname):
+                archives.append(key)
+            elif _is_dicom_file(fname):
+                loose.append(key)
+    return loose, archives
+
+
+# ────────────────────────────────────────────────────────────
+# Helpers — streaming processors
+# ────────────────────────────────────────────────────────────
+def _process_s3_loose(bucket, key, pipeline, s3_client, output_prefix, mode):
+    from deid_lab.types import FileAuditLog
+    from deid_lab.pipeline.s3_archive_handler import S3ArchiveHandler
+
+    try:
+        data = s3_client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        audit, out_bytes = pipeline.process_dicom_bytes(
+            data, f"s3://{bucket}/{key}", output_path=None
+        )
+        if mode == "redact" and out_bytes and output_prefix:
+            ob, op = S3ArchiveHandler.parse_s3_uri(output_prefix)
+            ok = f"{op.rstrip('/')}/{os.path.basename(key)}"
+            s3_client.put_object(Bucket=ob, Key=ok, Body=out_bytes)
+        return audit
+    except Exception as exc:
+        logger.error("Error processing s3://%s/%s: %s", bucket, key, exc)
+        return FileAuditLog(
+            file_path=f"s3://{bucket}/{key}",
+            file_type="dicom",
+            input_hash="",
+            errors=[str(exc)],
+            success=False,
+        )
+
+
+def _process_s3_archive(bucket, key, pipeline, s3_client, output_prefix, mode):
+    from deid_lab.pipeline.s3_archive_handler import S3ArchiveHandler
+
+    audits: list = []
+    archive_name = os.path.splitext(os.path.basename(key))[0]
+    with tempfile.TemporaryDirectory() as tmp:
+        local_arc = os.path.join(tmp, os.path.basename(key))
+        extract_dir = os.path.join(tmp, "extracted")
+        os.makedirs(extract_dir, exist_ok=True)
+        s3_client.download_file(bucket, key, local_arc)
+        ArchiveHandler.extract_archive(local_arc, extract_dir)
+        for root, _d, files in os.walk(extract_dir):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                if not _is_dicom_file(fname):
+                    continue
+                rel = os.path.relpath(fpath, extract_dir)
+                label = f"s3://{bucket}/{key}!{rel}"
+                with open(fpath, "rb") as fh:
+                    data = fh.read()
+                audit, out_bytes = pipeline.process_dicom_bytes(data, label)
+                if mode == "redact" and out_bytes and output_prefix:
+                    ob, op = S3ArchiveHandler.parse_s3_uri(output_prefix)
+                    ok = f"{op.rstrip('/')}/{archive_name}/{rel.replace(os.sep, '/')}"
+                    s3_client.put_object(Bucket=ob, Key=ok, Body=out_bytes)
+                audits.append(audit)
+    return audits
+
+
+def _process_local_dicom(filepath, pipeline, output_dir, input_root, mode):
+    with open(filepath, "rb") as fh:
+        data = fh.read()
+    out_path = None
+    if mode == "redact" and output_dir:
+        rel = os.path.relpath(filepath, input_root)
+        out_path = os.path.join(output_dir, rel)
+    audit, _ = pipeline.process_dicom_bytes(data, filepath, output_path=out_path)
+    return audit
+
+
+def _process_local_archive(archive_path, pipeline, output_dir, mode):
+    audits: list = []
+    archive_name = os.path.splitext(os.path.basename(archive_path))[0]
+    with tempfile.TemporaryDirectory() as tmp:
+        extract_dir = os.path.join(tmp, "extracted")
+        os.makedirs(extract_dir, exist_ok=True)
+        ArchiveHandler.extract_archive(archive_path, extract_dir)
+        for root, _d, files in os.walk(extract_dir):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                if not _is_dicom_file(fname):
+                    continue
+                rel = os.path.relpath(fpath, extract_dir)
+                label = f"{archive_path}!{rel}"
+                with open(fpath, "rb") as fh:
+                    data = fh.read()
+                out_path = None
+                if mode == "redact" and output_dir:
+                    out_path = os.path.join(output_dir, archive_name, rel)
+                audit, _ = pipeline.process_dicom_bytes(data, label, output_path=out_path)
+                audits.append(audit)
+    return audits
+
+
+# ────────────────────────────────────────────────────────────
+# Helpers — file selection & filtering
+# ────────────────────────────────────────────────────────────
+def _apply_filters_and_selection(
+    pool: List[str],
+    path_filters: Tuple[str, ...],
+    require_all: bool,
+    start_index: int,
+    max_files: Optional[int],
+    file_indices: Optional[str],
+) -> List[str]:
+    """Apply path filters then index/count limits to a file list."""
+    if path_filters:
+        terms = list(path_filters)
+        if require_all:
+            pool = [p for p in pool if all(t.lower() in p.lower() for t in terms)]
+        else:
+            pool = [p for p in pool if any(t.lower() in p.lower() for t in terms)]
+
+    if file_indices is not None:
+        indices = [int(i.strip()) for i in file_indices.split(",") if i.strip()]
+        pool = [pool[i] for i in indices if i < len(pool)]
+    else:
+        end = (start_index + max_files) if max_files else len(pool)
+        pool = pool[start_index:end]
+
+    return pool
+
+
+# ────────────────────────────────────────────────────────────
+# Helpers — structured logging
+# ────────────────────────────────────────────────────────────
+def _setup_structured_logging(log_dir: str, mode: str):
+    """Create per-run log files and configure the deid_lab logger."""
+    os.makedirs(log_dir, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    debug_path = os.path.join(log_dir, f"{mode}_{ts}_debug.log")
+    errors_path = os.path.join(log_dir, f"{mode}_{ts}_errors.jsonl")
+
+    # File handler for deid_lab logger
+    deid_logger = logging.getLogger("deid_lab")
+    deid_logger.setLevel(logging.DEBUG)
+    fh = logging.FileHandler(debug_path, encoding="utf-8")
+    fh.setLevel(logging.DEBUG)
+    fh.setFormatter(
+        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    )
+    deid_logger.addHandler(fh)
+
+    return debug_path, errors_path, fh
+
+
+def _silence_library_loggers():
+    """Suppress noisy library output on the console."""
+    warnings.filterwarnings("ignore", message=".*write_like_original.*")
+    for name in ("ppocr", "paddle", "paddleocr"):
+        lg = logging.getLogger(name)
+        lg.setLevel(logging.WARNING)
+        lg.propagate = False
+    logging.getLogger("pydicom").setLevel(logging.ERROR)
+    logging.getLogger("pydicom").propagate = False
+    logging.getLogger("deid_lab").propagate = False
+
+
+# ────────────────────────────────────────────────────────────
+# Helpers — CSV export
+# ────────────────────────────────────────────────────────────
+def _export_csv(audits, output_file: str, detect_all_text: bool):
+    """Write detected text / PII from audit objects to CSV."""
+    fieldnames = [
+        "filename", "filepath", "frame", "is_pii",
+        "pii_type", "detected_text", "x", "y", "width", "height",
+    ]
+    rows: list[dict] = []
+    for a in audits:
+        fp = getattr(a, "file_path", "")
+        fn = os.path.basename(fp)
+        # detected_text contains all OCR text when detect_all_text=True
+        dt = getattr(a, "detected_text", None)
+        dp = getattr(a, "detected_pii", None)
+        if detect_all_text and dt:
+            for entry in dt:
+                rows.append({
+                    "filename": fn, "filepath": fp,
+                    "frame": entry.get("frame", 0),
+                    "is_pii": entry.get("is_pii", False),
+                    "pii_type": entry.get("pii_type", ""),
+                    "detected_text": entry.get("text", ""),
+                    "x": entry.get("x", ""), "y": entry.get("y", ""),
+                    "width": entry.get("width", ""), "height": entry.get("height", ""),
+                })
+        elif dp:
+            for pii in dp:
+                rows.append({
+                    "filename": fn, "filepath": fp,
+                    "frame": pii.get("frame", 0),
+                    "is_pii": True,
+                    "pii_type": pii.get("pii_type", "unknown"),
+                    "detected_text": pii.get("text", ""),
+                    "x": pii.get("x", ""), "y": pii.get("y", ""),
+                    "width": pii.get("width", ""), "height": pii.get("height", ""),
+                })
+
+    os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
+    with open(output_file, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    return len(rows)
+
+
+# ────────────────────────────────────────────────────────────
+# Helpers — error tracking
+# ────────────────────────────────────────────────────────────
+class _ErrorTracker:
+    """Lightweight structured error logger for CLI runs."""
+
+    def __init__(self, errors_path: str):
+        self.errors_path = errors_path
+        self.count = 0
+
+    def log(self, error_type: str, message: str, context: dict | None = None):
+        import traceback as tb
+
+        self.count += 1
+        entry = {
+            "timestamp": datetime.now().isoformat(),
+            "error_type": error_type,
+            "message": message,
+            "traceback": tb.format_exc(),
+        }
+        if context:
+            entry["context"] = context
+        with open(self.errors_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+# ────────────────────────────────────────────────────────────
+# Shared Click option decorators
+# ────────────────────────────────────────────────────────────
+def _shared_options(fn):
+    """Options common to both scan and redact commands."""
+    decorators = [
+        click.option("--recipe", required=True, type=click.Path(exists=True),
+                      help="Path to de-identification recipe file"),
+        click.option("--input", "input_path", required=True, type=str,
+                      help="Local directory/file OR s3://bucket/prefix/"),
+        click.option("--audit", type=click.Path(file_okay=False), default=None,
+                      help="Audit log directory"),
+        click.option("--enable-ocr/--no-ocr", default=True,
+                      help="Enable OCR-based pixel de-identification (default: enabled)"),
+        click.option("--use-gpu/--no-gpu", default=False,
+                      help="Use GPU for OCR (default: CPU)"),
+        click.option("--compression",
+                      type=click.Choice(["none", "jpeg", "jpeg2000", "rle"], case_sensitive=False),
+                      default="none", help="Output DICOM compression (default: none)"),
+        click.option("--lookup-table", type=click.Path(exists=True), default=None,
+                      help="Lookup table TSV for PatientID/PatientName replacement"),
+        click.option("--custom-pii-patterns", type=click.Path(exists=True), default=None,
+                      help="JSON file with custom regex PII patterns"),
+        click.option("--detect-all-text/--pii-only", default=False,
+                      help="Log ALL OCR text vs PII-only (default: PII-only)"),
+        click.option("--pii-output", type=click.Path(), default=None,
+                      help="CSV file for detected text/PII export"),
+        click.option("--start-index", type=int, default=0,
+                      help="First file index to process (default: 0)"),
+        click.option("--max-files", type=int, default=None,
+                      help="Max number of files to process (default: all)"),
+        click.option("--file-indices", type=str, default=None,
+                      help="Comma-separated file indices, e.g. '217,273,367' (overrides start-index/max-files)"),
+        click.option("--path-filter", multiple=True,
+                      help="Filter paths containing this term (repeatable)"),
+        click.option("--require-all-filters/--require-any-filter", default=True,
+                      help="ALL vs ANY path filter matching (default: all)"),
+        click.option("--preserve-archive-format/--no-preserve-archive-format", default=True,
+                      help="Preserve original archive format on output (default: yes)"),
+        click.option("--log-dir", type=click.Path(), default=None,
+                      help="Directory for structured run logs (debug, errors)"),
+        click.option("--aws-access-key-id", type=str, default=None,
+                      envvar="AWS_ACCESS_KEY_ID", help="AWS access key ID (or set env var)"),
+        click.option("--aws-secret-access-key", type=str, default=None,
+                      envvar="AWS_SECRET_ACCESS_KEY", help="AWS secret access key (or set env var)"),
+        click.option("--aws-region", type=str, default="us-east-1",
+                      help="AWS region (default: us-east-1)"),
+        click.option("--exclude-dir", type=str, default=None,
+                      help="Skip S3 keys / local paths containing this segment"),
+    ]
+    for dec in reversed(decorators):
+        fn = dec(fn)
+    return fn
+
+
+# ────────────────────────────────────────────────────────────
+# Core pipeline runner (shared by scan & redact)
+# ────────────────────────────────────────────────────────────
+def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
+                  enable_ocr, use_gpu, compression, lookup_table,
+                  custom_pii_patterns, detect_all_text, pii_output,
+                  start_index, max_files, file_indices, path_filter,
+                  require_all_filters, preserve_archive_format, log_dir,
+                  aws_access_key_id, aws_secret_access_key, aws_region,
+                  exclude_dir):
+    """Shared implementation for scan and redact commands."""
+    t0 = time.time()
+    click.echo(f"DEID Lab v{__version__}  —  mode: {mode}")
+    click.echo(f"Recipe : {recipe}")
+    click.echo(f"Input  : {input_path}")
+    if output:
+        click.echo(f"Output : {output}")
+    click.echo(f"OCR    : {enable_ocr}   GPU: {use_gpu}   Compression: {compression}")
+    click.echo()
+
+    # ── Structured logging ──────────────────────────────────
+    file_handler = None
+    error_tracker = None
+    if log_dir:
+        debug_path, errors_path, file_handler = _setup_structured_logging(log_dir, mode)
+        error_tracker = _ErrorTracker(errors_path)
+        click.echo(f"Logs → {debug_path}")
+
+    _silence_library_loggers()
+
+    # ── Build pipeline ──────────────────────────────────────
+    is_s3 = input_path.startswith("s3://")
+
+    pipeline = BatchPipeline(
+        recipe_path=recipe,
+        enable_ocr=enable_ocr,
+        use_gpu=use_gpu,
+        compression=compression,
+        lookup_table=lookup_table,
+        mark_pii_mode=(mode == "scan"),
+        pii_output_file=pii_output,
+        custom_pii_patterns=custom_pii_patterns,
+        detect_all_text=detect_all_text,
+        preserve_archive_format=preserve_archive_format,
+        aws_access_key_id=aws_access_key_id,
+        aws_secret_access_key=aws_secret_access_key,
+        aws_region=aws_region,
+    )
+
+    # ── Discover files ──────────────────────────────────────
+    if is_s3:
+        import boto3
+        s3_client = boto3.client(
+            "s3",
+            region_name=aws_region,
+            aws_access_key_id=aws_access_key_id or None,
+            aws_secret_access_key=aws_secret_access_key or None,
+        )
+        # Parse bucket / prefix from URI
+        parts = input_path.replace("s3://", "").split("/", 1)
+        bucket = parts[0]
+        prefix = parts[1] if len(parts) > 1 else ""
+        click.echo(f"Listing s3://{bucket}/{prefix} …")
+        loose_pool, archive_pool = _list_s3_objects(bucket, prefix, exclude_dir, s3_client)
+    else:
+        if not os.path.isdir(input_path):
+            raise click.BadParameter(f"Local input is not a directory: {input_path}")
+        click.echo(f"Scanning {input_path} …")
+        loose_pool, archive_pool = _discover_local_files(input_path)
+
+    click.echo(f"  Found {len(loose_pool)} loose DICOM, {len(archive_pool)} archives")
+
+    # ── Apply filters / selection ───────────────────────────
+    selected_loose = _apply_filters_and_selection(
+        loose_pool, path_filter, require_all_filters,
+        start_index, max_files, file_indices,
+    )
+    selected_archives = _apply_filters_and_selection(
+        archive_pool, path_filter, require_all_filters,
+        start_index, max_files, file_indices,
+    )
+    total = len(selected_loose) + len(selected_archives)
+    click.echo(f"  Selected {len(selected_loose)} loose + {len(selected_archives)} archives = {total} work units")
+    if total == 0:
+        click.secho("Nothing to process.", fg="yellow")
+        return
+
+    # ── Process ────────────────────────────────────────────
+    all_audits: list = []
+    s3_out = None
+    if mode == "redact" and output and output.startswith("s3://"):
+        s3_out = output
+
+    bar = tqdm(total=total, desc=mode.title(), unit="file")
+    try:
+        if is_s3:
+            for key in selected_loose:
+                audit = _process_s3_loose(bucket, key, pipeline, s3_client, s3_out, mode)
+                all_audits.append(audit)
+                bar.update(1)
+            for key in selected_archives:
+                try:
+                    archive_audits = _process_s3_archive(bucket, key, pipeline, s3_client, s3_out, mode)
+                    all_audits.extend(archive_audits)
+                except Exception as exc:
+                    logger.exception("Failed on archive %s", key)
+                    if error_tracker:
+                        error_tracker.log("ARCHIVE_ERROR", str(exc), {"key": key})
+                bar.update(1)
+        else:
+            for fpath in selected_loose:
+                try:
+                    audit = _process_local_dicom(fpath, pipeline, output, input_path, mode)
+                    all_audits.append(audit)
+                except Exception as exc:
+                    logger.exception("Failed on %s", fpath)
+                    if error_tracker:
+                        error_tracker.log("DICOM_ERROR", str(exc), {"file": fpath})
+                bar.update(1)
+            for apath in selected_archives:
+                try:
+                    archive_audits = _process_local_archive(apath, pipeline, output, mode)
+                    all_audits.extend(archive_audits)
+                except Exception as exc:
+                    logger.exception("Failed on archive %s", apath)
+                    if error_tracker:
+                        error_tracker.log("ARCHIVE_ERROR", str(exc), {"file": apath})
+                bar.update(1)
+    finally:
+        bar.close()
+
+    # ── CSV export ─────────────────────────────────────────
+    csv_path = pii_output
+    if csv_path is None and mode == "scan":
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        csv_path = f"detected_text_{ts}.csv"
+    if csv_path:
+        n_rows = _export_csv(all_audits, csv_path, detect_all_text)
+        click.echo(f"CSV export: {n_rows} rows → {csv_path}")
+
+    # ── Summary ────────────────────────────────────────────
+    elapsed = time.time() - t0
+    ok = sum(1 for a in all_audits if a.success)
+    fail = sum(1 for a in all_audits if not a.success)
+    click.echo()
+    click.echo("=" * 50)
+    click.echo(f"  Mode      : {mode}")
+    click.echo(f"  Processed : {ok} succeeded, {fail} failed, {len(all_audits)} total")
+    click.echo(f"  Elapsed   : {elapsed:.1f}s")
+    if log_dir:
+        click.echo(f"  Logs      : {log_dir}")
+    if error_tracker and error_tracker.count:
+        click.echo(f"  Errors    : {error_tracker.count} (see {error_tracker.errors_path})")
+    click.echo("=" * 50)
+
+    # Cleanup logging handler
+    if file_handler:
+        logging.getLogger("deid_lab").removeHandler(file_handler)
+        file_handler.close()
+    # Restore propagation
+    logging.getLogger("deid_lab").propagate = True
+
+    if fail > 0:
+        click.secho("[WARN] Completed with errors", fg="yellow")
+        sys.exit(1)
+    else:
+        click.secho("[SUCCESS] Completed successfully!", fg="green")
+
+
+# ════════════════════════════════════════════════════════════
+# CLI group
+# ════════════════════════════════════════════════════════════
 @click.group()
 @click.version_option(version=__version__)
 def cli():
@@ -24,175 +558,63 @@ def cli():
     pass
 
 
+# ────────────────────────────────────────────────────────────
+# scan
+# ────────────────────────────────────────────────────────────
 @cli.command()
-@click.option(
-    "--recipe",
-    required=True,
-    type=click.Path(exists=True),
-    help="Path to de-identification recipe file",
-)
-@click.option(
-    "--input",
-    required=True,
-    type=click.Path(exists=True, file_okay=False),
-    help="Input directory containing medical imaging files",
-)
-@click.option(
-    "--output",
-    required=True,
-    type=click.Path(file_okay=False),
-    help="Output directory for de-identified files",
-)
-@click.option(
-    "--audit",
-    type=click.Path(file_okay=False),
-    default=None,
-    help="Audit log directory (default: {output}/audit)",
-)
-@click.option(
-    "--enable-ocr/--no-ocr",
-    default=True,
-    help="Enable OCR-based pixel de-identification (default: enabled)",
-)
-@click.option(
-    "--use-gpu/--no-gpu",
-    default=False,
-    help="Use GPU for OCR (default: CPU)",
-)
-@click.option(
-    "--compression",
-    type=click.Choice(["none", "jpeg", "jpeg2000", "rle"], case_sensitive=False),
-    default="none",
-    help="Compression method for output DICOM files (default: none)",
-)
-@click.option(
-    "--lookup-table",
-    type=click.Path(exists=True),
-    default=None,
-    help="Path to lookup table TSV file for PatientID/PatientName replacement",
-)
-@click.option(
-    "--mark-pii/--redact-pii",
-    default=False,
-    help="Mark PII with boxes instead of redacting (default: redact)",
-)
-@click.option(
-    "--pii-output",
-    type=click.Path(),
-    default=None,
-    help="CSV file to export detected PII (requires --mark-pii)",
-)
-@click.option(
-    "--custom-pii-patterns",
-    type=click.Path(exists=True),
-    default=None,
-    help="Path to JSON file with custom regex patterns for PII detection",
-)
-def run(recipe, input, output, audit, enable_ocr, use_gpu, compression, lookup_table, mark_pii, pii_output, custom_pii_patterns):
-    """Run de-identification pipeline on a directory of files."""
-    try:
-        click.echo(f"DEID Lab v{__version__}")
-        click.echo(f"Recipe: {recipe}")
-        click.echo(f"Input: {input}")
-        click.echo(f"Output: {output}")
-        click.echo(f"OCR enabled: {enable_ocr}")
-        click.echo(f"Compression: {compression}")
-        if lookup_table:
-            click.echo(f"Lookup table: {lookup_table}")
-        if mark_pii:
-            click.echo(f"PII Marking: ENABLED (boxes will be drawn)")
-            if pii_output:
-                click.echo(f"PII Output: {pii_output}")
-        if custom_pii_patterns:
-            click.echo(f"Custom PII patterns: {custom_pii_patterns}")
-        click.echo()
-
-        # Initialize pipeline
-        pipeline = BatchPipeline(
-            recipe, 
-            enable_ocr=enable_ocr, 
-            use_gpu=use_gpu, 
-            compression=compression, 
-            lookup_table=lookup_table,
-            mark_pii_mode=mark_pii,
-            pii_output_file=pii_output,
-            custom_pii_patterns=custom_pii_patterns,
-        )
-
-        # Run job
-        job = pipeline.run_job(input, output, audit_dir=audit)
-
-        # Report results
-        click.echo()
-        click.echo("=" * 50)
-        click.echo("Job Results")
-        click.echo("=" * 50)
-        click.echo(f"Job ID: {job.job_id}")
-        click.echo(f"Status: {job.status}")
-        click.echo(f"Total files: {job.total_files}")
-        click.echo(f"Processed: {job.processed_files}")
-        click.echo(f"Failed: {job.failed_files}")
-
-        if job.errors:
-            click.echo("\nErrors:")
-            for error in job.errors[:5]:  # Show first 5 errors
-                click.echo(f"  - {error}")
-
-        # Generate summary
-        audit_dir = audit or f"{output}/audit"
-        report_gen = ReportGenerator(audit_dir)
-        summary = report_gen.generate_summary()
-
-        click.echo()
-        click.echo("Summary Statistics")
-        click.echo("-" * 50)
-        click.echo(f"Total processing time: {summary['total_processing_time_sec']:.2f}s")
-        click.echo(
-            f"Average time per file: {summary['avg_processing_time_sec']:.2f}s"
-        )
-        click.echo(f"Tags blanked: {summary['total_tags_blanked']}")
-        click.echo(f"Tags replaced: {summary['total_tags_replaced']}")
-        click.echo(f"Tags removed: {summary['total_tags_removed']}")
-        click.echo(
-            f"Pixel regions redacted: {summary['total_pixel_regions_redacted']}"
-        )
-
-        if job.status == "completed" and job.failed_files == 0:
-            click.echo()
-            click.secho("[SUCCESS] Job completed successfully!", fg="green")
-            sys.exit(0)
-        else:
-            click.echo()
-            click.secho("[WARN] Job completed with warnings or errors", fg="yellow")
-            sys.exit(1)
-
-    except Exception as e:
-        click.secho(f"Error: {e}", fg="red")
-        logger.exception("Pipeline error")
-        sys.exit(1)
+@_shared_options
+@click.option("--output", default=None, type=str,
+              help="Optional output dir for marked-up DICOM files (with PII boxes)")
+def scan(output, **kwargs):
+    """Scan for PII / text without redacting. Outputs a CSV."""
+    _run_pipeline("scan", output=output, **kwargs)
 
 
+# ────────────────────────────────────────────────────────────
+# redact
+# ────────────────────────────────────────────────────────────
 @cli.command()
-@click.option(
-    "--audit-dir",
-    required=True,
-    type=click.Path(exists=True, file_okay=False),
-    help="Audit directory",
-)
-@click.option(
-    "--output",
-    required=True,
-    type=click.Path(),
-    help="Output path for report (CSV format)",
-)
+@_shared_options
+@click.option("--output", required=True, type=str,
+              help="Output directory or s3:// URI for redacted files")
+def redact(output, **kwargs):
+    """Redact PII from files. Requires --output."""
+    _run_pipeline("redact", output=output, **kwargs)
+
+
+# ────────────────────────────────────────────────────────────
+# run (deprecated alias → redact behaviour)
+# ────────────────────────────────────────────────────────────
+@cli.command(hidden=True)
+@_shared_options
+@click.option("--output", required=True, type=str,
+              help="Output directory for de-identified files")
+@click.option("--mark-pii/--redact-pii", default=False, hidden=True)
+def run(mark_pii, output, **kwargs):
+    """[DEPRECATED] Use 'scan' or 'redact' instead."""
+    click.secho(
+        "Warning: 'deid-lab run' is deprecated. Use 'deid-lab scan' or 'deid-lab redact'.",
+        fg="yellow", err=True,
+    )
+    mode = "scan" if mark_pii else "redact"
+    _run_pipeline(mode, output=output, **kwargs)
+
+
+# ────────────────────────────────────────────────────────────
+# report (unchanged)
+# ────────────────────────────────────────────────────────────
+@cli.command()
+@click.option("--audit-dir", required=True,
+              type=click.Path(exists=True, file_okay=False),
+              help="Audit directory")
+@click.option("--output", required=True, type=click.Path(),
+              help="Output path for report (CSV format)")
 def report(audit_dir, output):
     """Generate audit report from logs."""
     try:
         click.echo(f"Generating report from {audit_dir}...")
-
         report_gen = ReportGenerator(audit_dir)
         report_gen.generate_csv_report(output)
-
         summary = report_gen.generate_summary()
 
         click.echo()
