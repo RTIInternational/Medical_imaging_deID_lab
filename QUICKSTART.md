@@ -214,7 +214,7 @@ deid-lab report \
 OCR can be slow (~2-5s per image). For metadata-only de-identification:
 
 ```bash
-deid-lab run --recipe ... --input ... --output ... --no-ocr
+deid-lab redact --recipe ... --input ... --output ... --no-ocr
 ```
 
 Processing time drops to ~100ms per file.

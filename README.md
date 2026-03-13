@@ -51,54 +51,218 @@ The package automatically installs required dependencies:
 
 ## Quick Start
 
-### Basic Usage
-
 ```bash
-# Run de-identification pipeline
-deid-lab run \
-  --recipe recipes/my_recipe.dicom \
-  --input ./input_files \
-  --output ./output_files \
-  --enable-ocr
+# Scan local files for PII (produces CSV, no redacted files)
+deid-lab scan --recipe recipes/my_recipe.dicom --input ./input_files
+
+# Redact PII from local files
+deid-lab redact --recipe recipes/my_recipe.dicom --input ./input_files --output ./output_files
+
+# Generate audit report
+deid-lab report --audit-dir ./output_files/audit --output report.csv
 ```
 
-### With Options
+## CLI Reference
+
+The CLI provides three commands: **`scan`**, **`redact`**, and **`report`**.
+
+### Commands
+
+| Command | Purpose |
+|---------|---------|
+| `deid-lab scan` | Detect PII / text without redacting. Outputs a CSV. |
+| `deid-lab redact` | De-identify files and write redacted output. |
+| `deid-lab report` | Generate an audit report from existing logs. |
+
+> **Note:** The legacy `deid-lab run` command still works but is deprecated. Use `scan` or `redact` instead.
+
+---
+
+### `deid-lab scan`
+
+Scan for PII and/or all OCR-detected text. Produces a CSV of detections. No redacted files are written unless `--output` is explicitly provided (in which case marked-up DICOM files with PII boxes are saved).
+
+```
+deid-lab scan [OPTIONS]
+```
+
+### `deid-lab redact`
+
+De-identify files by redacting detected PII in pixel data and scrubbing DICOM headers per the recipe. Requires `--output`.
+
+```
+deid-lab redact [OPTIONS]
+```
+
+### Shared Options (scan & redact)
+
+Both commands accept the full set of options below. Copy and configure as needed:
 
 ```bash
-# Disable OCR for faster processing
-deid-lab run \
+deid-lab scan \
   --recipe recipes/my_recipe.dicom \
   --input ./input_files \
-  --output ./output_files \
-  --no-ocr
+  --output ./output_scan \
+  --audit ./audit_logs \
+  --enable-ocr \
+  --no-gpu \
+  --compression none \
+  --detect-all-text \
+  --pii-output detected_text.csv \
+  --lookup-table ./lookup_ids.tsv \
+  --custom-pii-patterns ./custom_patterns.json \
+  --start-index 0 \
+  --max-files 100 \
+  --file-indices "217,273,367" \
+  --path-filter SER00168 \
+  --path-filter IMG00021 \
+  --require-all-filters \
+  --preserve-archive-format \
+  --log-dir ./run_logs \
+  --exclude-dir deID \
+  --aws-access-key-id "$AWS_ACCESS_KEY_ID" \
+  --aws-secret-access-key "$AWS_SECRET_ACCESS_KEY" \
+  --aws-region us-east-1
+```
 
-# Use custom audit directory
-deid-lab run \
+#### Option Reference
+
+| Option | Type | Default | Required | Description |
+|--------|------|---------|----------|-------------|
+| `--recipe PATH` | Path | — | **Yes** | Path to the de-identification recipe file. |
+| `--input PATH_OR_URI` | String | — | **Yes** | Local directory **or** S3 URI (e.g. `s3://bucket/prefix/`). |
+| `--output PATH_OR_URI` | String | — | **redact: Yes** / scan: No | Local directory or S3 URI for output files. For scan, optional (saves marked-up DICOM if provided). |
+| `--audit DIR` | Path | `{output}/audit` | No | Directory for JSONL audit logs. |
+| `--enable-ocr` / `--no-ocr` | Flag | `--enable-ocr` | No | Enable or disable OCR-based pixel scanning. |
+| `--use-gpu` / `--no-gpu` | Flag | `--no-gpu` | No | Use GPU for OCR inference. |
+| `--compression` | Choice | `none` | No | Output DICOM compression: `none`, `jpeg`, `jpeg2000`, `rle`. |
+| `--detect-all-text` / `--pii-only` | Flag | `--pii-only` | No | Log **all** OCR-detected text in CSV vs only PII matches. |
+| `--pii-output FILE` | Path | auto (scan) | No | CSV path for detected text/PII. Scan mode auto-generates if omitted. |
+| `--lookup-table FILE` | Path | — | No | TSV lookup table for PatientID/PatientName replacement. |
+| `--custom-pii-patterns FILE` | Path | — | No | JSON file with custom regex patterns for PII detection. |
+| `--start-index N` | Int | `0` | No | First file index to process (0-based). |
+| `--max-files N` | Int | all | No | Maximum number of files to process. |
+| `--file-indices "I,J,K"` | String | — | No | Comma-separated explicit file indices (overrides `--start-index`/`--max-files`). |
+| `--path-filter TERM` | String | — | No | Keep only paths containing this term. Repeatable for multiple filters. |
+| `--require-all-filters` / `--require-any-filter` | Flag | `--require-all-filters` | No | Require **all** path filters to match vs **any**. |
+| `--preserve-archive-format` / `--no-preserve-archive-format` | Flag | `--preserve-archive-format` | No | Preserve original archive format on output. |
+| `--log-dir DIR` | Path | — | No | Directory for per-run structured logs (debug log + errors JSONL). |
+| `--exclude-dir SEGMENT` | String | — | No | Skip S3 keys or local paths containing this segment. |
+| `--aws-access-key-id KEY` | String | env `AWS_ACCESS_KEY_ID` | No | AWS credential (or use environment variable). |
+| `--aws-secret-access-key KEY` | String | env `AWS_SECRET_ACCESS_KEY` | No | AWS credential (or use environment variable). |
+| `--aws-region REGION` | String | `us-east-1` | No | AWS region for S3 operations. |
+
+---
+
+### `deid-lab report`
+
+Generate a CSV audit report from existing log files.
+
+```bash
+deid-lab report \
+  --audit-dir ./output_files/audit \
+  --output report.csv
+```
+
+| Option | Type | Required | Description |
+|--------|------|----------|-------------|
+| `--audit-dir DIR` | Path | **Yes** | Directory containing `audit.jsonl` log files. |
+| `--output FILE` | Path | **Yes** | Output CSV report path. |
+
+---
+
+### Usage Examples
+
+#### Scan local directory — detect all text
+
+```bash
+deid-lab scan \
   --recipe recipes/my_recipe.dicom \
-  --input ./input_files \
-  --output ./output_files \
-  --audit ./custom_audit_dir
+  --input ./dicoms \
+  --detect-all-text
+```
+
+#### Scan S3 — specific file indices only
+
+```bash
+deid-lab scan \
+  --recipe recipes/my_recipe.dicom \
+  --input s3://my-bucket/studies/ \
+  --file-indices "217,273,367" \
+  --detect-all-text \
+  --pii-output pii_results.csv
+```
+
+#### Scan with path filters
+
+```bash
+deid-lab scan \
+  --recipe recipes/my_recipe.dicom \
+  --input ./dicoms \
+  --path-filter SER00168 \
+  --path-filter IMG00021 \
+  --require-all-filters
+```
+
+#### Redact local files — first 100 only, with JPEG2000 compression
+
+```bash
+deid-lab redact \
+  --recipe recipes/my_recipe.dicom \
+  --input ./dicoms \
+  --output ./output_redacted \
+  --max-files 100 \
+  --compression jpeg2000
+```
+
+#### Redact from S3 to S3 — with structured logging
+
+```bash
+deid-lab redact \
+  --recipe recipes/my_recipe.dicom \
+  --input s3://my-bucket/raw/prefix/ \
+  --output s3://my-bucket/deID/output/ \
+  --exclude-dir deID \
+  --log-dir ./run_logs \
+  --aws-region us-east-1
+```
+
+#### Redact with lookup table and custom PII patterns
+
+```bash
+deid-lab redact \
+  --recipe recipes/my_recipe.dicom \
+  --input ./dicoms \
+  --output ./output_redacted \
+  --lookup-table ./patient_lookup.tsv \
+  --custom-pii-patterns ./custom_patterns.json \
+  --detect-all-text \
+  --pii-output detections.csv
+```
+
+#### Disable OCR for header-only de-identification
+
+```bash
+deid-lab redact \
+  --recipe recipes/my_recipe.dicom \
+  --input ./dicoms \
+  --output ./output_fast \
+  --no-ocr
 ```
 
 ### Custom Regex PII Patterns
 
 Use custom regex patterns to detect site-specific IDs or date formats that GLiNER might miss.
 
-Quick navigation: [QUICKSTART → Custom PII Regex Workflow](QUICKSTART.md#see-also-custom-pii-regex-workflow)
-
 #### 1) Generate a template JSON
 
 ```bash
-# Interactive template generation
-python examples/generate_custom_pii_patterns_template.py
-
-# Non-interactive generation
 python examples/generate_custom_pii_patterns_template.py \
   --types SITE_SPECIFIC_ID ALT_DATE_YYYYMMDD ACCESSION_CODE \
   --output examples/custom_pii_patterns.generated.json
 ```
 
-#### 2) Edit pattern file format
+#### 2) Edit the pattern file
 
 ```json
 {
@@ -107,40 +271,18 @@ python examples/generate_custom_pii_patterns_template.py \
 }
 ```
 
-#### 3) Run pipeline with custom patterns
+#### 3) Run with custom patterns
 
 ```bash
-deid-lab run \
+deid-lab scan \
   --recipe recipes/my_recipe.dicom \
   --input ./input_files \
-  --output ./output_files \
-  --enable-ocr \
-  --custom-pii-patterns examples/custom_pii_patterns.generated.json
+  --custom-pii-patterns examples/custom_pii_patterns.generated.json \
+  --detect-all-text \
+  --pii-output detected_pii.csv
 ```
 
-Optional with PII marking + CSV export:
-
-```bash
-deid-lab run \
-  --recipe recipes/my_recipe.dicom \
-  --input ./input_files \
-  --output ./output_files \
-  --enable-ocr \
-  --mark-pii \
-  --pii-output detected_pii.csv \
-  --custom-pii-patterns examples/custom_pii_patterns.generated.json
-```
-
-`detected_pii.csv` includes: `filename`, `filepath`, `frame`, `pii_type`, `detected_text`, `x`, `y`, `width`, `height`.
-
-### Generate Reports
-
-```bash
-# Generate CSV audit report
-deid-lab report \
-  --audit-dir ./output_files/audit \
-  --output report.csv
-```
+The CSV includes: `filename`, `filepath`, `frame`, `is_pii`, `pii_type`, `detected_text`, `x`, `y`, `width`, `height`.
 
 ## Recipe File Format
 
@@ -424,7 +566,7 @@ ocr = PaddleOCR(lang="en")
 For large batches, disable OCR or run on GPU:
 
 ```bash
-deid-lab run --recipe ... --input ... --output ... --no-ocr
+deid-lab redact --recipe ... --input ... --output ... --no-ocr
 ```
 
 ### Performance
