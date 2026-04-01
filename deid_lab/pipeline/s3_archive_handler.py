@@ -65,31 +65,17 @@ class S3ArchiveHandler:
             )
 
         # Initialize S3 client
-        try:
-            if aws_access_key_id and aws_secret_access_key:
-                self.s3_client = boto3.client(
-                    "s3",
-                    region_name=aws_region,
-                    aws_access_key_id=aws_access_key_id,
-                    aws_secret_access_key=aws_secret_access_key,
-                )
-            else:
-                # Use default credential chain (environment, IAM role, etc.)
-                self.s3_client = boto3.client("s3", region_name=aws_region)
-
-            # Verify credentials are valid by listing buckets (lightweight operation)
-            self.s3_client.list_buckets()
-        except NoCredentialsError:
-            raise NoCredentialsError(
-                "AWS credentials not found. Provide credentials via:\n"
-                "1. aws_access_key_id and aws_secret_access_key parameters\n"
-                "2. Environment variables: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY\n"
-                "3. AWS credential files (~/.aws/credentials)\n"
-                "4. IAM role (if running on EC2)"
+        if aws_access_key_id and aws_secret_access_key:
+            self.s3_client = boto3.client(
+                "s3",
+                region_name=aws_region,
+                aws_access_key_id=aws_access_key_id,
+                aws_secret_access_key=aws_secret_access_key,
             )
-        except ClientError as e:
-            logger.error(f"Failed to initialize S3 client: {e}")
-            raise
+        else:
+            # Use default credential chain (environment, IAM role, etc.)
+            self.s3_client = boto3.client("s3", region_name=aws_region)
+        # Credentials are validated lazily by boto3 on the first real API call
 
     @staticmethod
     def parse_s3_uri(s3_uri: str) -> tuple:
