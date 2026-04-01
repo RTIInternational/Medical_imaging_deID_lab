@@ -15,3 +15,5 @@ setuptools
 onnxruntime==1.18.0
 numpy==1.26.*
 opencv-python-headless==4.11.0.86
+packaging==24.1
+backports.tarfile>=1.2

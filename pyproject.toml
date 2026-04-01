@@ -50,6 +50,8 @@ dependencies = [
     "pylibjpeg-rle>=2.0.0",
     "pyjpegls>=1.4.0",
     "boto3>=1.26.0",
+    "packaging==24.1",
+    "backports.tarfile>=1.2",
 ]
 
 [project.urls]
