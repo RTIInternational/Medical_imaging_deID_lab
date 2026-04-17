@@ -636,6 +636,29 @@ class DICOMProcessor:
                     {"frame": frame_index, "x": x, "y": y, "width": w, "height": h}
                     for x, y, w, h in redacted_boxes
                 ]
+
+                # Record detected PII in audit (text_boxes are classified in-place by redact_detected_pii)
+                audit.detected_pii = [
+                    {
+                        "text": box.text, "pii_type": box.pii_type,
+                        "frame": frame_index,
+                        "x": box.x, "y": box.y,
+                        "width": box.width, "height": box.height,
+                    }
+                    for box in text_boxes if box.pii_type is not None
+                ]
+                if self.detect_all_text:
+                    audit.detected_text = [
+                        {
+                            "text": box.text, "pii_type": box.pii_type,
+                            "is_pii": box.pii_type is not None,
+                            "frame": frame_index,
+                            "x": box.x, "y": box.y,
+                            "width": box.width, "height": box.height,
+                        }
+                        for box in text_boxes
+                    ]
+
                 return True
 
         except Exception as e:

@@ -75,7 +75,7 @@ class BatchPipeline:
             aws_secret_access_key: AWS secret access key for S3 operations (optional)
             aws_region: AWS region for S3 operations (default: us-east-1)
             detect_all_text: If True, record ALL OCR-detected text (not just PII)
-                in audit logs and CSV exports.  Requires mark_pii_mode=True.
+                in audit logs and CSV exports.  Works in both scan and redact modes.
         """
         self.recipe_path = recipe_path
         self.enable_ocr = enable_ocr
@@ -448,8 +448,8 @@ class BatchPipeline:
             # Generate report
             self._generate_job_report(audit_dir, job_id)
             
-            # Export detected PII / text if marking mode is enabled
-            if self.mark_pii_mode and self.pii_output_file:
+            # Export detected PII / text to CSV
+            if self.pii_output_file:
                 self._export_detected_pii(
                     audit_dir, self.pii_output_file, include_all_text=self.detect_all_text
                 )
