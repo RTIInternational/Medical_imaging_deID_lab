@@ -586,17 +586,90 @@ class BatchPipeline:
 
     def _generate_job_report(self, audit_dir: str, job_id: str):
         """Generate job report."""
-        report_gen = ReportGenerator(audit_dir)
+        report_gen = ReportGenerator(audit_dir)  When
+        ``pii_output_file`` is configured, detected text / PII is
+        appended to the CSV after each file so that partial results
+        survive crashes.
 
-        # CSV report
-        csv_path = os.path.join(audit_dir, f"{job_id}_report.csv")
-        report_gen.generate_csv_report(csv_path)
+        Args:
+            data: Raw DICOM file content.
+            file_label: Identifier for audit/logging (e.g. S3 key).
+            output_path: Optional path to persist the processed file.
 
-        # Summary
-        summary = report_gen.generate_summary()
-        logger.info(f"Job {job_id} summary: {summary}")
+        Returns:
+            ``(FileAuditLog, bytes | None)``
+        """
+        audit, output_bytes = self.dicom_processor.process_bytes(
+            data, file_label, output_path
+        )
 
-    def _export_detected_pii(
+        # Incrementally append detected text/PII to CSV
+        if self.pii_output_file:
+            self._append_audit_to_csv(audit)
+
+        return audit, output_bytes
+
+    def _append_audit_to_csv(self, audit: FileAuditLog):
+        """Append detected text/PII from a single audit to the CSV file.
+
+        Creates the file with a header on the first call; subsequent
+        calls append rows without rewriting the header.
+        """
+        import csv
+
+        records: list[dict] = []
+        file_basename = os.path.basename(audit.file_path)
+
+        if self.detect_all_text and audit.detected_text:
+            for te in audit.detected_text:
+                records.append({
+                    'filename': file_basename,
+                    'filepath': audit.file_path,
+                    'frame': te.get('frame', 0),
+                    'is_pii': te.get('is_pii', False),
+                    'pii_type': te.get('pii_type') or '',
+                    'detected_text': te.get('text', ''),
+                    'x': te.get('x', ''),
+                    'y': te.get('y', ''),
+                    'width': te.get('width', ''),
+                    'height': te.get('height', ''),
+                })
+        elif audit.detected_pii:
+            for pii in audit.detected_pii:
+                records.append({
+                    'filename': file_basename,
+                    'filepath': audit.file_path,
+                    'frame': pii.get('frame', 0),
+                    'is_pii': True,
+                    'pii_type': pii.get('pii_type', 'unknown'),
+                    'detected_text': pii.get('text', ''),
+                    'x': pii.get('x', ''),
+                    'y': pii.get('y', ''),
+                    'width': pii.get('width', ''),
+                    'height': pii.get('height', ''),
+                })
+
+        if not records:
+            return
+
+        fieldnames = [
+            'filename', 'filepath', 'frame', 'is_pii',
+            'pii_type', 'detected_text', 'x', 'y', 'width', 'height',
+        ]
+
+        try:
+            write_header = not os.path.exists(self.pii_output_file)
+            output_dir = os.path.dirname(self.pii_output_file)
+            if output_dir:
+                os.makedirs(output_dir, exist_ok=True)
+
+            with open(self.pii_output_file, 'a', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                if write_header:
+                    writer.writeheader()
+                writer.writerows(records)
+        except Exception as e:
+            logger.warning(f"Could not append to CSV {self.pii_output_file}: {e}"
         self,
         audit_dir: str,
         output_file: str,
