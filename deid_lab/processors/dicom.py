@@ -631,7 +631,8 @@ class DICOMProcessor:
                     final_array = original_array.copy()
                     final_array[0] = redacted_array
 
-                dcm.PixelData = final_array.tobytes()
+                # Record audit data BEFORE writing pixel data so detection
+                # information is preserved even if serialisation fails.
                 audit.pixel_regions_redacted = [
                     {"frame": frame_index, "x": x, "y": y, "width": w, "height": h}
                     for x, y, w, h in redacted_boxes
@@ -659,6 +660,7 @@ class DICOMProcessor:
                         for box in text_boxes
                     ]
 
+                dcm.PixelData = final_array.tobytes()
                 return True
 
         except Exception as e:

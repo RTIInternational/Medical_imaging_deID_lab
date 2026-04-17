@@ -572,21 +572,7 @@ class BatchPipeline:
     ) -> tuple:
         """Process a single DICOM from raw bytes (e.g. streamed from S3).
 
-        Delegates to ``DICOMProcessor.process_bytes()``.
-
-        Args:
-            data: Raw DICOM file content.
-            file_label: Identifier for audit/logging (e.g. S3 key).
-            output_path: Optional path to persist the processed file.
-
-        Returns:
-            ``(FileAuditLog, bytes | None)``
-        """
-        return self.dicom_processor.process_bytes(data, file_label, output_path)
-
-    def _generate_job_report(self, audit_dir: str, job_id: str):
-        """Generate job report."""
-        report_gen = ReportGenerator(audit_dir)  When
+        Delegates to ``DICOMProcessor.process_bytes()``.  When
         ``pii_output_file`` is configured, detected text / PII is
         appended to the CSV after each file so that partial results
         survive crashes.
@@ -608,6 +594,18 @@ class BatchPipeline:
             self._append_audit_to_csv(audit)
 
         return audit, output_bytes
+
+    def _generate_job_report(self, audit_dir: str, job_id: str):
+        """Generate job report."""
+        report_gen = ReportGenerator(audit_dir)
+
+        # CSV report
+        csv_path = os.path.join(audit_dir, f"{job_id}_report.csv")
+        report_gen.generate_csv_report(csv_path)
+
+        # Summary
+        summary = report_gen.generate_summary()
+        logger.info(f"Job {job_id} summary: {summary}")
 
     def _append_audit_to_csv(self, audit: FileAuditLog):
         """Append detected text/PII from a single audit to the CSV file.
@@ -669,7 +667,9 @@ class BatchPipeline:
                     writer.writeheader()
                 writer.writerows(records)
         except Exception as e:
-            logger.warning(f"Could not append to CSV {self.pii_output_file}: {e}"
+            logger.warning(f"Could not append to CSV {self.pii_output_file}: {e}")
+
+    def _export_detected_pii(
         self,
         audit_dir: str,
         output_file: str,
