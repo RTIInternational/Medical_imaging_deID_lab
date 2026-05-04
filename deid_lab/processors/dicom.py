@@ -434,28 +434,47 @@ class DICOMProcessor:
             if pixel_array is None or pixel_array.size == 0:
                 return False
 
-            # For multi-frame, operate on the first frame
-            target = pixel_array
+            # Determine multi-frame layout
             multi_frame = False
-            if pixel_array.ndim == 3 and pixel_array.shape[-1] not in (3, 4):
-                target = pixel_array[0]
+            n_frames = 1
+            if pixel_array.ndim == 4:
+                # Multi-frame + multi-channel (e.g. N×H×W×3 RGB cine)
                 multi_frame = True
-            elif pixel_array.ndim > 3:
+                n_frames = pixel_array.shape[0]
+            elif pixel_array.ndim == 3 and pixel_array.shape[-1] not in (3, 4):
+                # Multi-frame grayscale (N×H×W)
+                multi_frame = True
+                n_frames = pixel_array.shape[0]
+
+            # Evaluate rules once (tag conditions are the same for all frames)
+            from deid_lab.redaction.tag_based_boxes import evaluate_rules, draw_boxes
+            matched = evaluate_rules(dcm, self.bounding_box_rules)
+            if not matched:
                 return False
 
-            modified, audit_entries = _evaluate_and_draw_boxes(
-                dcm, target, self.bounding_box_rules
-            )
-
-            if not audit_entries:
-                return False
-
-            # Write modified pixels back
+            # Apply boxes to every frame
             if multi_frame:
                 final = pixel_array.copy()
-                final[0] = modified
+                for fi in range(n_frames):
+                    final[fi] = draw_boxes(final[fi], matched)
             else:
-                final = modified
+                final = draw_boxes(pixel_array, matched)
+
+            # Build audit entries
+            audit_entries: list[dict] = []
+            for rule in matched:
+                for box in rule.boxes:
+                    audit_entries.append(
+                        {
+                            "rule_name": rule.name,
+                            "mode": rule.mode.value,
+                            "x": box.x,
+                            "y": box.y,
+                            "width": box.width,
+                            "height": box.height,
+                            "color": list(rule.color),
+                        }
+                    )
 
             dcm.PixelData = final.tobytes()
 
@@ -494,115 +513,136 @@ class DICOMProcessor:
             if original_array is None or original_array.size == 0:
                 return False
 
-            # Ensure OCR gets a 2D image or 3-channel image
-            if original_array.ndim > 3:
-                return False
-
-            ocr_array = original_array
-            redaction_target = original_array
-            frame_index = 0
-            if original_array.ndim == 3 and original_array.shape[-1] not in (3, 4):
-                # Likely multi-frame grayscale; use the first frame for OCR/redaction
-                ocr_array = original_array[0]
-                redaction_target = original_array[0]
-                frame_index = 0
-
-            # Normalize to 8-bit for OCR only
-            ocr_input = ocr_array
-            if ocr_input.dtype != np.uint8:
-                ocr_input = self._normalize_to_uint8(ocr_input)
-
-            # Extract text boxes
-            text_boxes = self.ocr_engine.extract_text_boxes(ocr_input)
-            if debug_ocr:
-                logger.warning(
-                    "OCR debug for %s: %d text boxes detected",
-                    input_path,
-                    len(text_boxes),
-                )
-            if not text_boxes:
-                return False
+            # Determine multi-frame layout
+            multi_frame = False
+            n_frames = 1
+            if original_array.ndim == 4:
+                # Multi-frame + multi-channel (e.g. N×H×W×3 RGB cine)
+                multi_frame = True
+                n_frames = original_array.shape[0]
+            elif original_array.ndim == 3 and original_array.shape[-1] not in (3, 4):
+                # Multi-frame grayscale (N×H×W)
+                multi_frame = True
+                n_frames = original_array.shape[0]
 
             if self.mark_pii_mode:
-                # Marking mode: Draw boxes around PII
+                # Scanning / marking mode: OCR every frame for complete
+                # PII discovery, draw boxes on each frame, and aggregate
+                # all findings into the audit log.
                 try:
-                    marked_array, detected_pii = PixelRedactor.draw_boxes_on_pii(
-                        redaction_target, text_boxes, self.pii_detector
-                    )
-                    
-                    # Collect PII information for export
-                    audit.detected_pii = [
-                        {
-                            "text": box.text,
-                            "pii_type": box.pii_type,
-                            "frame": frame_index,
-                            "x": box.x,
-                            "y": box.y,
-                            "width": box.width,
-                            "height": box.height,
-                        }
-                        for box in detected_pii
-                    ]
+                    all_detected_pii = []
+                    all_detected_text = []
+                    final_array = original_array.copy()
 
-                    # Record ALL text boxes when detect_all_text is enabled
-                    if self.detect_all_text:
-                        # Run PII detection on boxes that weren't already classified
-                        for box in text_boxes:
-                            if box.pii_type is None:
-                                box.pii_type = self.pii_detector.detect_pii(box.text)
-                        audit.detected_text = [
-                            {
-                                "text": box.text,
-                                "pii_type": box.pii_type,
-                                "is_pii": box.pii_type is not None,
-                                "frame": frame_index,
-                                "x": box.x,
-                                "y": box.y,
-                                "width": box.width,
-                                "height": box.height,
-                            }
-                            for box in text_boxes
-                        ]
-                    
-                    if debug_ocr:
-                        for box in detected_pii:
+                    frames_to_scan = range(n_frames) if multi_frame else [None]
+                    for fi in frames_to_scan:
+                        frame = final_array[fi] if fi is not None else final_array
+                        frame_idx = fi if fi is not None else 0
+
+                        ocr_input = frame
+                        if ocr_input.dtype != np.uint8:
+                            ocr_input = self._normalize_to_uint8(ocr_input)
+
+                        text_boxes = self.ocr_engine.extract_text_boxes(ocr_input)
+                        if debug_ocr:
                             logger.warning(
-                                "OCR box: text='%s' x=%d y=%d w=%d h=%d pii=%s",
-                                box.text,
-                                box.x,
-                                box.y,
-                                box.width,
-                                box.height,
-                                box.pii_type,
+                                "OCR debug for %s frame %d: %d text boxes detected",
+                                input_path, frame_idx, len(text_boxes),
                             )
-                        logger.warning(
-                            "OCR debug for %s: %d boxes marked",
-                            input_path,
-                            len(detected_pii),
+                        if not text_boxes:
+                            continue
+
+                        marked_frame, detected_pii = PixelRedactor.draw_boxes_on_pii(
+                            frame, text_boxes, self.pii_detector
                         )
-                    
-                    # Update pixel data
-                    if redaction_target is original_array:
-                        final_array = marked_array
-                    else:
-                        final_array = original_array.copy()
-                        final_array[0] = marked_array
-                    
+                        if fi is not None:
+                            final_array[fi] = marked_frame
+                        else:
+                            final_array = marked_frame
+
+                        for box in detected_pii:
+                            all_detected_pii.append(
+                                {
+                                    "text": box.text,
+                                    "pii_type": box.pii_type,
+                                    "frame": frame_idx,
+                                    "x": box.x,
+                                    "y": box.y,
+                                    "width": box.width,
+                                    "height": box.height,
+                                }
+                            )
+
+                        if self.detect_all_text:
+                            for box in text_boxes:
+                                if box.pii_type is None:
+                                    box.pii_type = self.pii_detector.detect_pii(box.text)
+                            for box in text_boxes:
+                                all_detected_text.append(
+                                    {
+                                        "text": box.text,
+                                        "pii_type": box.pii_type,
+                                        "is_pii": box.pii_type is not None,
+                                        "frame": frame_idx,
+                                        "x": box.x,
+                                        "y": box.y,
+                                        "width": box.width,
+                                        "height": box.height,
+                                    }
+                                )
+
+                        if debug_ocr:
+                            for box in detected_pii:
+                                logger.warning(
+                                    "OCR box: text='%s' frame=%d x=%d y=%d w=%d h=%d pii=%s",
+                                    box.text, frame_idx,
+                                    box.x, box.y, box.width, box.height,
+                                    box.pii_type,
+                                )
+
+                    audit.detected_pii = all_detected_pii
+                    if self.detect_all_text:
+                        audit.detected_text = all_detected_text
+
+                    if not all_detected_pii and not all_detected_text:
+                        return False
+
                     dcm.PixelData = final_array.tobytes()
                     return True
-                    
+
                 except Exception as e:
                     logger.warning(f"Error during PII marking: {e}")
                     return False
             else:
-                # Redaction mode: Fill PII regions with a fill value
+                # Redaction mode: OCR frame 0, then apply the same redaction
+                # regions to every frame (running OCR per-frame is too
+                # expensive for production redaction).
+                ocr_array = original_array[0] if multi_frame else original_array
+                redaction_target = original_array[0] if multi_frame else original_array
+
+                # Normalize to 8-bit for OCR only
+                ocr_input = ocr_array
+                if ocr_input.dtype != np.uint8:
+                    ocr_input = self._normalize_to_uint8(ocr_input)
+
+                # Extract text boxes from frame 0
+                text_boxes = self.ocr_engine.extract_text_boxes(ocr_input)
+                if debug_ocr:
+                    logger.warning(
+                        "OCR debug for %s: %d text boxes detected",
+                        input_path,
+                        len(text_boxes),
+                    )
+                if not text_boxes:
+                    return False
+
                 # Pick a fill value that matches the original pixel dtype
                 if np.issubdtype(redaction_target.dtype, np.integer):
                     fill_value = int(np.iinfo(redaction_target.dtype).max)
                 else:
                     fill_value = 1.0
 
-                # Detect PII and redact on the original pixel data
+                # Detect PII and redact on the first frame
                 redacted_array, redacted_boxes = PixelRedactor.redact_detected_pii(
                     redaction_target, text_boxes, self.pii_detector, fill_value=fill_value
                 )
@@ -624,25 +664,27 @@ class DICOMProcessor:
                         len(redacted_boxes),
                     )
 
-                # Update pixel data in DICOM
-                if redaction_target is original_array:
-                    final_array = redacted_array
-                else:
+                # Apply the same redaction to all frames
+                if multi_frame:
                     final_array = original_array.copy()
-                    final_array[0] = redacted_array
+                    for fi in range(n_frames):
+                        final_array[fi], _ = PixelRedactor.redact_detected_pii(
+                            final_array[fi], text_boxes, self.pii_detector,
+                            fill_value=fill_value
+                        )
+                else:
+                    final_array = redacted_array
 
-                # Record audit data BEFORE writing pixel data so detection
-                # information is preserved even if serialisation fails.
+                # Record audit data
                 audit.pixel_regions_redacted = [
-                    {"frame": frame_index, "x": x, "y": y, "width": w, "height": h}
+                    {"frame": 0, "x": x, "y": y, "width": w, "height": h}
                     for x, y, w, h in redacted_boxes
                 ]
 
-                # Record detected PII in audit (text_boxes are classified in-place by redact_detected_pii)
                 audit.detected_pii = [
                     {
                         "text": box.text, "pii_type": box.pii_type,
-                        "frame": frame_index,
+                        "frame": 0,
                         "x": box.x, "y": box.y,
                         "width": box.width, "height": box.height,
                     }
@@ -653,7 +695,7 @@ class DICOMProcessor:
                         {
                             "text": box.text, "pii_type": box.pii_type,
                             "is_pii": box.pii_type is not None,
-                            "frame": frame_index,
+                            "frame": 0,
                             "x": box.x, "y": box.y,
                             "width": box.width, "height": box.height,
                         }
