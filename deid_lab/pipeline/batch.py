@@ -56,6 +56,7 @@ class BatchPipeline:
         aws_secret_access_key: Optional[str] = None,
         aws_region: str = "us-east-1",
         detect_all_text: bool = False,
+        bounding_box_rules: Optional[str] = None,
     ):
         """
         Initialize batch pipeline.
@@ -88,6 +89,7 @@ class BatchPipeline:
         self.replace_path_ids = replace_path_ids
         self.preserve_archive_format = preserve_archive_format
         self.detect_all_text = detect_all_text
+        self.bounding_box_rules = bounding_box_rules
         
         # Load lookup table for path replacement
         self.lookup_table_dict: Dict[str, str] = {}
@@ -108,6 +110,7 @@ class BatchPipeline:
             mark_pii_mode=mark_pii_mode,
             custom_pii_patterns=custom_pii_patterns,
             detect_all_text=detect_all_text,
+            bounding_box_rules_path=bounding_box_rules,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         
