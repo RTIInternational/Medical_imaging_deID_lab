@@ -531,15 +531,21 @@ class DICOMProcessor:
                 n_frames = original_array.shape[0]
 
             if self.mark_pii_mode:
-                # Scanning / marking mode: OCR every frame for complete
-                # PII discovery, draw boxes on each frame, and aggregate
-                # all findings into the audit log.
+                # Scanning / marking mode: OCR frames and draw boxes on
+                # detected PII, aggregating findings into the audit log.
+                # When ocr_all_frames is True (or single-frame), scan every
+                # frame; when False, scan only frame 0.
                 try:
                     all_detected_pii = []
                     all_detected_text = []
                     final_array = original_array.copy()
 
-                    frames_to_scan = range(n_frames) if multi_frame else [None]
+                    if multi_frame and self.ocr_all_frames:
+                        frames_to_scan = range(n_frames)
+                    elif multi_frame:
+                        frames_to_scan = [0]
+                    else:
+                        frames_to_scan = [None]
                     for fi in frames_to_scan:
                         frame = final_array[fi] if fi is not None else final_array
                         frame_idx = fi if fi is not None else 0
