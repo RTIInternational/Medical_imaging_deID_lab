@@ -54,6 +54,11 @@ CONFIG = {
     # Useful for site-specific IDs or date formats not captured by GLiNER
     "use_custom_pii_patterns": False,
     "custom_pii_patterns_path": r"c:\path\to\custom_pii_patterns.json",
+
+    # Multi-frame OCR: when True, run OCR on every frame in redact mode
+    # (slower but catches text that only appears on certain frames).
+    # Scan mode always OCRs all frames regardless of this setting.
+    "ocr_all_frames": False,
 }
 
 
@@ -127,6 +132,7 @@ def _resolve_config(cfg: dict) -> dict:
         "pii_output_file": pii_output_file,
         "replace_path_ids": replace_path_ids,
         "preserve_archive_format": preserve_archive_format,
+        "ocr_all_frames": bool(cfg.get("ocr_all_frames", False)),
     }
 
 
@@ -149,6 +155,7 @@ def main() -> None:
         "pii_output_file",
         "replace_path_ids",
         "preserve_archive_format",
+        "ocr_all_frames",
     ):
         print(f"{key}: {settings[key]}")
     print("=" * 40)
@@ -164,6 +171,7 @@ def main() -> None:
         pii_output_file=settings["pii_output_file"],
         replace_path_ids=settings["replace_path_ids"],
         preserve_archive_format=settings["preserve_archive_format"],
+        ocr_all_frames=settings["ocr_all_frames"],
     )
 
     job = pipeline.run_job(

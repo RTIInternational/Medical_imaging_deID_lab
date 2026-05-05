@@ -375,6 +375,8 @@ def _shared_options(fn):
                       help="Skip S3 keys / local paths containing this segment"),
         click.option("--bounding-box-rules", type=click.Path(exists=True), default=None,
                       help="JSON file with custom bounding box rules for pixel redaction"),
+        click.option("--ocr-all-frames/--ocr-first-frame", default=False,
+                      help="OCR every frame of multi-frame images in redact mode (default: first frame only)"),
     ]
     for dec in reversed(decorators):
         fn = dec(fn)
@@ -390,7 +392,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   start_index, max_files, file_indices, path_filter,
                   require_all_filters, preserve_archive_format, log_dir,
                   aws_access_key_id, aws_secret_access_key, aws_region,
-                  exclude_dir, bounding_box_rules):
+                  exclude_dir, bounding_box_rules, ocr_all_frames):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
     click.echo(f"DEID Lab v{__version__}  —  mode: {mode}")
@@ -429,6 +431,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         aws_secret_access_key=aws_secret_access_key,
         aws_region=aws_region,
         bounding_box_rules=bounding_box_rules,
+        ocr_all_frames=ocr_all_frames,
     )
 
     # ── Discover files ──────────────────────────────────────
