@@ -58,6 +58,7 @@ class BatchPipeline:
         detect_all_text: bool = False,
         bounding_box_rules: Optional[str] = None,
         ocr_all_frames: bool = False,
+        match_patient_tags: bool = False,
     ):
         """
         Initialize batch pipeline.
@@ -113,6 +114,7 @@ class BatchPipeline:
             custom_pii_patterns=custom_pii_patterns,
             detect_all_text=detect_all_text,
             ocr_all_frames=ocr_all_frames,
+            match_patient_tags=match_patient_tags,
             bounding_box_rules_path=bounding_box_rules,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)

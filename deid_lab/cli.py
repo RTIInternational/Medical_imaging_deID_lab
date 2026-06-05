@@ -377,6 +377,8 @@ def _shared_options(fn):
                       help="JSON file with custom bounding box rules for pixel redaction"),
         click.option("--ocr-all-frames/--ocr-first-frame", default=False,
                       help="OCR every frame of multi-frame images in redact mode (default: first frame only)"),
+        click.option("--match-patient-tags/--no-match-patient-tags", default=False,
+                      help="Fuzzy-match OCR text against PatientName/PatientID tags to detect PII (default: off)"),
     ]
     for dec in reversed(decorators):
         fn = dec(fn)
@@ -392,7 +394,8 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   start_index, max_files, file_indices, path_filter,
                   require_all_filters, preserve_archive_format, log_dir,
                   aws_access_key_id, aws_secret_access_key, aws_region,
-                  exclude_dir, bounding_box_rules, ocr_all_frames):
+                  exclude_dir, bounding_box_rules, ocr_all_frames,
+                  match_patient_tags):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
     click.echo(f"DEID Lab v{__version__}  —  mode: {mode}")
@@ -432,6 +435,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         aws_region=aws_region,
         bounding_box_rules=bounding_box_rules,
         ocr_all_frames=ocr_all_frames,
+        match_patient_tags=match_patient_tags,
     )
 
     # ── Discover files ──────────────────────────────────────

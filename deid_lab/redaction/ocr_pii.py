@@ -369,7 +369,7 @@ class PixelRedactor:
         detected_pii: List[TextBox] = []
         
         for box in text_boxes:
-            pii_type = pii_detector.detect_pii(box.text)
+            pii_type = box.pii_type or pii_detector.detect_pii(box.text)
             if pii_type:
                 box.pii_type = pii_type
                 x1 = max(0, box.x)
@@ -410,7 +410,7 @@ class PixelRedactor:
         redacted_boxes: List[Tuple[int, int, int, int]] = []
 
         for box in text_boxes:
-            pii_type = pii_detector.detect_pii(box.text)
+            pii_type = box.pii_type or pii_detector.detect_pii(box.text)
             if pii_type:
                 box.pii_type = pii_type
                 x1 = max(0, box.x)

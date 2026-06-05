@@ -59,6 +59,10 @@ CONFIG = {
     # (slower but catches text that only appears on certain frames).
     # Scan mode always OCRs all frames regardless of this setting.
     "ocr_all_frames": False,
+
+    # Patient tag matching: fuzzy-match OCR text against the original
+    # PatientName and PatientID tags to catch name/ID text burned into pixels.
+    "match_patient_tags": False,
 }
 
 
@@ -133,6 +137,7 @@ def _resolve_config(cfg: dict) -> dict:
         "replace_path_ids": replace_path_ids,
         "preserve_archive_format": preserve_archive_format,
         "ocr_all_frames": bool(cfg.get("ocr_all_frames", False)),
+        "match_patient_tags": bool(cfg.get("match_patient_tags", False)),
     }
 
 
@@ -156,6 +161,7 @@ def main() -> None:
         "replace_path_ids",
         "preserve_archive_format",
         "ocr_all_frames",
+        "match_patient_tags",
     ):
         print(f"{key}: {settings[key]}")
     print("=" * 40)
@@ -172,6 +178,7 @@ def main() -> None:
         replace_path_ids=settings["replace_path_ids"],
         preserve_archive_format=settings["preserve_archive_format"],
         ocr_all_frames=settings["ocr_all_frames"],
+        match_patient_tags=settings["match_patient_tags"],
     )
 
     job = pipeline.run_job(

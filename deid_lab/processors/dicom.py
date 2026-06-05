@@ -7,7 +7,8 @@ import logging
 import os
 import re
 from datetime import datetime
-from typing import Optional, Tuple
+from difflib import SequenceMatcher
+from typing import Optional, Set, Tuple
 
 import pydicom
 from pydicom.dataset import Dataset, FileDataset
@@ -108,6 +109,7 @@ class DICOMProcessor:
         bounding_box_rules_path: Optional[str] = None,
         detect_all_text: bool = False,
         ocr_all_frames: bool = False,
+        match_patient_tags: bool = False,
     ):
         """
         Initialize DICOM processor.
@@ -130,6 +132,9 @@ class DICOMProcessor:
             ocr_all_frames: If True, run OCR on every frame of multi-frame
                 images in redact mode (slower but catches per-frame text).
                 Scan mode always OCRs all frames regardless of this setting.
+            match_patient_tags: If True, fuzzy-match OCR text against the
+                original PatientName and PatientID DICOM tags and treat
+                matches as PII before running the standard PII detector.
         """
         self.recipe = recipe
         self.rule_engine = RuleEngine()
@@ -137,6 +142,7 @@ class DICOMProcessor:
         self.mark_pii_mode = mark_pii_mode
         self.detect_all_text = detect_all_text
         self.ocr_all_frames = ocr_all_frames
+        self.match_patient_tags = match_patient_tags
         self.compression = (compression or "none").lower()
         self._validate_compression_method()
         
@@ -235,6 +241,12 @@ class DICOMProcessor:
             # Read DICOM
             dcm = pydicom.dcmread(input_path)
 
+            # Capture original patient tags before header de-identification
+            patient_tokens = (
+                self._extract_patient_tokens(dcm)
+                if self.match_patient_tags else None
+            )
+
             # Apply header de-identification
             self._apply_header_actions(dcm, audit)
 
@@ -246,7 +258,9 @@ class DICOMProcessor:
             # Apply pixel redaction if needed
             pixel_modified = False
             if self.enable_ocr and self._has_pixel_data(dcm):
-                pixel_modified = self._apply_pixel_redaction(dcm, audit, input_path)
+                pixel_modified = self._apply_pixel_redaction(
+                    dcm, audit, input_path, patient_tokens=patient_tokens
+                )
 
             # If any step modified pixels (tag-based boxes, OCR, etc.) the raw
             # bytes were written back to PixelData.  The transfer syntax must
@@ -310,6 +324,12 @@ class DICOMProcessor:
             # Read DICOM from bytes
             dcm = pydicom.dcmread(io.BytesIO(data), force=True)
 
+            # Capture original patient tags before header de-identification
+            patient_tokens = (
+                self._extract_patient_tokens(dcm)
+                if self.match_patient_tags else None
+            )
+
             # Apply header de-identification
             self._apply_header_actions(dcm, audit)
 
@@ -320,7 +340,9 @@ class DICOMProcessor:
             # Apply pixel redaction / marking
             pixel_modified = False
             if self.enable_ocr and self._has_pixel_data(dcm):
-                pixel_modified = self._apply_pixel_redaction(dcm, audit, file_label)
+                pixel_modified = self._apply_pixel_redaction(
+                    dcm, audit, file_label, patient_tokens=patient_tokens
+                )
 
             if self._has_pixel_data(dcm):
                 self._decompress_if_needed(dcm)
@@ -497,12 +519,76 @@ class DICOMProcessor:
             logger.warning("Error applying tag-based bounding boxes: %s", exc)
             return False
 
-    def _apply_pixel_redaction(self, dcm: Dataset, audit: FileAuditLog, input_path: str) -> bool:
+    # ------------------------------------------------------------------
+    # Patient-tag matching helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_patient_tokens(dcm: Dataset) -> dict[str, str]:
+        """Extract lowercased tokens from PatientName and PatientID.
+
+        Returns a dict mapping each token (lowercase, len >= 2) to a PII
+        label (``"PATIENT_NAME"`` or ``"PATIENT_ID"``).
+        """
+        tokens: dict[str, str] = {}
+
+        patient_name = getattr(dcm, "PatientName", None)
+        if patient_name:
+            # PatientName uses '^' as component separator
+            for part in str(patient_name).replace("^", " ").split():
+                part_lower = part.strip().lower()
+                if len(part_lower) >= 2:
+                    tokens[part_lower] = "PATIENT_NAME"
+
+        patient_id = getattr(dcm, "PatientID", None)
+        if patient_id:
+            pid = str(patient_id).strip().lower()
+            if len(pid) >= 2:
+                tokens[pid] = "PATIENT_ID"
+
+        return tokens
+
+    @staticmethod
+    def _apply_patient_tag_matching(
+        text_boxes,
+        patient_tokens: dict[str, str],
+        threshold: float = 0.75,
+    ) -> None:
+        """Pre-set ``pii_type`` on text boxes that fuzzy-match patient tokens.
+
+        Only boxes whose ``pii_type`` is still ``None`` are considered.
+        """
+        if not patient_tokens:
+            return
+        for box in text_boxes:
+            if box.pii_type is not None:
+                continue
+            box_text = box.text.strip().lower()
+            if len(box_text) < 2:
+                continue
+            for token, label in patient_tokens.items():
+                ratio = SequenceMatcher(None, box_text, token).ratio()
+                if ratio >= threshold:
+                    box.pii_type = label
+                    break
+
+    def _apply_pixel_redaction(
+        self,
+        dcm: Dataset,
+        audit: FileAuditLog,
+        input_path: str,
+        patient_tokens: Optional[dict[str, str]] = None,
+    ) -> bool:
         """Apply pixel-level redaction using OCR and PII detection.
         
         Supports two modes:
         - Redaction mode (default): Fill detected PII regions with a fill value
         - Marking mode: Draw boxes around detected PII and collect data for spreadsheet
+
+        Args:
+            patient_tokens: Optional dict of lowercased patient-tag tokens
+                (from ``_extract_patient_tokens``) to fuzzy-match against
+                OCR text before the standard PII detector runs.
         
         Returns:
             True if pixel data was modified, False otherwise
@@ -555,6 +641,8 @@ class DICOMProcessor:
                             ocr_input = self._normalize_to_uint8(ocr_input)
 
                         text_boxes = self.ocr_engine.extract_text_boxes(ocr_input)
+                        if patient_tokens:
+                            self._apply_patient_tag_matching(text_boxes, patient_tokens)
                         if debug_ocr:
                             logger.warning(
                                 "OCR debug for %s frame %d: %d text boxes detected",
@@ -650,6 +738,8 @@ class DICOMProcessor:
                             ocr_input = self._normalize_to_uint8(ocr_input)
 
                         text_boxes = self.ocr_engine.extract_text_boxes(ocr_input)
+                        if patient_tokens:
+                            self._apply_patient_tag_matching(text_boxes, patient_tokens)
                         if debug_ocr:
                             logger.warning(
                                 "OCR debug for %s frame %d: %d text boxes detected",
@@ -712,6 +802,8 @@ class DICOMProcessor:
                         ocr_input = self._normalize_to_uint8(ocr_input)
 
                     text_boxes = self.ocr_engine.extract_text_boxes(ocr_input)
+                    if patient_tokens:
+                        self._apply_patient_tag_matching(text_boxes, patient_tokens)
                     if debug_ocr:
                         logger.warning(
                             "OCR debug for %s: %d text boxes detected",
