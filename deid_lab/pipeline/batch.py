@@ -136,33 +136,56 @@ class BatchPipeline:
             logger.warning("boto3 not installed - S3 archive processing unavailable. Install with: pip install boto3")
     
     def _load_lookup_table(self, lookup_table_path: str):
-        """Load lookup table from TSV file for path replacement.
-        
+        """Load lookup table from a CSV or TSV file for path replacement.
+
+        Auto-detects the delimiter. Uses the first column as the original
+        PatientID and the second column as the replacement/lookup ID.
+
         Args:
-            lookup_table_path: Path to TSV file with PatientID and LookupID columns
+            lookup_table_path: Path to CSV or TSV file (header row required).
         """
+        import csv as _csv
+
         try:
-            with open(lookup_table_path, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-            
-            # Skip header line
-            if len(lines) < 2:
-                logger.warning(f"Lookup table {lookup_table_path} is empty or has no data rows")
-                return
-            
-            for line in lines[1:]:  # Skip header
-                line = line.strip()
-                if not line:
-                    continue
-                    
-                parts = line.split('\t')
-                if len(parts) >= 2:
-                    patient_id = parts[0].strip()
-                    lookup_id = parts[1].strip()
-                    self.lookup_table_dict[patient_id] = lookup_id
-            
-            logger.warning(f"✓ Loaded {len(self.lookup_table_dict)} entries from lookup table for path replacement")
-            
+            with open(lookup_table_path, 'r', encoding='utf-8-sig') as f:
+                sample = f.read(4096)
+
+            try:
+                dialect = _csv.Sniffer().sniff(sample, delimiters='\t,;|')
+            except _csv.Error:
+                dialect = None
+
+            with open(lookup_table_path, 'r', encoding='utf-8-sig', newline='') as f:
+                if dialect:
+                    reader = _csv.DictReader(f, dialect=dialect)
+                else:
+                    delimiter = '\t' if '\t' in sample else ','
+                    reader = _csv.DictReader(f, delimiter=delimiter)
+
+                fieldnames = reader.fieldnames or []
+                if len(fieldnames) < 2:
+                    logger.warning(
+                        f"Lookup table {lookup_table_path} has fewer than 2 columns"
+                    )
+                    return
+
+                id_col = fieldnames[0]
+                mapped_col = fieldnames[1]
+
+                logger.info(
+                    f"Lookup table (path replacement): using '{id_col}' -> '{mapped_col}'"
+                )
+
+                for row in reader:
+                    patient_id = (row.get(id_col) or "").strip()
+                    lookup_id = (row.get(mapped_col) or "").strip()
+                    if patient_id:
+                        self.lookup_table_dict[patient_id] = lookup_id
+
+            logger.warning(
+                f"✓ Loaded {len(self.lookup_table_dict)} entries from lookup table for path replacement"
+            )
+
         except Exception as e:
             logger.error(f"Error loading lookup table {lookup_table_path}: {e}")
             raise
