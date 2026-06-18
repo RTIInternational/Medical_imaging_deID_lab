@@ -539,7 +539,7 @@ class BatchPipeline:
         relative_path = os.path.relpath(input_path, start=input_root)
         
         # Replace IDs in path using lookup table
-        if self.lookup_table_dict:
+        if self.replace_path_ids and self.lookup_table_dict:
             relative_path = self._replace_ids_in_path(relative_path)
         
         output_path = os.path.normpath(os.path.join(output_dir, relative_path))
