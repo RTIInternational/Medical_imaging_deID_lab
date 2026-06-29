@@ -20,6 +20,7 @@ from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.processors.nifti import NIfTIProcessor
 from deid_lab.audit.logger import AuditLogger, ReportGenerator
 from deid_lab.pipeline.archive_handler import ArchiveHandler, ArchiveFormat
+from deid_lab.utils.dicom_detection import is_dicom_file as _is_dicom_file_util
 
 try:
     from deid_lab.pipeline.s3_archive_handler import S3ArchiveHandler
@@ -36,6 +37,7 @@ class BatchPipeline:
     SUPPORTED_FORMATS = {
         ".dcm": "dicom",
         ".dicom": "dicom",
+        ".ima": "dicom",
         ".nii": "nifti",
         ".nii.gz": "nifti",
     }
@@ -515,18 +517,17 @@ class BatchPipeline:
     def _discover_files(self, input_dir: str) -> List[str]:
         """Discover supported input files in directory."""
         files = []
-
         for root, dirs, filenames in os.walk(input_dir):
             for filename in filenames:
                 file_path = os.path.join(root, filename)
-                ext = Path(filename).suffix.lower()
-
-                # Check for .nii.gz
+                # NIfTI files
                 if filename.endswith(".nii.gz"):
                     files.append(file_path)
-                elif ext in self.SUPPORTED_FORMATS:
+                elif Path(filename).suffix.lower() == ".nii":
                     files.append(file_path)
-
+                # DICOM files (extension, UID-style name, or magic bytes)
+                elif _is_dicom_file_util(file_path, probe_content=True):
+                    files.append(file_path)
         return files
     
     def _replace_ids_in_path(self, relative_path: str) -> str:
@@ -575,7 +576,13 @@ class BatchPipeline:
             file_type = "nifti"
         else:
             ext = Path(input_path).suffix.lower()
-            file_type = self.SUPPORTED_FORMATS.get(ext, "unknown")
+            file_type = self.SUPPORTED_FORMATS.get(ext)
+            if file_type is None:
+                # Check if it's a DICOM file by name pattern or magic bytes
+                if _is_dicom_file_util(input_path, probe_content=True):
+                    file_type = "dicom"
+                else:
+                    file_type = "unknown"
 
         # Process
         if file_type == "dicom":

@@ -32,23 +32,21 @@ logger = logging.getLogger(__name__)
 # ────────────────────────────────────────────────────────────
 # Constants
 # ────────────────────────────────────────────────────────────
-DICOM_EXTENSIONS = {".dcm", ".dicom", ".ima", ""}
 ARCHIVE_EXTENSIONS = {".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2"}
 
 
 # ────────────────────────────────────────────────────────────
 # Helpers — file classification & discovery
 # ────────────────────────────────────────────────────────────
+from deid_lab.utils.dicom_detection import is_dicom_file as _is_dicom_file_util
+
 def _is_dicom_file(filename: str) -> bool:
-    ext = os.path.splitext(filename)[1].lower()
-    if ext in DICOM_EXTENSIONS and ext != "":
-        return True
-    basename = os.path.basename(filename)
-    if "." in basename and re.match(r"^[\d.]+$", basename):
-        return True
-    if ext == "" and basename and not basename.startswith("."):
-        return True
-    return False
+    """Check if a filename looks like a DICOM file.
+
+    Uses the shared detection utility which checks extensions, UID-style
+    names, and DICM magic bytes.
+    """
+    return _is_dicom_file_util(filename, probe_content=True)
 
 
 def _is_archive_file(filename: str) -> bool:

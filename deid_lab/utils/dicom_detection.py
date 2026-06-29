@@ -1,0 +1,79 @@
+"""Utilities for detecting DICOM files by extension, name pattern, or magic bytes."""
+from __future__ import annotations
+
+import logging
+import os
+import re
+
+logger = logging.getLogger(__name__)
+
+# Extensions recognised as DICOM (lowercase, including dot)
+DICOM_EXTENSIONS = {".dcm", ".dicom", ".ima"}
+
+
+def has_dicom_magic(data: bytes) -> bool:
+    """Check if raw bytes contain the DICM magic signature at offset 128.
+
+    The DICOM file format specifies a 128-byte preamble followed by the
+    4-byte prefix ``DICM``.  This function checks for that prefix.
+
+    Args:
+        data: At least the first 132 bytes of a file.
+
+    Returns:
+        True if the DICM signature is present at offset 128.
+    """
+    return len(data) >= 132 and data[128:132] == b"DICM"
+
+
+def is_dicom_content(data: bytes) -> bool:
+    """Check if in-memory bytes represent a DICOM file.
+
+    Equivalent to :func:`has_dicom_magic` — provided as a semantic alias
+    for callers working with in-memory data (e.g. ``process_bytes``).
+    """
+    return has_dicom_magic(data)
+
+
+def is_dicom_file(filepath: str, probe_content: bool = True) -> bool:
+    """Determine whether a file is DICOM.
+
+    Detection order (short-circuits on first match):
+      1. Known DICOM extension (``.dcm``, ``.dicom``, ``.ima``)
+      2. UID-style filename (digits and dots only, e.g. ``1.2.840.113619…``)
+      3. DICM magic bytes at offset 128 (reads first 132 bytes from disk)
+
+    Step 3 is only attempted when *probe_content* is ``True`` and the
+    filename did not match steps 1 or 2.
+
+    Args:
+        filepath: Path to the file (or S3 key / archive entry name).
+        probe_content: If ``True``, read the first 132 bytes from disk
+            when name-based checks are inconclusive.  Set to ``False``
+            when the file is not on the local filesystem (e.g. an S3 key
+            that has not been downloaded yet).
+
+    Returns:
+        True if the file appears to be DICOM.
+    """
+    name = os.path.basename(filepath)
+    ext = os.path.splitext(name)[1].lower()
+
+    # 1. Extension match
+    if ext in DICOM_EXTENSIONS:
+        return True
+
+    # 2. UID-style filename (e.g. 1.2.840.113619.2.55.3.604)
+    if "." in name and re.match(r"^[\d.]+$", name):
+        return True
+
+    # 3. Magic byte probe (local files only)
+    if probe_content:
+        try:
+            with open(filepath, "rb") as f:
+                header = f.read(132)
+            return has_dicom_magic(header)
+        except (OSError, PermissionError):
+            pass
+
+    return False

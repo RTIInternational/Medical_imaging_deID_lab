@@ -32,6 +32,7 @@ from deid_lab.redaction.tag_based_boxes import (
     evaluate_and_draw as _evaluate_and_draw_boxes,
     load_rules_from_json as load_box_rules_from_json,
 )
+from deid_lab.utils.dicom_detection import has_dicom_magic
 
 logger = logging.getLogger(__name__)
 
@@ -350,6 +351,12 @@ class DICOMProcessor:
 
         try:
             # Read DICOM from bytes
+            if not has_dicom_magic(data):
+                logger.warning(
+                    "File %s does not have DICM magic bytes at offset 128 — "
+                    "it may not be a valid DICOM file",
+                    file_label,
+                )
             dcm = pydicom.dcmread(io.BytesIO(data), force=True)
 
             # Capture original patient tags before header de-identification
