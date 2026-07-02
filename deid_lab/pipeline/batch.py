@@ -61,6 +61,7 @@ class BatchPipeline:
         bounding_box_rules: Optional[str] = None,
         ocr_all_frames: bool = False,
         match_patient_tags: bool = False,
+        fuzzy_lookup: bool = False,
     ):
         """
         Initialize batch pipeline.
@@ -81,6 +82,9 @@ class BatchPipeline:
             aws_region: AWS region for S3 operations (default: us-east-1)
             detect_all_text: If True, record ALL OCR-detected text (not just PII)
                 in audit logs and CSV exports.  Works in both scan and redact modes.
+            fuzzy_lookup: If True, enable partial/substring matching when
+                looking up PatientID against the lookup table.  Also applies
+                to path component replacement when replace_path_ids is True.
         """
         self.recipe_path = recipe_path
         self.enable_ocr = enable_ocr
@@ -95,6 +99,7 @@ class BatchPipeline:
         self.detect_all_text = detect_all_text
         self.ocr_all_frames = ocr_all_frames
         self.bounding_box_rules = bounding_box_rules
+        self.fuzzy_lookup = fuzzy_lookup
         
         # Load lookup table for path replacement
         self.lookup_table_dict: Dict[str, str] = {}
@@ -118,6 +123,7 @@ class BatchPipeline:
             ocr_all_frames=ocr_all_frames,
             match_patient_tags=match_patient_tags,
             bounding_box_rules_path=bounding_box_rules,
+            fuzzy_lookup=fuzzy_lookup,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         
@@ -551,6 +557,21 @@ class BatchPipeline:
                 lookup_id = self.lookup_table_dict[part]
                 replaced_parts.append(lookup_id)
                 logger.debug(f"Replaced path component '{part}' with '{lookup_id}'")
+            elif self.fuzzy_lookup:
+                # Partial match: check if any key is a substring of this component
+                part_lower = part.lower()
+                best_key = None
+                best_id = None
+                for key, lid in self.lookup_table_dict.items():
+                    if key.lower() in part_lower:
+                        if best_key is None or len(key) > len(best_key):
+                            best_key = key
+                            best_id = lid
+                if best_key is not None:
+                    replaced_parts.append(best_id)
+                    logger.debug(f"Fuzzy replaced path component '{part}' (matched key '{best_key}') with '{best_id}'")
+                else:
+                    replaced_parts.append(part)
             else:
                 replaced_parts.append(part)
         

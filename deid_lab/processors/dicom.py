@@ -111,6 +111,7 @@ class DICOMProcessor:
         detect_all_text: bool = False,
         ocr_all_frames: bool = False,
         match_patient_tags: bool = False,
+        fuzzy_lookup: bool = False,
     ):
         """
         Initialize DICOM processor.
@@ -136,6 +137,11 @@ class DICOMProcessor:
             match_patient_tags: If True, fuzzy-match OCR text against the
                 original PatientName and PatientID DICOM tags and treat
                 matches as PII before running the standard PII detector.
+            fuzzy_lookup: If True, enable partial/substring matching when
+                looking up PatientID against the lookup table.  When an
+                exact match fails, checks whether any lookup table key
+                appears as a substring of the PatientID (case-insensitive,
+                longest match wins).
         """
         self.recipe = recipe
         self.rule_engine = RuleEngine()
@@ -144,6 +150,7 @@ class DICOMProcessor:
         self.detect_all_text = detect_all_text
         self.ocr_all_frames = ocr_all_frames
         self.match_patient_tags = match_patient_tags
+        self.fuzzy_lookup = fuzzy_lookup
         self.compression = (compression or "none").lower()
         self._validate_compression_method()
         
@@ -247,6 +254,30 @@ class DICOMProcessor:
         except Exception as e:
             logger.error(f"Error loading lookup table {lookup_table_path}: {e}")
             raise
+
+    def _fuzzy_lookup_match(self, patient_id: str):
+        """Find a partial match for *patient_id* in the lookup table.
+
+        Checks whether any lookup-table key appears as a case-insensitive
+        substring of *patient_id*.  When multiple keys match, the longest
+        key wins (most specific match).
+
+        Args:
+            patient_id: The PatientID string from the DICOM file.
+
+        Returns:
+            A ``(matched_key, lookup_id)`` tuple, or ``(None, None)`` when
+            no partial match is found.
+        """
+        pid_lower = patient_id.lower()
+        best_key = None
+        best_id = None
+        for key, lookup_id in self.lookup_table_dict.items():
+            if key.lower() in pid_lower:
+                if best_key is None or len(key) > len(best_key):
+                    best_key = key
+                    best_id = lookup_id
+        return best_key, best_id
 
     def process_file(self, input_path: str, output_path: str) -> FileAuditLog:
         """
@@ -419,7 +450,7 @@ class DICOMProcessor:
                     # Convert to string and strip whitespace
                     current_patient_id_str = str(current_patient_id).strip()
                     
-                    # Look up the replacement ID
+                    # Look up the replacement ID (exact match first)
                     if current_patient_id_str in self.lookup_table_dict:
                         lookup_id = self.lookup_table_dict[current_patient_id_str]
                         
@@ -431,6 +462,21 @@ class DICOMProcessor:
                         audit.tags_replaced['PatientName'] = lookup_id
                         
                         logger.info(f"Replaced PatientID '{current_patient_id_str}' with '{lookup_id}'")
+                    elif self.fuzzy_lookup:
+                        matched_key, lookup_id = self._fuzzy_lookup_match(current_patient_id_str)
+                        if matched_key is not None:
+                            dcm.PatientID = lookup_id
+                            dcm.PatientName = lookup_id
+                            
+                            audit.tags_replaced['PatientID'] = lookup_id
+                            audit.tags_replaced['PatientName'] = lookup_id
+                            
+                            logger.warning(
+                                f"Fuzzy lookup: PatientID '{current_patient_id_str}' "
+                                f"partially matched key '{matched_key}' -> '{lookup_id}'"
+                            )
+                        else:
+                            logger.warning(f"PatientID '{current_patient_id_str}' not found in lookup table (exact or fuzzy)")
                     else:
                         logger.warning(f"PatientID '{current_patient_id_str}' not found in lookup table")
                 else:
