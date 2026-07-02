@@ -112,6 +112,7 @@ class DICOMProcessor:
         ocr_all_frames: bool = False,
         match_patient_tags: bool = False,
         fuzzy_lookup: bool = False,
+        skip_unmatched: bool = False,
     ):
         """
         Initialize DICOM processor.
@@ -142,6 +143,9 @@ class DICOMProcessor:
                 exact match fails, checks whether any lookup table key
                 appears as a substring of the PatientID (case-insensitive,
                 longest match wins).
+            skip_unmatched: If True, skip files whose PatientID is not
+                found in the lookup table (exact or fuzzy).  The file
+                will not be pixel-processed or written to output.
         """
         self.recipe = recipe
         self.rule_engine = RuleEngine()
@@ -151,6 +155,7 @@ class DICOMProcessor:
         self.ocr_all_frames = ocr_all_frames
         self.match_patient_tags = match_patient_tags
         self.fuzzy_lookup = fuzzy_lookup
+        self.skip_unmatched = skip_unmatched
         self.compression = (compression or "none").lower()
         self._validate_compression_method()
         
@@ -308,7 +313,12 @@ class DICOMProcessor:
             )
 
             # Apply header de-identification
-            self._apply_header_actions(dcm, audit)
+            should_continue = self._apply_header_actions(dcm, audit)
+            if not should_continue:
+                audit.success = False
+                audit.errors.append("Skipped: PatientID not found in lookup table")
+                audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
+                return audit
 
             # Apply tag-based bounding boxes (before OCR so the boxes don't
             # get picked up by the text detector).
@@ -397,7 +407,12 @@ class DICOMProcessor:
             )
 
             # Apply header de-identification
-            self._apply_header_actions(dcm, audit)
+            should_continue = self._apply_header_actions(dcm, audit)
+            if not should_continue:
+                audit.success = False
+                audit.errors.append("Skipped: PatientID not found in lookup table")
+                audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
+                return audit, output_bytes
 
             # Apply tag-based bounding boxes
             if self.bounding_box_rules and self._has_pixel_data(dcm):
@@ -438,8 +453,14 @@ class DICOMProcessor:
         audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
         return audit, output_bytes
 
-    def _apply_header_actions(self, dcm: Dataset, audit: FileAuditLog):
-        """Apply header de-identification actions."""
+    def _apply_header_actions(self, dcm: Dataset, audit: FileAuditLog) -> bool:
+        """Apply header de-identification actions.
+
+        Returns:
+            True if processing should continue, False if the file
+            should be skipped (only when skip_unmatched is enabled
+            and no lookup table match was found).
+        """
         # Apply lookup table replacement for PatientID and PatientName
         if self.lookup_table_dict:
             try:
@@ -477,8 +498,12 @@ class DICOMProcessor:
                             )
                         else:
                             logger.warning(f"PatientID '{current_patient_id_str}' not found in lookup table (exact or fuzzy)")
+                            if self.skip_unmatched:
+                                return False
                     else:
                         logger.warning(f"PatientID '{current_patient_id_str}' not found in lookup table")
+                        if self.skip_unmatched:
+                            return False
                 else:
                     logger.warning("No PatientID found in DICOM file")
                     
@@ -526,6 +551,8 @@ class DICOMProcessor:
 
             except Exception as e:
                 logger.warning(f"Error applying regex removal '{removal.pattern}': {e}")
+
+        return True
 
     def _apply_tag_based_boxes(self, dcm: Dataset, audit: FileAuditLog) -> bool:
         """Draw custom bounding boxes on the image based on DICOM header tags.

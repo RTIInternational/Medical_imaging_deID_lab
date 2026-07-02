@@ -379,6 +379,8 @@ def _shared_options(fn):
                       help="Fuzzy-match OCR text against PatientName/PatientID tags to detect PII (default: off)"),
         click.option("--fuzzy-lookup/--no-fuzzy-lookup", default=False,
                       help="Enable partial/substring matching for lookup table PatientID replacement (default: off)"),
+        click.option("--skip-unmatched/--no-skip-unmatched", default=False,
+                      help="Skip files whose PatientID is not found in the lookup table (default: off)"),
     ]
     for dec in reversed(decorators):
         fn = dec(fn)
@@ -395,7 +397,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   require_all_filters, preserve_archive_format, log_dir,
                   aws_access_key_id, aws_secret_access_key, aws_region,
                   exclude_dir, bounding_box_rules, ocr_all_frames,
-                  match_patient_tags, fuzzy_lookup):
+                  match_patient_tags, fuzzy_lookup, skip_unmatched):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
     click.echo(f"DEID Lab v{__version__}  —  mode: {mode}")
@@ -437,6 +439,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         ocr_all_frames=ocr_all_frames,
         match_patient_tags=match_patient_tags,
         fuzzy_lookup=fuzzy_lookup,
+        skip_unmatched=skip_unmatched,
     )
 
     # ── Discover files ──────────────────────────────────────

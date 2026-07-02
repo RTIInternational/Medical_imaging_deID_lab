@@ -62,6 +62,7 @@ class BatchPipeline:
         ocr_all_frames: bool = False,
         match_patient_tags: bool = False,
         fuzzy_lookup: bool = False,
+        skip_unmatched: bool = False,
     ):
         """
         Initialize batch pipeline.
@@ -85,6 +86,9 @@ class BatchPipeline:
             fuzzy_lookup: If True, enable partial/substring matching when
                 looking up PatientID against the lookup table.  Also applies
                 to path component replacement when replace_path_ids is True.
+            skip_unmatched: If True, skip files whose PatientID is not
+                found in the lookup table.  Skipped files will not be
+                pixel-processed or written to output.
         """
         self.recipe_path = recipe_path
         self.enable_ocr = enable_ocr
@@ -100,6 +104,7 @@ class BatchPipeline:
         self.ocr_all_frames = ocr_all_frames
         self.bounding_box_rules = bounding_box_rules
         self.fuzzy_lookup = fuzzy_lookup
+        self.skip_unmatched = skip_unmatched
         
         # Load lookup table for path replacement
         self.lookup_table_dict: Dict[str, str] = {}
@@ -124,6 +129,7 @@ class BatchPipeline:
             match_patient_tags=match_patient_tags,
             bounding_box_rules_path=bounding_box_rules,
             fuzzy_lookup=fuzzy_lookup,
+            skip_unmatched=skip_unmatched,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         
