@@ -565,7 +565,7 @@ class DICOMProcessor:
             True if pixel data was modified, False otherwise.
         """
         try:
-            pixel_array = dcm.pixel_array
+            pixel_array = self._safe_pixel_array(dcm)
             if pixel_array is None or pixel_array.size == 0:
                 return False
 
@@ -708,7 +708,7 @@ class DICOMProcessor:
 
         try:
             # Extract pixel data
-            original_array = dcm.pixel_array
+            original_array = self._safe_pixel_array(dcm)
             if original_array is None or original_array.size == 0:
                 return False
 
@@ -986,6 +986,69 @@ class DICOMProcessor:
             return False
 
     @staticmethod
+    def _safe_pixel_array(dcm: Dataset) -> np.ndarray:
+        """Return ``dcm.pixel_array``, falling back to manual JPEG extraction.
+
+        pydicom's encapsulation parser requires well-formed Basic Offset
+        Table items (tag ``(FFFE,E000)``).  Some DICOM files contain
+        unexpected tags at that position, causing ``pixel_array`` to fail
+        even though the actual JPEG stream is intact.
+
+        This method catches that specific failure and manually scans the
+        raw ``PixelData`` for JPEG SOI/EOI markers, decoding each frame
+        with Pillow.
+        """
+        try:
+            return dcm.pixel_array
+        except Exception as exc:
+            err_msg = str(exc)
+            # Only handle encapsulation / offset-table parse errors
+            if "Offset Table" not in err_msg and "unexpected tag" not in err_msg.lower():
+                raise
+
+            logger.warning(
+                "pixel_array failed due to malformed encapsulation (%s); "
+                "attempting manual JPEG frame extraction",
+                err_msg,
+            )
+
+            from PIL import Image as _PILImage
+
+            raw = bytes(dcm["PixelData"].value)
+
+            # Scan for JPEG SOI (FF D8) … EOI (FF D9) pairs
+            frames: list[np.ndarray] = []
+            search_start = 0
+            while True:
+                soi = raw.find(b"\xff\xd8", search_start)
+                if soi == -1:
+                    break
+                eoi = raw.find(b"\xff\xd9", soi + 2)
+                if eoi == -1:
+                    break
+                jpeg_bytes = raw[soi : eoi + 2]
+                img = _PILImage.open(io.BytesIO(jpeg_bytes))
+                frames.append(np.asarray(img))
+                search_start = eoi + 2
+
+            if not frames:
+                raise RuntimeError(
+                    "Manual JPEG extraction found no valid frames in PixelData"
+                ) from exc
+
+            if len(frames) == 1:
+                result = frames[0]
+            else:
+                result = np.stack(frames, axis=0)
+
+            logger.info(
+                "Manual JPEG extraction succeeded: %d frame(s), shape %s",
+                len(frames),
+                result.shape,
+            )
+            return result
+
+    @staticmethod
     def _decompress_if_needed(dcm: Dataset):
         """Decompress to uncompressed transfer syntax if needed after pixel modification.
         
@@ -1019,7 +1082,7 @@ class DICOMProcessor:
             logger.info(f"Decompressing from {ts_uid.name} to ExplicitVRLittleEndian")
             # Decompress pixel data by accessing pixel_array and reassigning as raw bytes
             try:
-                pixel_array = dcm.pixel_array
+                pixel_array = DICOMProcessor._safe_pixel_array(dcm)
                 dcm.PixelData = pixel_array.tobytes()
                 dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
                 logger.debug(f"Pixel data decompressed successfully")
@@ -1104,14 +1167,14 @@ class DICOMProcessor:
                 try:
                     # Try to get pixel array - pydicom may auto-convert YBR to RGB
                     try:
-                        image = dcm.pixel_array
+                        image = DICOMProcessor._safe_pixel_array(dcm)
                     except Exception as pixel_err:
                         # If pixel_array fails due to size mismatch, the data might already be RGB
                         # Try reading it as RGB directly
                         logger.info(f"Pixel array access failed ({pixel_err}), trying as RGB...")
                         # Temporarily change the photometric interpretation
                         dcm.PhotometricInterpretation = "RGB"
-                        image = dcm.pixel_array
+                        image = DICOMProcessor._safe_pixel_array(dcm)
                         # Don't change it back since we're keeping it as RGB
                     
                     # Ensure uint8
@@ -1148,7 +1211,7 @@ class DICOMProcessor:
                 logger.info(f"Converting {photo_interp} to RGB for JPEG2000 compression")
                 
                 # Get pixel array
-                image = dcm.pixel_array
+                image = DICOMProcessor._safe_pixel_array(dcm)
                 
                 # Invert MONOCHROME1
                 if photo_interp == 'MONOCHROME1':
