@@ -987,16 +987,16 @@ class DICOMProcessor:
 
     @staticmethod
     def _safe_pixel_array(dcm: Dataset) -> np.ndarray:
-        """Return ``dcm.pixel_array``, falling back to manual JPEG extraction.
+        """Return ``dcm.pixel_array``, falling back to manual frame extraction.
 
         pydicom's encapsulation parser requires well-formed Basic Offset
         Table items (tag ``(FFFE,E000)``).  Some DICOM files contain
         unexpected tags at that position, causing ``pixel_array`` to fail
-        even though the actual JPEG stream is intact.
+        even though the compressed stream is intact.
 
         This method catches that specific failure and manually scans the
-        raw ``PixelData`` for JPEG SOI/EOI markers, decoding each frame
-        with Pillow.
+        raw ``PixelData`` for codec-appropriate markers, then decodes
+        each frame with Pillow (JPEG/JPEG 2000) or pylibjpeg.
         """
         try:
             return dcm.pixel_array
@@ -1008,7 +1008,7 @@ class DICOMProcessor:
 
             logger.warning(
                 "pixel_array failed due to malformed encapsulation (%s); "
-                "attempting manual JPEG frame extraction",
+                "attempting manual frame extraction",
                 err_msg,
             )
 
@@ -1016,24 +1016,75 @@ class DICOMProcessor:
 
             raw = bytes(dcm["PixelData"].value)
 
-            # Scan for JPEG SOI (FF D8) … EOI (FF D9) pairs
+            # Determine codec from transfer syntax
+            ts_uid = ""
+            if hasattr(dcm, "file_meta") and hasattr(dcm.file_meta, "TransferSyntaxUID"):
+                ts_uid = str(dcm.file_meta.TransferSyntaxUID)
+
+            j2k_syntaxes = {
+                "1.2.840.10008.1.2.4.90",  # JPEG 2000 Lossless
+                "1.2.840.10008.1.2.4.91",  # JPEG 2000
+            }
+
+            # --- Extract raw frame byte sequences ---
+            raw_frames: list[bytes] = []
+
+            if ts_uid in j2k_syntaxes:
+                # JPEG 2000 codestream: SOC = FF 4F, EOC = FF D9
+                search_start = 0
+                while True:
+                    soc = raw.find(b"\xff\x4f", search_start)
+                    if soc == -1:
+                        break
+                    eoc = raw.find(b"\xff\xd9", soc + 2)
+                    if eoc == -1:
+                        break
+                    raw_frames.append(raw[soc : eoc + 2])
+                    search_start = eoc + 2
+            else:
+                # JPEG / JPEG-LS: SOI = FF D8, EOI = FF D9
+                search_start = 0
+                while True:
+                    soi = raw.find(b"\xff\xd8", search_start)
+                    if soi == -1:
+                        break
+                    eoi = raw.find(b"\xff\xd9", soi + 2)
+                    if eoi == -1:
+                        break
+                    raw_frames.append(raw[soi : eoi + 2])
+                    search_start = eoi + 2
+
+            # --- Decode each frame ---
             frames: list[np.ndarray] = []
-            search_start = 0
-            while True:
-                soi = raw.find(b"\xff\xd8", search_start)
-                if soi == -1:
-                    break
-                eoi = raw.find(b"\xff\xd9", soi + 2)
-                if eoi == -1:
-                    break
-                jpeg_bytes = raw[soi : eoi + 2]
-                img = _PILImage.open(io.BytesIO(jpeg_bytes))
-                frames.append(np.asarray(img))
-                search_start = eoi + 2
+            for idx, frame_bytes in enumerate(raw_frames):
+                # Try Pillow first (handles JPEG, JPEG 2000, many others)
+                try:
+                    img = _PILImage.open(io.BytesIO(frame_bytes))
+                    frames.append(np.asarray(img))
+                    continue
+                except Exception:
+                    pass
+
+                # Fallback: try pylibjpeg (handles JPEG-LS and edge cases)
+                try:
+                    import pylibjpeg  # noqa: F401 - registers handler
+                    from pylibjpeg import decode as _pyjpeg_decode
+
+                    arr = _pyjpeg_decode(frame_bytes)
+                    frames.append(arr)
+                    continue
+                except Exception:
+                    pass
+
+                logger.debug(
+                    "Frame %d: all decoders failed, skipping (%d bytes)",
+                    idx,
+                    len(frame_bytes),
+                )
 
             if not frames:
                 raise RuntimeError(
-                    "Manual JPEG extraction found no valid frames in PixelData"
+                    "Manual frame extraction found no decodable frames in PixelData"
                 ) from exc
 
             if len(frames) == 1:
@@ -1042,7 +1093,7 @@ class DICOMProcessor:
                 result = np.stack(frames, axis=0)
 
             logger.info(
-                "Manual JPEG extraction succeeded: %d frame(s), shape %s",
+                "Manual frame extraction succeeded: %d frame(s), shape %s",
                 len(frames),
                 result.shape,
             )
