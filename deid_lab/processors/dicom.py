@@ -322,8 +322,9 @@ class DICOMProcessor:
 
             # Apply tag-based bounding boxes (before OCR so the boxes don't
             # get picked up by the text detector).
+            tag_modified = False
             if self.bounding_box_rules and self._has_pixel_data(dcm):
-                self._apply_tag_based_boxes(dcm, audit)
+                tag_modified = self._apply_tag_based_boxes(dcm, audit)
 
             # Apply pixel redaction if needed
             pixel_modified = False
@@ -335,8 +336,9 @@ class DICOMProcessor:
             # If any step modified pixels (tag-based boxes, OCR, etc.) the raw
             # bytes were written back to PixelData.  The transfer syntax must
             # be switched to uncompressed so pydicom can save the file.
+            pixel_already_raw = pixel_modified or tag_modified
             if self._has_pixel_data(dcm):
-                self._decompress_if_needed(dcm)
+                self._decompress_if_needed(dcm, pixel_already_raw=pixel_already_raw)
 
             # Apply compression if requested
             if self.compression != "none":
@@ -415,8 +417,9 @@ class DICOMProcessor:
                 return audit, output_bytes
 
             # Apply tag-based bounding boxes
+            tag_modified = False
             if self.bounding_box_rules and self._has_pixel_data(dcm):
-                self._apply_tag_based_boxes(dcm, audit)
+                tag_modified = self._apply_tag_based_boxes(dcm, audit)
 
             # Apply pixel redaction / marking
             pixel_modified = False
@@ -425,8 +428,9 @@ class DICOMProcessor:
                     dcm, audit, file_label, patient_tokens=patient_tokens
                 )
 
+            pixel_already_raw = pixel_modified or tag_modified
             if self._has_pixel_data(dcm):
-                self._decompress_if_needed(dcm)
+                self._decompress_if_needed(dcm, pixel_already_raw=pixel_already_raw)
 
             if self.compression != "none":
                 self._apply_compression(dcm)
@@ -1100,12 +1104,20 @@ class DICOMProcessor:
             return result
 
     @staticmethod
-    def _decompress_if_needed(dcm: Dataset):
+    def _decompress_if_needed(dcm: Dataset, pixel_already_raw: bool = False):
         """Decompress to uncompressed transfer syntax if needed after pixel modification.
         
         When pixel data is modified in a DICOM with compressed transfer syntax,
         pydicom requires proper encapsulation. The simplest solution is to switch
         to an uncompressed transfer syntax.
+
+        Args:
+            dcm: DICOM dataset.
+            pixel_already_raw: If True, a prior step (e.g. pixel redaction or
+                tag-based bounding boxes) already decoded the pixel data and
+                wrote raw bytes to ``dcm.PixelData``.  In that case, only the
+                transfer syntax header needs updating — no decompression is
+                attempted.
         """
         from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian
         
@@ -1130,6 +1142,16 @@ class DICOMProcessor:
         ]
         
         if str(ts_uid) in compressed_ts:
+            if pixel_already_raw:
+                # Prior step already decoded and wrote raw bytes to PixelData;
+                # just update the transfer syntax header to match.
+                dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+                logger.info(
+                    "Pixel data already decompressed by prior step; "
+                    "updated TransferSyntaxUID to ExplicitVRLittleEndian"
+                )
+                return
+
             logger.info(f"Decompressing from {ts_uid.name} to ExplicitVRLittleEndian")
             # Decompress pixel data by accessing pixel_array and reassigning as raw bytes
             try:
