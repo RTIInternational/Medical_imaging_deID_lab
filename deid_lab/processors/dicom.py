@@ -110,6 +110,7 @@ class DICOMProcessor:
         bounding_box_rules_path: Optional[str] = None,
         detect_all_text: bool = False,
         ocr_all_frames: bool = False,
+        smart_frame_sampling: bool = False,
         match_patient_tags: bool = False,
         fuzzy_lookup: bool = False,
         skip_unmatched: bool = False,
@@ -135,6 +136,11 @@ class DICOMProcessor:
             ocr_all_frames: If True, run OCR on every frame of multi-frame
                 images in redact mode (slower but catches per-frame text).
                 Scan mode always OCRs all frames regardless of this setting.
+            smart_frame_sampling: If True, detect layout transitions in
+                multi-frame images using block-wise pixel comparison and
+                OCR only the transition frames.  Each transition frame's
+                results are applied to all frames until the next transition.
+                Ignored when ``ocr_all_frames`` is True.
             match_patient_tags: If True, fuzzy-match OCR text against the
                 original PatientName and PatientID DICOM tags and treat
                 matches as PII before running the standard PII detector.
@@ -153,6 +159,7 @@ class DICOMProcessor:
         self.mark_pii_mode = mark_pii_mode
         self.detect_all_text = detect_all_text
         self.ocr_all_frames = ocr_all_frames
+        self.smart_frame_sampling = smart_frame_sampling
         self.match_patient_tags = match_patient_tags
         self.fuzzy_lookup = fuzzy_lookup
         self.skip_unmatched = skip_unmatched
@@ -740,6 +747,8 @@ class DICOMProcessor:
 
                     if multi_frame and self.ocr_all_frames:
                         frames_to_scan = range(n_frames)
+                    elif multi_frame and self.smart_frame_sampling and n_frames > 1:
+                        frames_to_scan = self._detect_layout_transitions(original_array)
                     elif multi_frame:
                         frames_to_scan = [0]
                     else:
@@ -905,6 +914,87 @@ class DICOMProcessor:
                     dcm.PixelData = final_array.tobytes()
                     return True
 
+                elif self.smart_frame_sampling and multi_frame and n_frames > 1:
+                    # --- Smart frame sampling: OCR transition frames only ---
+                    transitions = self._detect_layout_transitions(original_array)
+                    # Build segments: each transition owns frames until the next
+                    segments = []
+                    for idx, t in enumerate(transitions):
+                        seg_end = transitions[idx + 1] if idx + 1 < len(transitions) else n_frames
+                        segments.append((t, range(t, seg_end)))
+
+                    all_redacted_boxes = []
+                    all_detected_pii = []
+                    all_detected_text = []
+                    final_array = original_array.copy()
+
+                    for rep_frame, frame_range in segments:
+                        frame = final_array[rep_frame]
+                        ocr_input = frame
+                        if ocr_input.dtype != np.uint8:
+                            ocr_input = self._normalize_to_uint8(ocr_input)
+
+                        text_boxes = self.ocr_engine.extract_text_boxes(ocr_input)
+                        if patient_tokens:
+                            self._apply_patient_tag_matching(text_boxes, patient_tokens)
+                        if debug_ocr:
+                            logger.warning(
+                                "OCR debug for %s frame %d: %d text boxes detected",
+                                input_path, rep_frame, len(text_boxes),
+                            )
+                        if not text_boxes:
+                            continue
+
+                        # Apply this segment's boxes to every frame in the range
+                        for fi in frame_range:
+                            redacted_frame, redacted_boxes = PixelRedactor.redact_detected_pii(
+                                final_array[fi], text_boxes, self.pii_detector,
+                                fill_value=fill_value
+                            )
+                            final_array[fi] = redacted_frame
+
+                            for x, y, w, h in redacted_boxes:
+                                all_redacted_boxes.append(
+                                    {"frame": fi, "x": x, "y": y, "width": w, "height": h}
+                                )
+
+                        # Record PII from the representative frame
+                        for box in text_boxes:
+                            if box.pii_type is not None:
+                                all_detected_pii.append(
+                                    {
+                                        "text": box.text, "pii_type": box.pii_type,
+                                        "frame": rep_frame,
+                                        "x": box.x, "y": box.y,
+                                        "width": box.width, "height": box.height,
+                                    }
+                                )
+                        if self.detect_all_text:
+                            for box in text_boxes:
+                                if box.pii_type is None:
+                                    box.pii_type = self.pii_detector.detect_pii(box.text)
+                            for box in text_boxes:
+                                all_detected_text.append(
+                                    {
+                                        "text": box.text, "pii_type": box.pii_type,
+                                        "is_pii": box.pii_type is not None,
+                                        "frame": rep_frame,
+                                        "x": box.x, "y": box.y,
+                                        "width": box.width, "height": box.height,
+                                    }
+                                )
+
+                    audit.pixel_regions_redacted = all_redacted_boxes
+                    audit.detected_pii = all_detected_pii
+                    if self.detect_all_text:
+                        audit.detected_text = all_detected_text
+
+                    if not all_redacted_boxes:
+                        return False
+
+                    dcm.PixelData = final_array.tobytes()
+                    return True
+
                 else:
                     # --- Frame-0 OCR, apply to all frames ---
                     ocr_array = original_array[0] if multi_frame else original_array
@@ -988,6 +1078,65 @@ class DICOMProcessor:
         except Exception as e:
             logger.warning(f"Error during pixel redaction: {e}")
             return False
+
+    @staticmethod
+    def _detect_layout_transitions(
+        frames: "np.ndarray",
+        grid: tuple = (8, 8),
+        threshold: float = 15.0,
+    ) -> list:
+        """Detect frame indices where the image layout changes significantly.
+
+        Divides each frame into a spatial grid of blocks, computes the mean
+        pixel intensity per block, and flags frames where the block-mean
+        vector shifts beyond *threshold* (mean absolute difference) compared
+        to the previous frame.  This catches overlay/text layout changes
+        anywhere in the image without assuming a fixed overlay region.
+
+        Args:
+            frames: Pixel array of shape ``(N, H, W)`` or ``(N, H, W, C)``.
+            grid: ``(rows, cols)`` block grid for spatial comparison.
+            threshold: Mean absolute difference of block means above which
+                a frame is considered a layout transition.
+
+        Returns:
+            Sorted list of frame indices where layout transitions occur.
+            Always includes frame 0.
+        """
+        n_frames = frames.shape[0]
+        if n_frames <= 1:
+            return [0]
+
+        h, w = frames.shape[1], frames.shape[2]
+        gr, gc = grid
+        bh, bw = h // gr, w // gc
+
+        def _block_means(frame):
+            if frame.ndim == 3:
+                frame = frame.mean(axis=2)
+            means = np.empty((gr, gc), dtype=np.float64)
+            for r in range(gr):
+                for c in range(gc):
+                    means[r, c] = frame[r * bh : (r + 1) * bh,
+                                        c * bw : (c + 1) * bw].mean()
+            return means
+
+        transitions = [0]
+        prev = _block_means(frames[0])
+
+        for i in range(1, n_frames):
+            curr = _block_means(frames[i])
+            mad = np.abs(curr - prev).mean()
+            if mad > threshold:
+                transitions.append(i)
+            prev = curr
+
+        logger.debug(
+            "Smart frame sampling: detected %d layout transition(s) in %d frames",
+            len(transitions),
+            n_frames,
+        )
+        return transitions
 
     @staticmethod
     def _safe_pixel_array(dcm: Dataset) -> np.ndarray:
