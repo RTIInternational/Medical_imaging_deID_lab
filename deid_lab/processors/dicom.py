@@ -1083,21 +1083,24 @@ class DICOMProcessor:
     def _detect_layout_transitions(
         frames: "np.ndarray",
         grid: tuple = (8, 8),
-        threshold: float = 15.0,
+        threshold: float = 30.0,
     ) -> list:
         """Detect frame indices where the image layout changes significantly.
 
         Divides each frame into a spatial grid of blocks, computes the mean
-        pixel intensity per block, and flags frames where the block-mean
-        vector shifts beyond *threshold* (mean absolute difference) compared
-        to the previous frame.  This catches overlay/text layout changes
-        anywhere in the image without assuming a fixed overlay region.
+        pixel intensity per block, and flags frames where the *maximum*
+        single-block difference exceeds *threshold* compared to the previous
+        frame.  Using the max (rather than the mean across all blocks)
+        ensures that localized changes — such as text overlays appearing,
+        disappearing, or moving — are detected even when most of the image
+        remains static.
 
         Args:
             frames: Pixel array of shape ``(N, H, W)`` or ``(N, H, W, C)``.
             grid: ``(rows, cols)`` block grid for spatial comparison.
-            threshold: Mean absolute difference of block means above which
-                a frame is considered a layout transition.
+            threshold: Maximum single-block mean-intensity difference above
+                which a frame is considered a layout transition.  Default 30
+                is calibrated for 8-bit (0-255) pixel data.
 
         Returns:
             Sorted list of frame indices where layout transitions occur.
@@ -1126,8 +1129,8 @@ class DICOMProcessor:
 
         for i in range(1, n_frames):
             curr = _block_means(frames[i])
-            mad = np.abs(curr - prev).mean()
-            if mad > threshold:
+            max_block_diff = np.abs(curr - prev).max()
+            if max_block_diff > threshold:
                 transitions.append(i)
             prev = curr
 
