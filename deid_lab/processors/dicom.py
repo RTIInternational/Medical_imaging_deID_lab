@@ -111,6 +111,7 @@ class DICOMProcessor:
         detect_all_text: bool = False,
         ocr_all_frames: bool = False,
         smart_frame_sampling: bool = False,
+        smart_sampling_config: Optional[dict] = None,
         match_patient_tags: bool = False,
         fuzzy_lookup: bool = False,
         skip_unmatched: bool = False,
@@ -160,6 +161,7 @@ class DICOMProcessor:
         self.detect_all_text = detect_all_text
         self.ocr_all_frames = ocr_all_frames
         self.smart_frame_sampling = smart_frame_sampling
+        self.smart_sampling_config = smart_sampling_config or {}
         self.match_patient_tags = match_patient_tags
         self.fuzzy_lookup = fuzzy_lookup
         self.skip_unmatched = skip_unmatched
@@ -748,7 +750,7 @@ class DICOMProcessor:
                     if multi_frame and self.ocr_all_frames:
                         frames_to_scan = range(n_frames)
                     elif multi_frame and self.smart_frame_sampling and n_frames > 1:
-                        frames_to_scan = self._detect_layout_transitions(original_array)
+                        frames_to_scan = self._detect_layout_transitions(original_array, **self.smart_sampling_config)
                     elif multi_frame:
                         frames_to_scan = [0]
                     else:
@@ -916,7 +918,7 @@ class DICOMProcessor:
 
                 elif self.smart_frame_sampling and multi_frame and n_frames > 1:
                     # --- Smart frame sampling: OCR transition frames only ---
-                    transitions = self._detect_layout_transitions(original_array)
+                    transitions = self._detect_layout_transitions(original_array, **self.smart_sampling_config)
                     # Build segments: each transition owns frames until the next
                     segments = []
                     for idx, t in enumerate(transitions):

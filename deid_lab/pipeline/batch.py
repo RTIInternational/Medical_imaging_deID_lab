@@ -61,6 +61,7 @@ class BatchPipeline:
         bounding_box_rules: Optional[str] = None,
         ocr_all_frames: bool = False,
         smart_frame_sampling: bool = False,
+        smart_sampling_config: Optional[dict] = None,
         match_patient_tags: bool = False,
         fuzzy_lookup: bool = False,
         skip_unmatched: bool = False,
@@ -104,6 +105,7 @@ class BatchPipeline:
         self.detect_all_text = detect_all_text
         self.ocr_all_frames = ocr_all_frames
         self.smart_frame_sampling = smart_frame_sampling
+        self.smart_sampling_config = smart_sampling_config
         self.bounding_box_rules = bounding_box_rules
         self.fuzzy_lookup = fuzzy_lookup
         self.skip_unmatched = skip_unmatched
@@ -129,6 +131,7 @@ class BatchPipeline:
             detect_all_text=detect_all_text,
             ocr_all_frames=ocr_all_frames,
             smart_frame_sampling=smart_frame_sampling,
+            smart_sampling_config=smart_sampling_config,
             match_patient_tags=match_patient_tags,
             bounding_box_rules_path=bounding_box_rules,
             fuzzy_lookup=fuzzy_lookup,
