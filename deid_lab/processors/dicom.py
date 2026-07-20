@@ -1100,7 +1100,10 @@ class DICOMProcessor:
             grid: ``(rows, cols)`` block grid for spatial comparison.
             threshold: Maximum single-block mean-intensity difference above
                 which a frame is considered a layout transition.  Default 30
-                is calibrated for 8-bit (0-255) pixel data.
+                is calibrated for 8-bit (0-255) pixel data.  Block-mean
+                differences are automatically scaled to the 8-bit range
+                regardless of the input dtype (e.g. uint16 values are
+                divided by 257 before comparison).
 
         Returns:
             Sorted list of frame indices where layout transitions occur.
@@ -1109,6 +1112,18 @@ class DICOMProcessor:
         n_frames = frames.shape[0]
         if n_frames <= 1:
             return [0]
+
+        # Scale block-mean differences to 8-bit range so that the
+        # threshold works consistently regardless of input bit depth.
+        if np.issubdtype(frames.dtype, np.integer):
+            scale = 255.0 / max(np.iinfo(frames.dtype).max, 1)
+        else:
+            scale = 1.0
+
+        logger.debug(
+            "Smart frame sampling: dtype=%s, scale=%.6f",
+            frames.dtype, scale,
+        )
 
         h, w = frames.shape[1], frames.shape[2]
         gr, gc = grid
@@ -1129,7 +1144,7 @@ class DICOMProcessor:
 
         for i in range(1, n_frames):
             curr = _block_means(frames[i])
-            max_block_diff = np.abs(curr - prev).max()
+            max_block_diff = np.abs(curr - prev).max() * scale
             if max_block_diff > threshold:
                 transitions.append(i)
             prev = curr
