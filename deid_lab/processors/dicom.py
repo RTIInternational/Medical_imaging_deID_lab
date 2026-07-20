@@ -1085,16 +1085,23 @@ class DICOMProcessor:
         grid: tuple = (8, 8),
         threshold: float = 30.0,
         min_segment_length: int = 5,
+        min_changed_fraction: float = 0.25,
     ) -> list:
         """Detect frame indices where the image layout changes significantly.
 
         Divides each frame into a spatial grid of blocks, computes the mean
-        pixel intensity per block, and flags frames where the *maximum*
-        single-block difference exceeds *threshold* compared to the *last
-        confirmed transition frame*.  Anchoring comparisons to the last
-        transition (rather than the immediately preceding frame) prevents
-        cascading false positives from transient black frames or gradual
-        drift.
+        pixel intensity per block, and flags frames where a sufficient
+        *fraction* of blocks differ by more than *threshold* compared to
+        the *last confirmed transition frame*.
+
+        Using a fraction-of-blocks criterion (rather than a single-block
+        max) distinguishes real layout changes — which affect many blocks
+        simultaneously (text overlays, panel rearrangements) — from
+        localised cardiac motion that only changes a few blocks per frame.
+
+        Anchoring comparisons to the last confirmed transition (rather than
+        the immediately preceding frame) prevents cascading false positives
+        from transient black frames or gradual drift.
 
         After initial detection, transitions that create segments shorter
         than *min_segment_length* frames are merged into the preceding
@@ -1103,15 +1110,20 @@ class DICOMProcessor:
         Args:
             frames: Pixel array of shape ``(N, H, W)`` or ``(N, H, W, C)``.
             grid: ``(rows, cols)`` block grid for spatial comparison.
-            threshold: Maximum single-block mean-intensity difference above
-                which a frame is considered a layout transition.  Default 30
-                is calibrated for 8-bit (0-255) pixel data.  Block-mean
-                differences are automatically scaled to the 8-bit range
-                regardless of the input dtype (e.g. uint16 values are
-                divided by 257 before comparison).
+            threshold: Per-block mean-intensity difference above which a
+                block is considered "changed".  Default 30 is calibrated
+                for 8-bit (0-255) pixel data.  Block-mean differences are
+                automatically scaled to the 8-bit range regardless of the
+                input dtype (e.g. uint16 values are divided by 257 before
+                comparison).
             min_segment_length: Minimum number of frames a segment must span
                 to be kept.  Transitions producing shorter segments are
                 discarded (merged into the previous segment).  Default 5.
+            min_changed_fraction: Minimum fraction of grid blocks that must
+                exceed *threshold* for a frame to be flagged as a layout
+                transition.  Default 0.25 (i.e. at least 25% of blocks
+                must change significantly).  Higher values make detection
+                less sensitive to localised motion.
 
         Returns:
             Sorted list of frame indices where layout transitions occur.
@@ -1129,13 +1141,14 @@ class DICOMProcessor:
             scale = 1.0
 
         logger.debug(
-            "Smart frame sampling: dtype=%s, scale=%.6f",
-            frames.dtype, scale,
+            "Smart frame sampling: dtype=%s, scale=%.6f, min_changed_fraction=%.2f",
+            frames.dtype, scale, min_changed_fraction,
         )
 
         h, w = frames.shape[1], frames.shape[2]
         gr, gc = grid
         bh, bw = h // gr, w // gc
+        n_blocks = gr * gc
 
         def _block_means(frame):
             if frame.ndim == 3:
@@ -1152,8 +1165,9 @@ class DICOMProcessor:
 
         for i in range(1, n_frames):
             curr = _block_means(frames[i])
-            max_block_diff = np.abs(curr - prev).max() * scale
-            if max_block_diff > threshold:
+            block_diffs = np.abs(curr - prev) * scale
+            changed_fraction = np.sum(block_diffs > threshold) / n_blocks
+            if changed_fraction >= min_changed_fraction:
                 transitions.append(i)
                 prev = curr  # anchor to last confirmed transition
 
