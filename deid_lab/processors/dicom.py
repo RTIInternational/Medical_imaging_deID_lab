@@ -1088,22 +1088,24 @@ class DICOMProcessor:
         threshold: float = 30.0,
         min_segment_length: int = 5,
         min_changed_fraction: float = 0.10,
+        anchor_to_transition: bool = False,
     ) -> list:
         """Detect frame indices where the image layout changes significantly.
 
         Divides each frame into a spatial grid of blocks, computes the mean
         pixel intensity per block, and flags frames where a sufficient
-        *fraction* of blocks differ by more than *threshold* compared to
-        the *last confirmed transition frame*.
+        *fraction* of blocks differ by more than *threshold*.
 
         Using a fraction-of-blocks criterion (rather than a single-block
         max) distinguishes real layout changes — which affect many blocks
         simultaneously (text overlays, panel rearrangements) — from
         localised cardiac motion that only changes a few blocks per frame.
 
-        Anchoring comparisons to the last confirmed transition (rather than
-        the immediately preceding frame) prevents cascading false positives
-        from transient black frames or gradual drift.
+        By default, each frame is compared to the *immediately preceding*
+        frame (consecutive mode).  When *anchor_to_transition* is True,
+        comparisons are made against the last *confirmed transition frame*
+        instead, which can prevent cascading from gradual drift but may
+        miss transitions that are subtle relative to a distant anchor.
 
         After initial detection, transitions that create segments shorter
         than *min_segment_length* frames are merged into the preceding
@@ -1126,6 +1128,12 @@ class DICOMProcessor:
                 transition.  Default 0.10 (i.e. at least 10% of blocks
                 must change significantly).  Higher values make detection
                 less sensitive to localised motion.
+            anchor_to_transition: If True, compare each frame against the
+                last confirmed transition frame (anchor mode).  If False
+                (default), compare each frame against the immediately
+                preceding frame (consecutive mode).  Consecutive mode
+                detects sharp local discontinuities better; anchor mode
+                is more robust to gradual drift.
 
         Returns:
             Sorted list of frame indices where layout transitions occur.
@@ -1143,8 +1151,9 @@ class DICOMProcessor:
             scale = 1.0
 
         logger.debug(
-            "Smart frame sampling: dtype=%s, scale=%.6f, min_changed_fraction=%.2f",
-            frames.dtype, scale, min_changed_fraction,
+            "Smart frame sampling: dtype=%s, scale=%.6f, min_changed_fraction=%.2f, "
+            "anchor_to_transition=%s",
+            frames.dtype, scale, min_changed_fraction, anchor_to_transition,
         )
 
         h, w = frames.shape[1], frames.shape[2]
@@ -1178,8 +1187,10 @@ class DICOMProcessor:
                     i, changed_fraction, block_diffs.max(),
                 )
                 transitions.append(i)
-                prev = curr  # anchor to last confirmed transition
+                prev = curr  # always update on transition
             else:
+                if not anchor_to_transition:
+                    prev = curr  # consecutive mode: always advance
                 # Keep top-5 near-miss frames for diagnostics
                 if len(top_candidates) < 5 or changed_fraction > top_candidates[-1][1]:
                     top_candidates.append((i, changed_fraction))
