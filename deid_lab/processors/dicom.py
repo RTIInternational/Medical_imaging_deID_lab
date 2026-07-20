@@ -1084,16 +1084,21 @@ class DICOMProcessor:
         frames: "np.ndarray",
         grid: tuple = (8, 8),
         threshold: float = 30.0,
+        min_segment_length: int = 5,
     ) -> list:
         """Detect frame indices where the image layout changes significantly.
 
         Divides each frame into a spatial grid of blocks, computes the mean
         pixel intensity per block, and flags frames where the *maximum*
-        single-block difference exceeds *threshold* compared to the previous
-        frame.  Using the max (rather than the mean across all blocks)
-        ensures that localized changes — such as text overlays appearing,
-        disappearing, or moving — are detected even when most of the image
-        remains static.
+        single-block difference exceeds *threshold* compared to the *last
+        confirmed transition frame*.  Anchoring comparisons to the last
+        transition (rather than the immediately preceding frame) prevents
+        cascading false positives from transient black frames or gradual
+        drift.
+
+        After initial detection, transitions that create segments shorter
+        than *min_segment_length* frames are merged into the preceding
+        segment to suppress noise.
 
         Args:
             frames: Pixel array of shape ``(N, H, W)`` or ``(N, H, W, C)``.
@@ -1104,6 +1109,9 @@ class DICOMProcessor:
                 differences are automatically scaled to the 8-bit range
                 regardless of the input dtype (e.g. uint16 values are
                 divided by 257 before comparison).
+            min_segment_length: Minimum number of frames a segment must span
+                to be kept.  Transitions producing shorter segments are
+                discarded (merged into the previous segment).  Default 5.
 
         Returns:
             Sorted list of frame indices where layout transitions occur.
@@ -1147,7 +1155,26 @@ class DICOMProcessor:
             max_block_diff = np.abs(curr - prev).max() * scale
             if max_block_diff > threshold:
                 transitions.append(i)
-            prev = curr
+                prev = curr  # anchor to last confirmed transition
+
+        # Merge segments shorter than min_segment_length
+        if min_segment_length > 1 and len(transitions) > 1:
+            merged = [transitions[0]]
+            for t in transitions[1:]:
+                next_t = n_frames  # default: last segment extends to end
+                # Peek at what follows this transition
+                idx = transitions.index(t)
+                if idx + 1 < len(transitions):
+                    next_t = transitions[idx + 1]
+                seg_len = next_t - t
+                if seg_len >= min_segment_length:
+                    merged.append(t)
+                else:
+                    logger.debug(
+                        "Smart frame sampling: dropping short segment at frame %d (len=%d)",
+                        t, seg_len,
+                    )
+            transitions = merged
 
         logger.debug(
             "Smart frame sampling: detected %d layout transition(s) in %d frames",
