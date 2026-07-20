@@ -1085,7 +1085,7 @@ class DICOMProcessor:
         grid: tuple = (8, 8),
         threshold: float = 30.0,
         min_segment_length: int = 5,
-        min_changed_fraction: float = 0.25,
+        min_changed_fraction: float = 0.10,
     ) -> list:
         """Detect frame indices where the image layout changes significantly.
 
@@ -1121,7 +1121,7 @@ class DICOMProcessor:
                 discarded (merged into the previous segment).  Default 5.
             min_changed_fraction: Minimum fraction of grid blocks that must
                 exceed *threshold* for a frame to be flagged as a layout
-                transition.  Default 0.25 (i.e. at least 25% of blocks
+                transition.  Default 0.10 (i.e. at least 10% of blocks
                 must change significantly).  Higher values make detection
                 less sensitive to localised motion.
 
@@ -1162,14 +1162,36 @@ class DICOMProcessor:
 
         transitions = [0]
         prev = _block_means(frames[0])
+        # Track top candidate fractions for diagnostic logging
+        top_candidates: list[tuple[int, float]] = []
 
         for i in range(1, n_frames):
             curr = _block_means(frames[i])
             block_diffs = np.abs(curr - prev) * scale
             changed_fraction = np.sum(block_diffs > threshold) / n_blocks
             if changed_fraction >= min_changed_fraction:
+                logger.debug(
+                    "Smart frame sampling: transition at frame %d "
+                    "(changed_fraction=%.3f, max_block_diff=%.1f)",
+                    i, changed_fraction, block_diffs.max(),
+                )
                 transitions.append(i)
                 prev = curr  # anchor to last confirmed transition
+            else:
+                # Keep top-5 near-miss frames for diagnostics
+                if len(top_candidates) < 5 or changed_fraction > top_candidates[-1][1]:
+                    top_candidates.append((i, changed_fraction))
+                    top_candidates.sort(key=lambda x: x[1], reverse=True)
+                    top_candidates = top_candidates[:5]
+
+        if top_candidates:
+            near_miss_str = ", ".join(
+                f"frame {f}={frac:.3f}" for f, frac in top_candidates
+            )
+            logger.debug(
+                "Smart frame sampling: top near-miss fractions: %s",
+                near_miss_str,
+            )
 
         # Merge segments shorter than min_segment_length
         if min_segment_length > 1 and len(transitions) > 1:
