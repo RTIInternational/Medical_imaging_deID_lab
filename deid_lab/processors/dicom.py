@@ -1165,6 +1165,8 @@ class DICOMProcessor:
             frames.dtype, scale, min_changed_fraction, anchor_to_transition, lookback,
         )
 
+        from collections import deque
+
         h, w = frames.shape[1], frames.shape[2]
         gr, gc = grid
         bh, bw = h // gr, w // gc
@@ -1173,17 +1175,13 @@ class DICOMProcessor:
         def _block_means(frame):
             if frame.ndim == 3:
                 frame = frame.mean(axis=2)
-            means = np.empty((gr, gc), dtype=np.float64)
-            for r in range(gr):
-                for c in range(gc):
-                    means[r, c] = frame[r * bh : (r + 1) * bh,
-                                        c * bw : (c + 1) * bw].mean()
-            return means
+            # Vectorized: reshape into (gr, bh, gc, bw) and mean over block dims
+            return frame[: gr * bh, : gc * bw].reshape(gr, bh, gc, bw).mean(axis=(1, 3))
 
         transitions = [0]
         first_block = _block_means(frames[0])
-        # History of block-means since last transition (for lookback averaging)
-        history = [first_block]
+        # Bounded history of block-means since last transition (for lookback averaging)
+        history: deque = deque([first_block], maxlen=lookback)
         # For anchor mode, keep a single reference frame
         anchor = first_block
         # Track top candidate fractions for diagnostic logging
@@ -1197,8 +1195,7 @@ class DICOMProcessor:
                 ref = anchor
             else:
                 # Lookback window mode: compare against average of recent history
-                window = history[-lookback:]
-                ref = np.mean(window, axis=0)
+                ref = np.mean(list(history), axis=0)
 
             block_diffs = np.abs(curr - ref) * scale
             changed_fraction = np.sum(block_diffs > threshold) / n_blocks
@@ -1211,7 +1208,7 @@ class DICOMProcessor:
                 transitions.append(i)
                 # Reset references for new segment
                 anchor = curr
-                history = [curr]
+                history = deque([curr], maxlen=lookback)
             else:
                 if not anchor_to_transition:
                     history.append(curr)
@@ -1250,7 +1247,8 @@ class DICOMProcessor:
             transitions = merged
 
         logger.debug(
-            "Smart frame sampling: detected %d layout transition(s) in %d frames",
+            "Smart frame sampling: final transitions: %s (%d segments in %d frames)",
+            transitions,
             len(transitions),
             n_frames,
         )
