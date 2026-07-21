@@ -104,6 +104,7 @@ class DICOMProcessor:
         use_gpu: bool = False,
         compression: Optional[str] = None,
         lookup_table: Optional[str] = None,
+        lookup_table_dict: Optional[dict] = None,
         mark_pii_mode: bool = False,
         custom_pii_patterns: Optional[str] = None,
         bounding_box_rules: Optional[list[BoundingBoxRule]] = None,
@@ -168,9 +169,11 @@ class DICOMProcessor:
         self.compression = (compression or "none").lower()
         self._validate_compression_method()
         
-        # Load lookup table if provided
+        # Load lookup table if provided (prefer pre-parsed dict)
         self.lookup_table_dict = {}
-        if lookup_table:
+        if lookup_table_dict:
+            self.lookup_table_dict = dict(lookup_table_dict)
+        elif lookup_table:
             self._load_lookup_table(lookup_table)
 
         # --- Bounding-box rules (tag-based) --------------------------------
@@ -796,9 +799,8 @@ class DICOMProcessor:
                             )
 
                         if self.detect_all_text:
-                            for box in text_boxes:
-                                if box.pii_type is None:
-                                    box.pii_type = self.pii_detector.detect_pii(box.text)
+                            # Classify any remaining unclassified boxes once
+                            PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
                             for box in text_boxes:
                                 all_detected_text.append(
                                     {
@@ -871,10 +873,12 @@ class DICOMProcessor:
                         if not text_boxes:
                             continue
 
-                        redacted_frame, redacted_boxes = PixelRedactor.redact_detected_pii(
-                            frame, text_boxes, self.pii_detector, fill_value=fill_value
+                        # Classify once, then redact in-place (no copy)
+                        PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
+                        redacted_boxes = PixelRedactor.redact_preclassified(
+                            frame, text_boxes, fill_value=fill_value
                         )
-                        final_array[fi] = redacted_frame
+                        # frame is a view into final_array[fi], modified in-place
 
                         for x, y, w, h in redacted_boxes:
                             all_redacted_boxes.append(
@@ -891,9 +895,6 @@ class DICOMProcessor:
                                     }
                                 )
                         if self.detect_all_text:
-                            for box in text_boxes:
-                                if box.pii_type is None:
-                                    box.pii_type = self.pii_detector.detect_pii(box.text)
                             for box in text_boxes:
                                 all_detected_text.append(
                                     {
@@ -947,13 +948,13 @@ class DICOMProcessor:
                         if not text_boxes:
                             continue
 
-                        # Apply this segment's boxes to every frame in the range
+                        # Classify once for this segment, then apply to all frames
+                        PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
                         for fi in frame_range:
-                            redacted_frame, redacted_boxes = PixelRedactor.redact_detected_pii(
-                                final_array[fi], text_boxes, self.pii_detector,
+                            redacted_boxes = PixelRedactor.redact_preclassified(
+                                final_array[fi], text_boxes,
                                 fill_value=fill_value
                             )
-                            final_array[fi] = redacted_frame
 
                             for x, y, w, h in redacted_boxes:
                                 all_redacted_boxes.append(
@@ -1017,6 +1018,8 @@ class DICOMProcessor:
                     if not text_boxes:
                         return False
 
+                    # Classify once, then redact frame 0 and all others
+                    PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
                     redacted_array, redacted_boxes = PixelRedactor.redact_detected_pii(
                         ocr_array, text_boxes, self.pii_detector, fill_value=fill_value
                     )
@@ -1041,8 +1044,8 @@ class DICOMProcessor:
                     if multi_frame:
                         final_array = original_array.copy()
                         for fi in range(n_frames):
-                            final_array[fi], _ = PixelRedactor.redact_detected_pii(
-                                final_array[fi], text_boxes, self.pii_detector,
+                            PixelRedactor.redact_preclassified(
+                                final_array[fi], text_boxes,
                                 fill_value=fill_value
                             )
                     else:
@@ -1652,12 +1655,26 @@ class DICOMProcessor:
         }
 
     @staticmethod
-    def _normalize_to_uint8(array: np.ndarray) -> np.ndarray:
-        """Normalize array to uint8 range."""
+    def _normalize_to_uint8(
+        array: np.ndarray,
+        global_range: Optional[tuple] = None,
+    ) -> np.ndarray:
+        """Normalize array to uint8 range.
+
+        Args:
+            array: Input array to normalize.
+            global_range: Optional ``(min_val, max_val)`` tuple.  When
+                provided, uses these values instead of computing per-array
+                min/max.  Useful in multi-frame loops where the range is
+                computed once across all frames.
+        """
         if array.size == 0:
             return array
-        min_val = array.min()
-        max_val = array.max()
+        if global_range is not None:
+            min_val, max_val = global_range
+        else:
+            min_val = array.min()
+            max_val = array.max()
         if max_val > min_val:
             normalized = ((array - min_val) / (max_val - min_val) * 255).astype(np.uint8)
         else:

@@ -400,6 +400,55 @@ class PixelRedactor:
         return marked_image, detected_pii
 
     @staticmethod
+    def classify_boxes(
+        text_boxes: List[TextBox],
+        pii_detector: PIIDetector,
+    ) -> None:
+        """Run PII detection on all text boxes and set their pii_type in-place.
+
+        Call this once before using :meth:`redact_preclassified` to avoid
+        redundant model inference when the same boxes are applied to
+        multiple frames.
+        """
+        for box in text_boxes:
+            if box.pii_type is None:
+                box.pii_type = pii_detector.detect_pii(box.text)
+
+    @staticmethod
+    def redact_preclassified(
+        image: np.ndarray,
+        text_boxes: List[TextBox],
+        fill_value: int = 0,
+    ) -> List[Tuple[int, int, int, int]]:
+        """Redact boxes whose pii_type is already set.  Modifies *image* in-place.
+
+        Unlike :meth:`redact_detected_pii`, this method does NOT call
+        ``pii_detector.detect_pii`` and does NOT copy the image array.
+        The caller must ensure *image* is an owned (writable) array and
+        that ``classify_boxes`` has been called on *text_boxes* beforehand.
+
+        Returns:
+            List of ``(x, y, width, height)`` tuples for redacted regions.
+        """
+        redacted_boxes: List[Tuple[int, int, int, int]] = []
+
+        for box in text_boxes:
+            if box.pii_type:
+                x1 = max(0, box.x)
+                y1 = max(0, box.y)
+                x2 = min(image.shape[1], box.x + box.width)
+                y2 = min(image.shape[0], box.y + box.height)
+
+                if len(image.shape) == 3:
+                    image[y1:y2, x1:x2, :] = fill_value
+                else:
+                    image[y1:y2, x1:x2] = fill_value
+
+                redacted_boxes.append((box.x, box.y, box.width, box.height))
+
+        return redacted_boxes
+
+    @staticmethod
     def redact_detected_pii(
         image: np.ndarray,
         text_boxes: List[TextBox],
