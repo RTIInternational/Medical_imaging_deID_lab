@@ -753,7 +753,13 @@ class DICOMProcessor:
                     if multi_frame and self.ocr_all_frames:
                         frames_to_scan = range(n_frames)
                     elif multi_frame and self.smart_frame_sampling and n_frames > 1:
-                        frames_to_scan = self._detect_layout_transitions(original_array, **self.smart_sampling_config)
+                        transitions = self._detect_layout_transitions(original_array, **self.smart_sampling_config)
+                        pre_margin = self.smart_sampling_config.get("pre_transition_frames", 1)
+                        frames_to_scan = sorted(set(
+                            t_frame
+                            for t in transitions
+                            for t_frame in range(max(0, t - pre_margin), t + 1)
+                        ))
                     elif multi_frame:
                         frames_to_scan = [0]
                     else:
@@ -920,11 +926,15 @@ class DICOMProcessor:
                 elif self.smart_frame_sampling and multi_frame and n_frames > 1:
                     # --- Smart frame sampling: OCR transition frames only ---
                     transitions = self._detect_layout_transitions(original_array, **self.smart_sampling_config)
-                    # Build segments: each transition owns frames until the next
+                    pre_margin = self.smart_sampling_config.get("pre_transition_frames", 1)
+                    # Build segments: each transition owns frames until the next,
+                    # shifted back by pre_margin so pre-transition frames get
+                    # the upcoming layout's OCR boxes applied.
                     segments = []
                     for idx, t in enumerate(transitions):
-                        seg_end = transitions[idx + 1] if idx + 1 < len(transitions) else n_frames
-                        segments.append((t, range(t, seg_end)))
+                        seg_start = t if idx == 0 else max(transitions[idx - 1], t - pre_margin)
+                        seg_end = (transitions[idx + 1] - pre_margin) if idx + 1 < len(transitions) else n_frames
+                        segments.append((t, range(seg_start, seg_end)))
 
                     all_redacted_boxes = []
                     all_detected_pii = []
@@ -1093,6 +1103,7 @@ class DICOMProcessor:
         min_changed_fraction: float = 0.10,
         anchor_to_transition: bool = False,
         lookback: int = 10,
+        pre_transition_frames: int = 1,
     ) -> list:
         """Detect frame indices where the image layout changes significantly.
 
