@@ -1089,6 +1089,7 @@ class DICOMProcessor:
         min_segment_length: int = 5,
         min_changed_fraction: float = 0.10,
         anchor_to_transition: bool = False,
+        lookback: int = 10,
     ) -> list:
         """Detect frame indices where the image layout changes significantly.
 
@@ -1101,11 +1102,17 @@ class DICOMProcessor:
         simultaneously (text overlays, panel rearrangements) — from
         localised cardiac motion that only changes a few blocks per frame.
 
-        By default, each frame is compared to the *immediately preceding*
-        frame (consecutive mode).  When *anchor_to_transition* is True,
-        comparisons are made against the last *confirmed transition frame*
-        instead, which can prevent cascading from gradual drift but may
-        miss transitions that are subtle relative to a distant anchor.
+        The default comparison mode uses a **lookback window**: each frame
+        is compared against the *average* of the preceding *lookback*
+        frames (with the history reset after each detected transition).
+        This detects gradual transitions (spread over several frames)
+        that would be missed by single-frame consecutive comparison,
+        while remaining immune to slow cardiac-motion drift.
+
+        Alternative modes (selected via *anchor_to_transition*):
+        - ``anchor_to_transition=True``: compare against the last
+          confirmed transition frame (anchor mode).
+        - ``lookback=1``: equivalent to consecutive-frame comparison.
 
         After initial detection, transitions that create segments shorter
         than *min_segment_length* frames are merged into the preceding
@@ -1130,10 +1137,12 @@ class DICOMProcessor:
                 less sensitive to localised motion.
             anchor_to_transition: If True, compare each frame against the
                 last confirmed transition frame (anchor mode).  If False
-                (default), compare each frame against the immediately
-                preceding frame (consecutive mode).  Consecutive mode
-                detects sharp local discontinuities better; anchor mode
-                is more robust to gradual drift.
+                (default), use the lookback-window averaging mode.
+            lookback: Number of preceding frames to average as the
+                reference when *anchor_to_transition* is False.  After
+                each detected transition the history resets so the new
+                reference reflects the new layout.  Default 10.  Set to 1
+                for strict consecutive-frame comparison.
 
         Returns:
             Sorted list of frame indices where layout transitions occur.
@@ -1152,8 +1161,8 @@ class DICOMProcessor:
 
         logger.debug(
             "Smart frame sampling: dtype=%s, scale=%.6f, min_changed_fraction=%.2f, "
-            "anchor_to_transition=%s",
-            frames.dtype, scale, min_changed_fraction, anchor_to_transition,
+            "anchor_to_transition=%s, lookback=%d",
+            frames.dtype, scale, min_changed_fraction, anchor_to_transition, lookback,
         )
 
         h, w = frames.shape[1], frames.shape[2]
@@ -1172,13 +1181,26 @@ class DICOMProcessor:
             return means
 
         transitions = [0]
-        prev = _block_means(frames[0])
+        first_block = _block_means(frames[0])
+        # History of block-means since last transition (for lookback averaging)
+        history = [first_block]
+        # For anchor mode, keep a single reference frame
+        anchor = first_block
         # Track top candidate fractions for diagnostic logging
         top_candidates: list[tuple[int, float]] = []
 
         for i in range(1, n_frames):
             curr = _block_means(frames[i])
-            block_diffs = np.abs(curr - prev) * scale
+
+            if anchor_to_transition:
+                # Anchor mode: compare against last transition frame
+                ref = anchor
+            else:
+                # Lookback window mode: compare against average of recent history
+                window = history[-lookback:]
+                ref = np.mean(window, axis=0)
+
+            block_diffs = np.abs(curr - ref) * scale
             changed_fraction = np.sum(block_diffs > threshold) / n_blocks
             if changed_fraction >= min_changed_fraction:
                 logger.debug(
@@ -1187,10 +1209,12 @@ class DICOMProcessor:
                     i, changed_fraction, block_diffs.max(),
                 )
                 transitions.append(i)
-                prev = curr  # always update on transition
+                # Reset references for new segment
+                anchor = curr
+                history = [curr]
             else:
                 if not anchor_to_transition:
-                    prev = curr  # consecutive mode: always advance
+                    history.append(curr)
                 # Keep top-5 near-miss frames for diagnostics
                 if len(top_candidates) < 5 or changed_fraction > top_candidates[-1][1]:
                     top_candidates.append((i, changed_fraction))
