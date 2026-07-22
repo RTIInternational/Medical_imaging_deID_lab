@@ -603,11 +603,11 @@ class DICOMProcessor:
             if not matched:
                 return False
 
-            # Apply boxes to every frame
+            # Apply boxes to every frame (draw_boxes returns a copy)
             if multi_frame:
-                final = pixel_array.copy()
                 for fi in range(n_frames):
-                    final[fi] = draw_boxes(final[fi], matched)
+                    pixel_array[fi] = draw_boxes(pixel_array[fi], matched)
+                final = pixel_array
             else:
                 final = draw_boxes(pixel_array, matched)
 
@@ -783,6 +783,10 @@ class DICOMProcessor:
                         if not text_boxes:
                             continue
 
+                        # Classify once before drawing so draw_boxes_on_pii
+                        # hits the pre-classified fast path for every box.
+                        PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
+
                         marked_frame, detected_pii = PixelRedactor.draw_boxes_on_pii(
                             frame, text_boxes, self.pii_detector
                         )
@@ -805,8 +809,6 @@ class DICOMProcessor:
                             )
 
                         if self.detect_all_text:
-                            # Classify any remaining unclassified boxes once
-                            PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
                             for box in text_boxes:
                                 all_detected_text.append(
                                     {
@@ -939,7 +941,9 @@ class DICOMProcessor:
                     all_redacted_boxes = []
                     all_detected_pii = []
                     all_detected_text = []
-                    final_array = original_array.copy()
+                    # original_array is already owned (from dcm.pixel_array);
+                    # redact_preclassified modifies in-place, no copy needed.
+                    final_array = original_array
 
                     for rep_frame, frame_range in segments:
                         frame = final_array[rep_frame]
@@ -984,9 +988,6 @@ class DICOMProcessor:
                                 )
                         if self.detect_all_text:
                             for box in text_boxes:
-                                if box.pii_type is None:
-                                    box.pii_type = self.pii_detector.detect_pii(box.text)
-                            for box in text_boxes:
                                 all_detected_text.append(
                                     {
                                         "text": box.text, "pii_type": box.pii_type,
@@ -1028,10 +1029,10 @@ class DICOMProcessor:
                     if not text_boxes:
                         return False
 
-                    # Classify once, then redact frame 0 and all others
+                    # Classify once, then redact in-place
                     PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
-                    redacted_array, redacted_boxes = PixelRedactor.redact_detected_pii(
-                        ocr_array, text_boxes, self.pii_detector, fill_value=fill_value
+                    redacted_boxes = PixelRedactor.redact_preclassified(
+                        ocr_array, text_boxes, fill_value=fill_value
                     )
 
                     if debug_ocr:
@@ -1052,14 +1053,15 @@ class DICOMProcessor:
                         )
 
                     if multi_frame:
-                        final_array = original_array.copy()
-                        for fi in range(n_frames):
+                        # original_array is already owned (from dcm.pixel_array)
+                        for fi in range(1, n_frames):
                             PixelRedactor.redact_preclassified(
-                                final_array[fi], text_boxes,
+                                original_array[fi], text_boxes,
                                 fill_value=fill_value
                             )
+                        final_array = original_array
                     else:
-                        final_array = redacted_array
+                        final_array = original_array
 
                     audit.pixel_regions_redacted = [
                         {"frame": 0, "x": x, "y": y, "width": w, "height": h}
@@ -1186,14 +1188,15 @@ class DICOMProcessor:
         bh, bw = h // gr, w // gc
         n_blocks = gr * gc
 
-        def _block_means(frame):
-            if frame.ndim == 3:
-                frame = frame.mean(axis=2)
-            # Vectorized: reshape into (gr, bh, gc, bw) and mean over block dims
-            return frame[: gr * bh, : gc * bw].reshape(gr, bh, gc, bw).mean(axis=(1, 3))
+        # Pre-compute block-means for ALL frames in one vectorized pass
+        if frames.ndim == 4:
+            gray = frames[:, : gr * bh, : gc * bw].mean(axis=3)
+        else:
+            gray = frames[:, : gr * bh, : gc * bw].astype(np.float64)
+        all_block_means = gray.reshape(n_frames, gr, bh, gc, bw).mean(axis=(2, 4))
 
         transitions = [0]
-        first_block = _block_means(frames[0])
+        first_block = all_block_means[0]
         # Bounded history of block-means since last transition (for lookback averaging)
         history: deque = deque([first_block], maxlen=lookback)
         # For anchor mode, keep a single reference frame
@@ -1202,7 +1205,7 @@ class DICOMProcessor:
         top_candidates: list[tuple[int, float]] = []
 
         for i in range(1, n_frames):
-            curr = _block_means(frames[i])
+            curr = all_block_means[i]
 
             if anchor_to_transition:
                 # Anchor mode: compare against last transition frame

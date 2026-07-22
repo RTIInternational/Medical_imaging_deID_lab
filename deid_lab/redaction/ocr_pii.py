@@ -33,6 +33,14 @@ class OCREngine:
     def __init__(self, use_gpu: bool = False):
         """Initialize OCR engine (CPU-only by default)."""
         try:
+            # Import torch first (if available) so its DLL paths are
+            # configured before PaddleOCR/albumentations try to load it
+            # indirectly.  Prevents WinError 127 on Windows.
+            try:
+                import torch  # noqa: F401
+            except Exception:
+                pass
+
             from paddleocr import PaddleOCR
 
             try:
@@ -70,9 +78,6 @@ class OCREngine:
             return []
 
         try:
-            if len(image.shape) == 2:
-                image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-
             try:
                 results = self.ocr.ocr(image, cls=True)
             except TypeError:
