@@ -144,3 +144,6 @@ input_files/
 !recipes/*.dicom
 !examples/
 !examples/*.json
+
+# Claude Code project context (keep local only)
+CLAUDE.md
