@@ -17,7 +17,14 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class TextBox:
-    """Detected text box with PII classification."""
+    """Detected text box with PII classification.
+
+    ``candidates`` holds alternative OCR readings of the same region, produced
+    by :class:`OCREngine` in enhanced-small-text mode.  Classification treats
+    them as a union: if *any* reading is PII, the box is PII.  This matters for
+    text near the OCR resolution floor, where a single reading is unreliable
+    (e.g. a 10px-tall "NOV" read variously as "NOY" or "NOW").
+    """
 
     x: int
     y: int
@@ -25,13 +32,132 @@ class TextBox:
     height: int
     text: str
     pii_type: Optional[str] = None
+    candidates: Optional[List[str]] = None
+
+
+# Default recognition variant: a single plain reading, no binarisation and no
+# inversion.  Neutral on purpose -- the library ships no dataset-specific
+# tuning.  See TESTED_SMALL_TEXT_CONFIG below for a calibrated alternative.
+NEUTRAL_REC_VARIANTS = (
+    {"name": "lanczos", "interp": cv2.INTER_LANCZOS4, "invert": False},
+)
+
+# Recognition variants calibrated on burned-in ultrasound date overlays
+# (~100x10px, light on dark).  Ordered by measured reliability:
+#
+#   lanczos+otsu       4/4 files
+#   cubic+otsu         3/4
+#   lanczos+paddlebin  2/4
+#   nearest            1/4
+#   plain lanczos / plain cubic / no-invert   0/4
+#
+# Binarising BEFORE any resampling is the decisive step: anti-aliased stroke
+# edges are what made a 10px "NOV" read variously as "NOY" or "NOW".  One
+# file succeeded on lanczos+otsu alone, so the union of variants is
+# load-bearing rather than redundancy.
+TESTED_REC_VARIANTS = (
+    {"name": "lanczos+otsu", "interp": cv2.INTER_LANCZOS4, "otsu": True},
+    {"name": "cubic+otsu", "interp": cv2.INTER_CUBIC, "otsu": True},
+    {"name": "lanczos+paddlebin", "interp": cv2.INTER_LANCZOS4, "paddle_bin": True},
+)
+
+# Calibrated settings for the case above.  NOT applied automatically -- pass
+# it in explicitly, e.g.::
+#
+#     from deid_lab.redaction.ocr_pii import TESTED_SMALL_TEXT_CONFIG
+#     DICOMProcessor(..., enhanced_small_text=True,
+#                    ocr_enhanced_config=TESTED_SMALL_TEXT_CONFIG)
+#
+# det_upscale=3.0 was tuned for 640x480 frames with ~10px text; 5x lost
+# detection entirely.  Larger frames likely want a smaller factor, so
+# re-check it if your frame sizes differ.
+TESTED_SMALL_TEXT_CONFIG = {
+    "det_upscale": 3.0,
+    "det_invert": True,
+    "det_drop_score": 0.1,
+    "rec_variants": TESTED_REC_VARIANTS,
+}
 
 
 class OCREngine:
-    """Wrapper for PaddleOCR text detection."""
+    """Wrapper for PaddleOCR text detection.
 
-    def __init__(self, use_gpu: bool = False):
-        """Initialize OCR engine (CPU-only by default)."""
+    By default this performs a single PaddleOCR pass with library defaults.
+
+    Setting ``enhanced_small_text=True`` switches to a two-pass strategy for
+    text near the detection/recognition floor:
+
+    1. **Detect** on an upscaled, inverted copy of the image.  Detection and
+       recognition want different scales, and PaddleOCR's own resize obeys
+       ``det_limit_side_len``, so the limit is raised to match the upscale.
+       Boxes are mapped back to original coordinates.
+    2. **Recognise** each box by cropping from the *original* image and
+       scaling once to the recogniser's native input height (48px).  The
+       recogniser always crops from the original and resizes to 48 with
+       INTER_LINEAR, so upscaling the whole frame does not help it -- and
+       overshooting 48 means it downscales again, discarding detail.
+
+    Several preprocessing variants are recognised per box and all readings are
+    kept in ``TextBox.candidates``.
+
+    Enhanced-path parameters default to **neutral** values (no upscale, no
+    inversion, one plain variant), so enabling the toggle alone changes little.
+    Pass :data:`TESTED_SMALL_TEXT_CONFIG` for the calibrated settings::
+
+        OCREngine(enhanced_small_text=True, **TESTED_SMALL_TEXT_CONFIG)
+
+    This mode is markedly slower and detects more text overall, so it also
+    raises the false-positive rate.  Validate against known-good files before
+    enabling it on a large set.
+    """
+
+    def __init__(
+        self,
+        use_gpu: bool = False,
+        enhanced_small_text: bool = False,
+        det_upscale: float = 1.0,
+        det_invert: bool = False,
+        det_drop_score: Optional[float] = None,
+        rec_target_height: int = 48,
+        rec_pad: int = 3,
+        rec_variants: Optional[tuple] = None,
+    ):
+        """Initialize OCR engine (CPU-only by default).
+
+        All enhanced-path parameters default to neutral values -- no upscale,
+        no inversion, PaddleOCR's own confidence floor, and a single plain
+        recognition variant.  The library ships no dataset-specific tuning.
+        For the calibrated small-text settings, pass
+        :data:`TESTED_SMALL_TEXT_CONFIG`.
+
+        Args:
+            use_gpu: Use GPU for OCR.
+            enhanced_small_text: Enable the two-pass small-text path.
+            det_upscale: Detection-pass upscale factor.  1.0 = no upscale.
+            det_invert: Invert the image for detection.  Helps light-on-dark
+                text, since the models are trained mostly on dark-on-light.
+            det_drop_score: Recognition-confidence floor for the detection
+                engine.  None leaves PaddleOCR's default (0.5).  Low values
+                stop marginal boxes being silently discarded.
+            rec_target_height: Crop height fed to the recogniser.  Must match
+                PaddleOCR's ``rec_image_shape`` height (48) or the recogniser
+                will resample again and undo the scaling.
+            rec_pad: Pixels of margin added around each crop.
+            rec_variants: Iterable of variant dicts; defaults to
+                :data:`NEUTRAL_REC_VARIANTS`.
+        """
+        self.use_gpu = use_gpu
+        self.enhanced_small_text = enhanced_small_text
+        self.det_upscale = float(det_upscale)
+        self.det_invert = bool(det_invert)
+        self.det_drop_score = (None if det_drop_score is None
+                               else float(det_drop_score))
+        self.rec_target_height = int(rec_target_height)
+        self.rec_pad = int(rec_pad)
+        self.rec_variants = tuple(rec_variants or NEUTRAL_REC_VARIANTS)
+        self._det_engines: Dict[int, object] = {}
+        self._rec_engine = None
+
         try:
             # Import torch first (if available) so its DLL paths are
             # configured before PaddleOCR/albumentations try to load it
@@ -71,12 +197,62 @@ class OCREngine:
             )
             raise
 
+        if self.enhanced_small_text:
+            logger.warning(
+                "OCREngine: enhanced small-text mode ON "
+                "(det %.1fx invert=%s drop=%s, variants: %s)",
+                self.det_upscale, self.det_invert,
+                "paddle-default" if self.det_drop_score is None
+                else f"{self.det_drop_score:.2f}",
+                ", ".join(v.get("name", "?") for v in self.rec_variants),
+            )
+
+    # ------------------------------------------------------------------
+    # Engine construction for the enhanced path
+    # ------------------------------------------------------------------
+    def _build(self, **kwargs):
+        from paddleocr import PaddleOCR
+
+        base = dict(use_angle_cls=True, lang="en", use_gpu=self.use_gpu)
+        base.update(kwargs)
+        try:
+            return PaddleOCR(**base)
+        except (ValueError, TypeError):
+            base.pop("use_gpu", None)
+            return PaddleOCR(**base)
+
+    def _det_engine(self, side_len: int):
+        """Detection engine for a given ``det_limit_side_len`` (cached)."""
+        if side_len not in self._det_engines:
+            kwargs = {"det_limit_side_len": side_len}
+            if self.det_drop_score is not None:
+                kwargs["drop_score"] = self.det_drop_score
+            self._det_engines[side_len] = self._build(**kwargs)
+        return self._det_engines[side_len]
+
+    def _recognizer(self):
+        if self._rec_engine is None:
+            # drop_score 0 -- keep every reading; the PII detector judges.
+            self._rec_engine = self._build(drop_score=0.0)
+        return self._rec_engine
+
+    @staticmethod
+    def _to_bgr(image: np.ndarray) -> np.ndarray:
+        # predict_rec.resize_norm_img asserts a 3-channel input
+        return image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+
+    # ------------------------------------------------------------------
     def extract_text_boxes(self, image: np.ndarray) -> List[TextBox]:
         """Extract text boxes from image using PaddleOCR."""
         if self.ocr is None:
             logger.warning("OCR not available, skipping text extraction")
             return []
+        if self.enhanced_small_text:
+            return self._extract_enhanced(image)
+        return self._extract_standard(image)
 
+    def _extract_standard(self, image: np.ndarray) -> List[TextBox]:
+        """Single-pass extraction (library defaults).  Original behaviour."""
         try:
             try:
                 results = self.ocr.ocr(image, cls=True)
@@ -99,13 +275,130 @@ class OCREngine:
                         height = int(max(y_coords) - y)
 
                         text_boxes.append(
-                            TextBox(x=x, y=y, width=width, height=height, text=text)
+                            TextBox(
+                                x=x, y=y, width=width, height=height,
+                                text=text, candidates=[text],
+                            )
                         )
 
             return text_boxes
 
         except Exception as e:
             logger.error("Error during OCR: %s", e)
+            return []
+
+    def _detect_regions(self, image: np.ndarray) -> List[tuple]:
+        """Detection pass.  Returns (x0, y0, x1, y1) in ORIGINAL coordinates."""
+        scale = self.det_upscale
+        big = image
+        if scale != 1.0:
+            big = cv2.resize(
+                image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
+            )
+        # PaddleOCR's default limit_type='max' at 960 would immediately
+        # downscale the upscaled image, cancelling the gain.
+        side_len = int(max(big.shape[:2]) + 32)
+        engine = self._det_engine(side_len)
+
+        try:
+            raw = engine.ocr(
+                self._to_bgr(big), det=True, rec=False, inv=self.det_invert
+            )
+        except TypeError:
+            raw = engine.ocr(self._to_bgr(big), det=True, rec=False)
+
+        regions: List[tuple] = []
+        for page in (raw or []):
+            for points in (page or []):
+                xs = [p[0] for p in points]
+                ys = [p[1] for p in points]
+                regions.append(
+                    (min(xs) / scale, min(ys) / scale,
+                     max(xs) / scale, max(ys) / scale)
+                )
+        return regions
+
+    def _recognize_variants(self, image: np.ndarray, region: tuple) -> List[str]:
+        """Recognise one region several ways.  Returns distinct readings."""
+        x0, y0, x1, y1 = region
+        img_h, img_w = image.shape[:2]
+        xa = max(0, int(x0) - self.rec_pad)
+        ya = max(0, int(y0) - self.rec_pad)
+        xb = min(img_w, int(x1) + self.rec_pad)
+        yb = min(img_h, int(y1) + self.rec_pad)
+        base_crop = image[ya:yb, xa:xb]
+        if base_crop.size == 0 or base_crop.shape[0] < 2:
+            return []
+
+        readings: List[str] = []
+        recognizer = self._recognizer()
+        for variant in self.rec_variants:
+            try:
+                crop = base_crop
+                # Binarise at ORIGINAL resolution, before any resampling --
+                # anti-aliased edges are what make small glyphs ambiguous.
+                if variant.get("otsu"):
+                    gray = (
+                        crop if crop.ndim == 2
+                        else cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                    )
+                    _, crop = cv2.threshold(
+                        gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+                    )
+
+                # One resample, straight to the recogniser's native height.
+                h, w = crop.shape[:2]
+                factor = self.rec_target_height / float(h)
+                crop = cv2.resize(
+                    crop,
+                    (max(1, int(round(w * factor))), self.rec_target_height),
+                    interpolation=variant.get("interp", cv2.INTER_LANCZOS4),
+                )
+
+                try:
+                    raw = recognizer.ocr(
+                        self._to_bgr(crop), det=False, rec=True, cls=False,
+                        inv=variant.get("invert", True),
+                        bin=bool(variant.get("paddle_bin", False)),
+                    )
+                except TypeError:
+                    raw = recognizer.ocr(self._to_bgr(crop), det=False, rec=True)
+
+                if raw and raw[0]:
+                    text = raw[0][0][0]
+                    if text and text not in readings:
+                        readings.append(text)
+            except Exception as exc:  # one variant failing must not abort
+                logger.debug(
+                    "Recognition variant %s failed: %s",
+                    variant.get("name", "?"), exc,
+                )
+        return readings
+
+    def _extract_enhanced(self, image: np.ndarray) -> List[TextBox]:
+        """Two-pass extraction for small / low-contrast text."""
+        try:
+            regions = self._detect_regions(image)
+            text_boxes: List[TextBox] = []
+            for region in regions:
+                readings = self._recognize_variants(image, region)
+                if not readings:
+                    continue
+                x0, y0, x1, y1 = region
+                # Match _extract_standard's arithmetic exactly: truncate the
+                # minimum first, then derive width/height from it.
+                x = int(x0)
+                y = int(y0)
+                text_boxes.append(
+                    TextBox(
+                        x=x, y=y,
+                        width=int(x1 - x), height=int(y1 - y),
+                        text=readings[0], candidates=readings,
+                    )
+                )
+            return text_boxes
+        except Exception as e:
+            logger.error("Error during enhanced OCR: %s", e)
             return []
 
 
@@ -322,6 +615,26 @@ class PixelRedactor:
     """Redact or mark pixel data in images."""
 
     @staticmethod
+    def detect_box_pii(box: TextBox, pii_detector: PIIDetector) -> Optional[str]:
+        """Classify a box using its text and any alternative OCR readings.
+
+        Union rule: the first reading that classifies as PII wins.  With a
+        single reading this is identical to ``pii_detector.detect_pii(box.text)``,
+        so standard-mode behaviour is unchanged.  With the several readings
+        produced by enhanced small-text mode it recovers text that any one
+        reading would have missed.
+        """
+        texts = [box.text]
+        for candidate in (box.candidates or []):
+            if candidate and candidate not in texts:
+                texts.append(candidate)
+        for text in texts:
+            pii_type = pii_detector.detect_pii(text)
+            if pii_type:
+                return pii_type
+        return None
+
+    @staticmethod
     def redact_rectangles(
         image: np.ndarray, boxes: List[Tuple[int, int, int, int]], fill_value: int = 0
     ) -> np.ndarray:
@@ -374,7 +687,7 @@ class PixelRedactor:
         detected_pii: List[TextBox] = []
         
         for box in text_boxes:
-            pii_type = box.pii_type or pii_detector.detect_pii(box.text)
+            pii_type = box.pii_type or PixelRedactor.detect_box_pii(box, pii_detector)
             if pii_type:
                 box.pii_type = pii_type
                 x1 = max(0, box.x)
@@ -417,7 +730,7 @@ class PixelRedactor:
         """
         for box in text_boxes:
             if box.pii_type is None:
-                box.pii_type = pii_detector.detect_pii(box.text)
+                box.pii_type = PixelRedactor.detect_box_pii(box, pii_detector)
 
     @staticmethod
     def redact_preclassified(
@@ -464,7 +777,7 @@ class PixelRedactor:
         redacted_boxes: List[Tuple[int, int, int, int]] = []
 
         for box in text_boxes:
-            pii_type = box.pii_type or pii_detector.detect_pii(box.text)
+            pii_type = box.pii_type or PixelRedactor.detect_box_pii(box, pii_detector)
             if pii_type:
                 box.pii_type = pii_type
                 x1 = max(0, box.x)

@@ -116,6 +116,8 @@ class DICOMProcessor:
         match_patient_tags: bool = False,
         fuzzy_lookup: bool = False,
         skip_unmatched: bool = False,
+        enhanced_small_text: bool = False,
+        ocr_enhanced_config: Optional[dict] = None,
     ):
         """
         Initialize DICOM processor.
@@ -154,6 +156,29 @@ class DICOMProcessor:
             skip_unmatched: If True, skip files whose PatientID is not
                 found in the lookup table (exact or fuzzy).  The file
                 will not be pixel-processed or written to output.
+            enhanced_small_text: If True, OCR uses the two-pass small-text
+                path (detection on an upscaled image, then several
+                recognition variants per box, unioned).  Recovers burned-in
+                text near the OCR resolution floor -- roughly 10px-tall
+                overlays -- that the single-pass default misses entirely.
+                Default False preserves existing behaviour exactly.
+
+                Note the enhanced path's own parameters default to neutral
+                values, so this toggle alone changes little.  Supply
+                ``ocr_enhanced_config`` to configure it.
+            ocr_enhanced_config: Settings for the enhanced path, passed to
+                OCREngine: ``det_upscale``, ``det_invert``,
+                ``det_drop_score``, ``rec_target_height``, ``rec_pad``,
+                ``rec_variants``.  For the calibrated small-text settings::
+
+                    from deid_lab.redaction.ocr_pii import (
+                        TESTED_SMALL_TEXT_CONFIG)
+                    DICOMProcessor(..., enhanced_small_text=True,
+                                   ocr_enhanced_config=TESTED_SMALL_TEXT_CONFIG)
+
+                That configuration is slower and detects more text overall,
+                so it raises the false-positive rate.  Validate against
+                known-good files first.
         """
         self.recipe = recipe
         self.rule_engine = RuleEngine()
@@ -197,8 +222,15 @@ class DICOMProcessor:
                 f"✓ PII detector initialized (GLiNER enabled: {self.pii_detector.use_gliner})"
             )
             logger.warning("✓ Initializing OCR engine...")
-            self.ocr_engine = OCREngine(use_gpu=use_gpu)
-            logger.warning("✓ OCR engine initialized")
+            self.ocr_engine = OCREngine(
+                use_gpu=use_gpu,
+                enhanced_small_text=enhanced_small_text,
+                **(ocr_enhanced_config or {}),
+            )
+            logger.warning(
+                "✓ OCR engine initialized (enhanced_small_text=%s)",
+                enhanced_small_text,
+            )
         else:
             self.ocr_engine = None
             self.pii_detector = None
