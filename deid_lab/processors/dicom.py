@@ -118,6 +118,8 @@ class DICOMProcessor:
         skip_unmatched: bool = False,
         enhanced_small_text: bool = False,
         ocr_enhanced_config: Optional[dict] = None,
+        use_gliner: bool = True,
+        use_builtin_patterns: bool = True,
     ):
         """
         Initialize DICOM processor.
@@ -156,16 +158,14 @@ class DICOMProcessor:
             skip_unmatched: If True, skip files whose PatientID is not
                 found in the lookup table (exact or fuzzy).  The file
                 will not be pixel-processed or written to output.
-            enhanced_small_text: If True, OCR uses the two-pass small-text
-                path (detection on an upscaled image, then several
-                recognition variants per box, unioned).  Recovers burned-in
-                text near the OCR resolution floor -- roughly 10px-tall
-                overlays -- that the single-pass default misses entirely.
-                Default False preserves existing behaviour exactly.
+            enhanced_small_text: Request the two-pass small-text OCR path
+                (detection on an upscaled image, then several recognition
+                variants per box, unioned).  Recovers burned-in text near the
+                OCR resolution floor -- roughly 10px-tall overlays -- that the
+                single-pass default misses entirely.
 
-                Note the enhanced path's own parameters default to neutral
-                values, so this toggle alone changes little.  Supply
-                ``ocr_enhanced_config`` to configure it.
+                Requires ``ocr_enhanced_config`` as well; either argument
+                alone leaves the standard path in place and logs a warning.
             ocr_enhanced_config: Settings for the enhanced path, passed to
                 OCREngine: ``det_upscale``, ``det_invert``,
                 ``det_drop_score``, ``rec_target_height``, ``rec_pad``,
@@ -179,6 +179,15 @@ class DICOMProcessor:
                 That configuration is slower and detects more text overall,
                 so it raises the false-positive rate.  Validate against
                 known-good files first.
+            use_gliner: Load and use the GLiNER model for PII detection.
+                Set False for a purely regex-driven run; the model is then
+                not loaded at all.  GLiNER labels short numeric strings
+                (e.g. "5.08", "2.13") as dates, so disabling it markedly
+                reduces false positives on images dense with measurements.
+            use_builtin_patterns: Use the built-in regex set.  ``ZIP``
+                matches any 5-digit number and ``MRN`` any 6-10 digit
+                number, which is broad on burned-in overlays.  Set False to
+                rely solely on ``custom_pii_patterns``.
         """
         self.recipe = recipe
         self.rule_engine = RuleEngine()
@@ -217,19 +226,27 @@ class DICOMProcessor:
 
         if enable_ocr:
             logger.warning("✓ Initializing PII detector...")
-            self.pii_detector = PIIDetector(custom_patterns_path=custom_pii_patterns)
+            self.pii_detector = PIIDetector(
+                custom_patterns_path=custom_pii_patterns,
+                use_gliner=use_gliner,
+                use_builtin_patterns=use_builtin_patterns,
+            )
             logger.warning(
-                f"✓ PII detector initialized (GLiNER enabled: {self.pii_detector.use_gliner})"
+                "✓ PII detector initialized (GLiNER: %s, built-in patterns: %s, "
+                "custom patterns: %d)",
+                self.pii_detector.use_gliner,
+                self.pii_detector.use_builtin_patterns,
+                len(self.pii_detector.custom_pii_patterns),
             )
             logger.warning("✓ Initializing OCR engine...")
             self.ocr_engine = OCREngine(
                 use_gpu=use_gpu,
                 enhanced_small_text=enhanced_small_text,
-                **(ocr_enhanced_config or {}),
+                enhanced_config=ocr_enhanced_config,
             )
             logger.warning(
-                "✓ OCR engine initialized (enhanced_small_text=%s)",
-                enhanced_small_text,
+                "✓ OCR engine initialized (enhanced path active: %s)",
+                self.ocr_engine.enhanced_small_text,
             )
         else:
             self.ocr_engine = None

@@ -100,11 +100,12 @@ class OCREngine:
     Several preprocessing variants are recognised per box and all readings are
     kept in ``TextBox.candidates``.
 
-    Enhanced-path parameters default to **neutral** values (no upscale, no
-    inversion, one plain variant), so enabling the toggle alone changes little.
-    Pass :data:`TESTED_SMALL_TEXT_CONFIG` for the calibrated settings::
+    The enhanced path requires **both** ``enhanced_small_text=True`` and a
+    non-empty ``enhanced_config``; either alone leaves the standard path in
+    place and logs a warning::
 
-        OCREngine(enhanced_small_text=True, **TESTED_SMALL_TEXT_CONFIG)
+        OCREngine(enhanced_small_text=True,
+                  enhanced_config=TESTED_SMALL_TEXT_CONFIG)
 
     This mode is markedly slower and detects more text overall, so it also
     raises the false-positive rate.  Validate against known-good files before
@@ -115,46 +116,77 @@ class OCREngine:
         self,
         use_gpu: bool = False,
         enhanced_small_text: bool = False,
-        det_upscale: float = 1.0,
-        det_invert: bool = False,
-        det_drop_score: Optional[float] = None,
-        rec_target_height: int = 48,
-        rec_pad: int = 3,
-        rec_variants: Optional[tuple] = None,
+        enhanced_config: Optional[dict] = None,
     ):
         """Initialize OCR engine (CPU-only by default).
 
-        All enhanced-path parameters default to neutral values -- no upscale,
-        no inversion, PaddleOCR's own confidence floor, and a single plain
-        recognition variant.  The library ships no dataset-specific tuning.
-        For the calibrated small-text settings, pass
-        :data:`TESTED_SMALL_TEXT_CONFIG`.
+        The enhanced path activates only when ``enhanced_small_text`` is True
+        **and** a non-empty ``enhanced_config`` is supplied.  Requiring both
+        prevents the failure mode where the toggle is on but no tuning was
+        passed -- the run would look "enhanced" while behaving almost exactly
+        like the default path.  Mismatched arguments are logged as warnings
+        rather than silently ignored.
 
         Args:
             use_gpu: Use GPU for OCR.
-            enhanced_small_text: Enable the two-pass small-text path.
-            det_upscale: Detection-pass upscale factor.  1.0 = no upscale.
-            det_invert: Invert the image for detection.  Helps light-on-dark
-                text, since the models are trained mostly on dark-on-light.
-            det_drop_score: Recognition-confidence floor for the detection
-                engine.  None leaves PaddleOCR's default (0.5).  Low values
-                stop marginal boxes being silently discarded.
-            rec_target_height: Crop height fed to the recogniser.  Must match
-                PaddleOCR's ``rec_image_shape`` height (48) or the recogniser
-                will resample again and undo the scaling.
-            rec_pad: Pixels of margin added around each crop.
-            rec_variants: Iterable of variant dicts; defaults to
-                :data:`NEUTRAL_REC_VARIANTS`.
+            enhanced_small_text: Request the two-pass small-text path.
+            enhanced_config: Settings for that path.  Recognised keys, with
+                the fallback used when a key is absent:
+
+                ``det_upscale`` (1.0)
+                    Detection-pass upscale factor.
+                ``det_invert`` (False)
+                    Invert for detection.  Helps light-on-dark text, since
+                    the models are trained mostly on dark-on-light.
+                ``det_drop_score`` (None)
+                    Recognition-confidence floor for the detection engine.
+                    None leaves PaddleOCR's default (0.5).  Low values stop
+                    marginal boxes being silently discarded.
+                ``rec_target_height`` (48)
+                    Crop height fed to the recogniser.  Must match
+                    PaddleOCR's ``rec_image_shape`` height or the recogniser
+                    resamples again and undoes the scaling.
+                ``rec_pad`` (3)
+                    Pixels of margin around each crop.
+                ``rec_variants`` (:data:`NEUTRAL_REC_VARIANTS`)
+                    Preprocessing variants recognised per box.
+
+                :data:`TESTED_SMALL_TEXT_CONFIG` is a calibrated set.
         """
         self.use_gpu = use_gpu
-        self.enhanced_small_text = enhanced_small_text
-        self.det_upscale = float(det_upscale)
-        self.det_invert = bool(det_invert)
-        self.det_drop_score = (None if det_drop_score is None
-                               else float(det_drop_score))
-        self.rec_target_height = int(rec_target_height)
-        self.rec_pad = int(rec_pad)
-        self.rec_variants = tuple(rec_variants or NEUTRAL_REC_VARIANTS)
+        cfg = dict(enhanced_config or {})
+
+        # Both are required -- see the docstring.
+        self.enhanced_small_text = bool(enhanced_small_text) and bool(cfg)
+        if enhanced_small_text and not cfg:
+            logger.warning(
+                "OCREngine: enhanced_small_text=True but no enhanced_config "
+                "was supplied -- the enhanced path is DISABLED. Pass a config "
+                "(e.g. TESTED_SMALL_TEXT_CONFIG) to enable it."
+            )
+        elif cfg and not enhanced_small_text:
+            logger.warning(
+                "OCREngine: enhanced_config was supplied but "
+                "enhanced_small_text=False -- the config is IGNORED."
+            )
+
+        unknown = set(cfg) - {
+            "det_upscale", "det_invert", "det_drop_score",
+            "rec_target_height", "rec_pad", "rec_variants",
+        }
+        if unknown:
+            logger.warning(
+                "OCREngine: ignoring unrecognised enhanced_config key(s): %s",
+                sorted(unknown),
+            )
+
+        drop = cfg.get("det_drop_score")
+        self.det_upscale = float(cfg.get("det_upscale", 1.0))
+        self.det_invert = bool(cfg.get("det_invert", False))
+        self.det_drop_score = None if drop is None else float(drop)
+        self.rec_target_height = int(cfg.get("rec_target_height", 48))
+        self.rec_pad = int(cfg.get("rec_pad", 3))
+        self.rec_variants = tuple(cfg.get("rec_variants") or NEUTRAL_REC_VARIANTS)
         self._det_engines: Dict[int, object] = {}
         self._rec_engine = None
 
@@ -443,9 +475,33 @@ class PIIDetector:
         model_name: str = "E3-JSI/gliner-multi-pii-domains-v1",
         custom_patterns_path: Optional[str] = None,
         custom_patterns: Optional[Dict[str, str]] = None,
+        use_gliner: bool = True,
+        use_builtin_patterns: bool = True,
     ):
+        """Initialize the PII detector.
+
+        Detection order is: custom regex patterns, then GLiNER, then the
+        built-in regex patterns.  The first match wins.
+
+        Args:
+            model_name: GLiNER model to load.
+            custom_patterns_path: JSON file of ``{name: regex}`` patterns.
+            custom_patterns: Patterns supplied directly.
+            use_gliner: Load and use the GLiNER model.  Set False for a
+                purely regex-driven run -- the model is then not loaded at
+                all, which also saves its initialisation cost.  GLiNER
+                labels short numeric strings (e.g. "5.08", "2.13") as dates,
+                so disabling it markedly reduces false positives on images
+                dense with measurements.
+            use_builtin_patterns: Use the built-in regex set (PHONE, SSN,
+                EMAIL, ZIP, DATE_OF_BIRTH, MRN, PATIENT_ID).  Note ``ZIP``
+                matches any 5-digit number and ``MRN`` any 6-10 digit
+                number, which is broad on burned-in overlays.  Set False to
+                rely solely on ``custom_patterns``.
+        """
         self.use_gliner = False
         self.model = None
+        self.use_builtin_patterns = bool(use_builtin_patterns)
         self._init_regex_patterns()
         self.custom_pii_patterns: Dict[str, str] = {}
 
@@ -453,6 +509,24 @@ class PIIDetector:
             self._add_custom_patterns(custom_patterns)
         if custom_patterns_path:
             self._load_custom_patterns_file(custom_patterns_path)
+
+        if not self.use_builtin_patterns:
+            logger.warning(
+                "PIIDetector: built-in regex patterns DISABLED "
+                "(ZIP/MRN/PHONE/SSN/EMAIL/DATE_OF_BIRTH/PATIENT_ID)"
+            )
+
+        if not use_gliner:
+            logger.warning(
+                "PIIDetector: GLiNER DISABLED by configuration; model not loaded"
+            )
+            if not self.custom_pii_patterns and not self.use_builtin_patterns:
+                logger.error(
+                    "PIIDetector: GLiNER off, built-ins off, and NO custom "
+                    "patterns loaded -- nothing can ever be detected as PII. "
+                    "This will redact nothing."
+                )
+            return
 
         self._configure_windows_torch_dll_paths()
 
@@ -601,9 +675,10 @@ class PIIDetector:
                 if predictions:
                     return predictions[0]["label"]
 
-            for pii_type, pattern in self.pii_patterns.items():
-                if re.search(pattern, text, re.IGNORECASE):
-                    return pii_type
+            if self.use_builtin_patterns:
+                for pii_type, pattern in self.pii_patterns.items():
+                    if re.search(pattern, text, re.IGNORECASE):
+                        return pii_type
 
             return None
         except Exception as e:

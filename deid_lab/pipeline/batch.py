@@ -65,6 +65,10 @@ class BatchPipeline:
         match_patient_tags: bool = False,
         fuzzy_lookup: bool = False,
         skip_unmatched: bool = False,
+        enhanced_small_text: bool = False,
+        ocr_enhanced_config: Optional[dict] = None,
+        use_gliner: bool = True,
+        use_builtin_patterns: bool = True,
     ):
         """
         Initialize batch pipeline.
@@ -83,6 +87,17 @@ class BatchPipeline:
             aws_access_key_id: AWS access key ID for S3 operations (optional, uses default credential chain if not provided)
             aws_secret_access_key: AWS secret access key for S3 operations (optional)
             aws_region: AWS region for S3 operations (default: us-east-1)
+            enhanced_small_text: Request the two-pass small-text OCR path for
+                burned-in text near the OCR resolution floor (~10px tall).
+                Requires ocr_enhanced_config as well -- either argument alone
+                leaves the standard path in place and logs a warning.
+            ocr_enhanced_config: Settings for the enhanced path. See
+                deid_lab.redaction.ocr_pii.TESTED_SMALL_TEXT_CONFIG for a
+                calibrated set.
+            use_gliner: Load and use GLiNER for PII detection. False gives a
+                purely regex-driven run and skips the model load entirely.
+            use_builtin_patterns: Use the built-in regex set. False relies
+                solely on custom_pii_patterns.
             detect_all_text: If True, record ALL OCR-detected text (not just PII)
                 in audit logs and CSV exports.  Works in both scan and redact modes.
             fuzzy_lookup: If True, enable partial/substring matching when
@@ -137,6 +152,10 @@ class BatchPipeline:
             bounding_box_rules_path=bounding_box_rules,
             fuzzy_lookup=fuzzy_lookup,
             skip_unmatched=skip_unmatched,
+            enhanced_small_text=enhanced_small_text,
+            ocr_enhanced_config=ocr_enhanced_config,
+            use_gliner=use_gliner,
+            use_builtin_patterns=use_builtin_patterns,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         

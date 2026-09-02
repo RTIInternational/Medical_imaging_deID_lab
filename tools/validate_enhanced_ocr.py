@@ -96,7 +96,14 @@ RESUME = True                        # skip keys already present in OUTPUT_CSV
 MIN_DICOM_BYTES = 132                # 128-byte preamble + "DICM"
 EXTENSION = ".dcm"
 INCLUDE_NO_EXTENSION = True
-EXCLUDE_DIR = "deID"
+
+# Skip keys containing this substring, matched against the portion of the key
+# BELOW PREFIX -- not the whole key. Matching the whole key self-excludes
+# everything whenever PREFIX itself contains the string (e.g. scanning
+# "deID/output_.../" with EXCLUDE_DIR="deID" silently yields zero files).
+# None disables it. Default None here because this tool is normally pointed
+# at de-identified output.
+EXCLUDE_DIR = None
 
 _SKIP_EXTENSIONS = {
     ".txt", ".xml", ".json", ".csv", ".pdf", ".html", ".log",
@@ -133,21 +140,68 @@ def s3_client():
 
 
 def list_dicom_keys(client):
+    """List candidate DICOM keys, tallying why each rejection happened.
+
+    The tally exists so a zero result explains itself: a silent empty list is
+    almost always a misconfigured filter rather than an empty prefix.
+    """
     paginator = client.get_paginator("list_objects_v2")
     keys = []
+    drops = {"listed": 0, "folder_marker": 0, "too_small": 0,
+             "excluded_dir": 0, "skip_extension": 0, "wrong_extension": 0}
+
     for page in paginator.paginate(Bucket=BUCKET, Prefix=PREFIX):
         for obj in page.get("Contents", []):
             key, size = obj["Key"], obj["Size"]
-            if key.endswith("/") or size < MIN_DICOM_BYTES:
+            drops["listed"] += 1
+
+            if key.endswith("/"):
+                drops["folder_marker"] += 1
                 continue
-            if EXCLUDE_DIR and EXCLUDE_DIR in key:
+            if size < MIN_DICOM_BYTES:
+                drops["too_small"] += 1
                 continue
+            # Match only BELOW the prefix, so a prefix containing the
+            # excluded string cannot exclude its own contents.
+            remainder = key[len(PREFIX):] if key.startswith(PREFIX) else key
+            if EXCLUDE_DIR and EXCLUDE_DIR in remainder:
+                drops["excluded_dir"] += 1
+                continue
+
             name = key.rsplit("/", 1)[-1]
             ext = os.path.splitext(name)[1].lower()
             if ext in _SKIP_EXTENSIONS:
+                drops["skip_extension"] += 1
                 continue
             if ext == EXTENSION.lower() or INCLUDE_NO_EXTENSION:
                 keys.append(key)
+            else:
+                drops["wrong_extension"] += 1
+
+    print(f"  objects listed        : {drops['listed']:,}")
+    for label, count in (
+        ("folder markers", drops["folder_marker"]),
+        (f"smaller than {MIN_DICOM_BYTES}B", drops["too_small"]),
+        (f"EXCLUDE_DIR={EXCLUDE_DIR!r}", drops["excluded_dir"]),
+        ("non-DICOM extension", drops["skip_extension"]),
+        (f"extension != {EXTENSION}", drops["wrong_extension"]),
+    ):
+        if count:
+            print(f"    dropped, {label:<26} {count:,}")
+
+    if drops["listed"] and not keys:
+        print("\n  !! objects exist under the prefix but every one was filtered out.")
+        biggest = max(
+            (("EXCLUDE_DIR", drops["excluded_dir"]),
+             ("MIN_DICOM_BYTES", drops["too_small"]),
+             ("_SKIP_EXTENSIONS", drops["skip_extension"]),
+             ("EXTENSION", drops["wrong_extension"])),
+            key=lambda kv: kv[1],
+        )
+        print(f"     Largest cause: {biggest[0]} rejected {biggest[1]:,}.")
+        if drops["excluded_dir"]:
+            print("     EXCLUDE_DIR is matched against the key BELOW PREFIX; set it")
+            print("     to None if you are deliberately scanning that directory.")
     return sorted(keys)
 
 
