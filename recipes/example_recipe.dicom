@@ -32,7 +32,7 @@ BLANK PatientID
 BLANK PatientBirthTime
 BLANK OtherPatientIDs
 BLANK OtherPatientNames
-BLANK IssuerofPatientID
+BLANK IssuerOfPatientID
 
 # Physician identifiers
 BLANK ReferringPhysicianName
@@ -40,7 +40,7 @@ BLANK ReferringPhysicianAddress
 BLANK ReferringPhysicianTelephoneNumbers
 BLANK PerformingPhysicianName
 BLANK OperatorsName
-BLANK NameofPhysiciansReadingStudy
+BLANK NameOfPhysiciansReadingStudy
 
 # Institution identifiers
 BLANK InstitutionName
