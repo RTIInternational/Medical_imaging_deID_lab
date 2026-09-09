@@ -1,0 +1,233 @@
+"""Characterisation: PatientID lookup replacement and skip_unmatched (Phase 0a).
+
+The ``skip_unmatched`` early return lives at the *top* of
+``_apply_header_actions``, before the BLANK / REPLACE / REMOVE loops and long
+before pixel redaction.  A skipped file therefore gets nothing done to it at
+all and produces no output -- which is what makes a mis-set lookup table look
+like a successful run that redacted nothing.
+"""
+from __future__ import annotations
+
+from conftest import (
+    StubOCR,
+    StubPII,
+    build_processor,
+    dataset_bytes,
+    make_dataset,
+    recipe_with,
+)
+
+
+class TestExactMatch:
+    def test_replaces_both_patient_id_and_name(self):
+        processor = build_processor(
+            enable_ocr=False,
+            lookup_table_dict={"PT001234": "BLIND_0001"},
+        )
+        ds = make_dataset(patient_id="PT001234", patient_name="DOE^JANE")
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.success is True
+        assert audit.tags_replaced["PatientID"] == "BLIND_0001"
+        assert audit.tags_replaced["PatientName"] == "BLIND_0001"
+
+        import io
+        import pydicom
+
+        result = pydicom.dcmread(io.BytesIO(out_bytes), force=True)
+        assert result.PatientID == "BLIND_0001"
+        assert str(result.PatientName) == "BLIND_0001"
+
+    def test_patient_id_is_stripped_before_lookup(self):
+        """Surrounding whitespace in the DICOM value does not defeat the match."""
+        processor = build_processor(
+            enable_ocr=False,
+            lookup_table_dict={"PT001234": "BLIND_0001"},
+        )
+        ds = make_dataset(patient_id="  PT001234  ")
+
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.tags_replaced["PatientID"] == "BLIND_0001"
+
+
+class TestSkipUnmatched:
+    """The trap: an unmatched ID aborts the file before anything happens."""
+
+    def test_unmatched_id_skips_the_file_entirely(self):
+        ocr = StubOCR()
+        processor = build_processor(
+            recipe_with(blank=["InstitutionName"], set_year=["StudyDate"]),
+            ocr=ocr,
+            pii=StubPII(),
+            enable_ocr=True,
+            lookup_table_dict={"PT999999": "BLIND_0001"},
+            skip_unmatched=True,
+        )
+        ds = make_dataset(
+            patient_id="PT001234",  # not in the table
+            dates={"StudyDate": "20231115"},
+            extra={"InstitutionName": "General Hospital"},
+        )
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        # 1. Reported as a failure, with the documented message
+        assert audit.success is False
+        assert audit.errors == ["Skipped: PatientID not found in lookup table"]
+
+        # 2. No output produced at all
+        assert out_bytes is None
+
+        # 3. Header actions never ran -- the return is above those loops
+        assert audit.tags_blanked == []
+        assert audit.tags_replaced == {}
+        assert audit.tags_removed == []
+
+        # 4. And OCR was never invoked, so no pixel redaction happened either.
+        #    This is the failure mode: with skip_unmatched on and a lookup
+        #    table that does not match, a whole run completes having redacted
+        #    nothing.
+        assert ocr.call_count == 0
+        assert audit.pixel_regions_redacted == []
+        assert audit.detected_pii == []
+
+    def test_unmatched_id_without_skip_flag_processes_normally(self):
+        """skip_unmatched=False: the ID is left alone, everything else runs."""
+        ocr = StubOCR()
+        processor = build_processor(
+            recipe_with(blank=["InstitutionName"]),
+            ocr=ocr,
+            pii=StubPII(),
+            enable_ocr=True,
+            lookup_table_dict={"PT999999": "BLIND_0001"},
+            skip_unmatched=False,
+        )
+        ds = make_dataset(
+            patient_id="PT001234",
+            extra={"InstitutionName": "General Hospital"},
+        )
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.success is True
+        assert out_bytes is not None
+        assert "PatientID" not in audit.tags_replaced, "left as-is, not replaced"
+        assert audit.tags_blanked == ["InstitutionName"], "header actions still ran"
+        assert ocr.call_count == 1, "pixel redaction still ran"
+
+        import io
+        import pydicom
+
+        result = pydicom.dcmread(io.BytesIO(out_bytes), force=True)
+        assert result.PatientID == "PT001234"
+
+    def test_missing_patient_id_is_not_skipped(self):
+        """A file with no PatientID at all passes through even with the flag on.
+
+        ``skip_unmatched`` only fires on the *unmatched* branch.  A dataset
+        carrying no PatientID falls into a separate branch that logs a warning
+        and continues, so it is processed and written normally.  Pinned because
+        it is the opposite of what the flag name suggests.
+        """
+        ocr = StubOCR()
+        processor = build_processor(
+            ocr=ocr,
+            pii=StubPII(),
+            enable_ocr=True,
+            lookup_table_dict={"PT999999": "BLIND_0001"},
+            skip_unmatched=True,
+        )
+        ds = make_dataset(patient_id=None, patient_name=None)
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.success is True, "not skipped despite skip_unmatched=True"
+        assert out_bytes is not None
+        assert ocr.call_count == 1
+
+    def test_no_lookup_table_means_no_replacement_and_no_skip(self):
+        """With no table configured the whole block is bypassed."""
+        ocr = StubOCR()
+        processor = build_processor(
+            ocr=ocr, pii=StubPII(), enable_ocr=True, skip_unmatched=True,
+        )
+        ds = make_dataset(patient_id="PT001234")
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.success is True
+        assert audit.tags_replaced == {}
+        assert ocr.call_count == 1
+
+
+class TestFuzzyLookup:
+    def test_matches_a_key_contained_in_the_patient_id(self):
+        processor = build_processor(
+            enable_ocr=False,
+            lookup_table_dict={"001234": "BLIND_0001"},
+            fuzzy_lookup=True,
+        )
+        ds = make_dataset(patient_id="SITE_001234_V1")
+
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.tags_replaced["PatientID"] == "BLIND_0001"
+        assert audit.tags_replaced["PatientName"] == "BLIND_0001"
+
+    def test_longest_key_wins(self):
+        """Where several keys are substrings, the most specific one is used."""
+        processor = build_processor(
+            enable_ocr=False,
+            lookup_table_dict={"01234": "SHORT_KEY", "001234": "LONG_KEY"},
+            fuzzy_lookup=True,
+        )
+        ds = make_dataset(patient_id="XX001234YY")
+
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.tags_replaced["PatientID"] == "LONG_KEY"
+
+    def test_match_is_case_insensitive(self):
+        processor = build_processor(
+            enable_ocr=False,
+            lookup_table_dict={"abc123": "BLIND_0001"},
+            fuzzy_lookup=True,
+        )
+        ds = make_dataset(patient_id="SITE_ABC123_V1")
+
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.tags_replaced["PatientID"] == "BLIND_0001"
+
+    def test_fuzzy_miss_still_honours_skip_unmatched(self):
+        ocr = StubOCR()
+        processor = build_processor(
+            ocr=ocr,
+            pii=StubPII(),
+            enable_ocr=True,
+            lookup_table_dict={"999999": "BLIND_0001"},
+            fuzzy_lookup=True,
+            skip_unmatched=True,
+        )
+        ds = make_dataset(patient_id="SITE_001234_V1")
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.success is False
+        assert audit.errors == ["Skipped: PatientID not found in lookup table"]
+        assert out_bytes is None
+        assert ocr.call_count == 0
+
+    def test_exact_match_takes_precedence_over_fuzzy(self):
+        processor = build_processor(
+            enable_ocr=False,
+            lookup_table_dict={"PT001234": "EXACT", "PT00": "FUZZY"},
+            fuzzy_lookup=True,
+        )
+        ds = make_dataset(patient_id="PT001234")
+
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.tags_replaced["PatientID"] == "EXACT"

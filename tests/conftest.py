@@ -1,0 +1,266 @@
+"""Shared fixtures for the DICOMProcessor characterisation suite (Phase 0a).
+
+These tests pin *current* behaviour so the Phase 3/4 refactor can be shown not
+to change it.  They assert on the **audit log** rather than on pixels: the audit
+log is the stable contract, it is what gets reviewed operationally, and it does
+not shift when an unrelated encoding detail changes.
+
+No PaddleOCR and no GLiNER.  ``StubOCR`` and ``StubPII`` stand in for the two
+model-backed components, so the whole suite runs in milliseconds and is
+deterministic.  A processor is built with ``enable_ocr=False`` (which skips both
+model loads entirely) and the stubs are injected afterwards.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pydicom
+import pytest
+from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
+from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+
+from deid_lab.processors.dicom import DICOMProcessor
+from deid_lab.redaction.ocr_pii import TextBox
+from deid_lab.types import (
+    ActionType,
+    HeaderAction,
+    Recipe,
+    RegexRemoval,
+)
+
+SECONDARY_CAPTURE_SOP = "1.2.840.10008.5.1.4.1.1.7"
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# Synthetic DICOM builder
+# ───────────────────────────────────────────────────────────────────────────
+def make_dataset(
+    *,
+    rows: int = 64,
+    cols: int = 128,
+    frames: int = 1,
+    samples: int = 1,
+    dtype=np.uint8,
+    photometric: str | None = None,
+    patient_id: str | None = "PT001234",
+    patient_name: str | None = "DOE^JANE",
+    dates: dict | None = None,
+    extra: dict | None = None,
+    frame_fill=None,
+) -> FileDataset:
+    """Build a minimal but valid DICOM dataset in memory.
+
+    Args:
+        frames: 1 for single-frame; >1 sets NumberOfFrames.
+        samples: 1 (monochrome) or 3 (RGB).
+        photometric: overrides the default derived from *samples*.
+        frame_fill: optional callable ``(frame_index) -> int`` giving each
+            frame a distinct constant value, so tests can identify which
+            frame the OCR stub was handed.
+    """
+    if photometric is None:
+        photometric = "RGB" if samples == 3 else "MONOCHROME2"
+
+    shape = [rows, cols] if samples == 1 else [rows, cols, samples]
+    if frames > 1:
+        shape = [frames] + shape
+
+    arr = np.zeros(shape, dtype=dtype)
+    if frame_fill is not None:
+        for fi in range(frames):
+            value = frame_fill(fi)
+            if frames > 1:
+                arr[fi] = value
+            else:
+                arr[...] = value
+
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = SECONDARY_CAPTURE_SOP
+    meta.MediaStorageSOPInstanceUID = generate_uid()
+    meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    meta.ImplementationClassUID = generate_uid()
+
+    ds = FileDataset("stub.dcm", Dataset(), file_meta=meta, preamble=b"\0" * 128)
+    ds.SOPClassUID = SECONDARY_CAPTURE_SOP
+    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+    ds.StudyInstanceUID = generate_uid()
+    ds.SeriesInstanceUID = generate_uid()
+    ds.Modality = "US"
+
+    if patient_id is not None:
+        ds.PatientID = patient_id
+    if patient_name is not None:
+        ds.PatientName = patient_name
+
+    for tag, value in (dates or {}).items():
+        setattr(ds, tag, value)
+    for tag, value in (extra or {}).items():
+        setattr(ds, tag, value)
+
+    ds.Rows = rows
+    ds.Columns = cols
+    ds.SamplesPerPixel = samples
+    ds.PhotometricInterpretation = photometric
+    if samples == 3:
+        ds.PlanarConfiguration = 0
+    if frames > 1:
+        ds.NumberOfFrames = frames
+    bits = 8 if dtype == np.uint8 else 16
+    ds.BitsAllocated = bits
+    ds.BitsStored = bits
+    ds.HighBit = bits - 1
+    ds.PixelRepresentation = 0
+    ds.PixelData = arr.tobytes()
+
+    return ds
+
+
+def write_dataset(ds: FileDataset, path) -> str:
+    """Persist a dataset to *path* and return the path as a string."""
+    ds.save_as(str(path), write_like_original=False)
+    return str(path)
+
+
+def dataset_bytes(ds: FileDataset) -> bytes:
+    """Serialise a dataset to Part 10 bytes (with preamble + DICM)."""
+    import io
+
+    buf = io.BytesIO()
+    ds.save_as(buf, write_like_original=False)
+    return buf.getvalue()
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# Stubs for the two model-backed components
+# ───────────────────────────────────────────────────────────────────────────
+class StubOCR:
+    """Stand-in for OCREngine.
+
+    Returns a fixed set of boxes for every frame and records what it was
+    handed, so a test can assert *which* frames were OCR'd and how often.
+    """
+
+    def __init__(self, boxes=None, per_call_boxes=None):
+        self._boxes = boxes if boxes is not None else [
+            TextBox(x=4, y=8, width=40, height=12, text="05 NOV 03"),
+            TextBox(x=4, y=40, width=30, height=10, text="HR 72"),
+        ]
+        self._per_call_boxes = per_call_boxes
+        self.calls: list[dict] = []
+        self.enhanced_small_text = False
+
+    def extract_text_boxes(self, image: np.ndarray):
+        self.calls.append(
+            {
+                "shape": tuple(image.shape),
+                "dtype": str(image.dtype),
+                "mean": float(np.mean(image)) if image.size else 0.0,
+            }
+        )
+        if self._per_call_boxes is not None:
+            index = min(len(self.calls) - 1, len(self._per_call_boxes) - 1)
+            source = self._per_call_boxes[index]
+        else:
+            source = self._boxes
+        # Hand back fresh objects: the pipeline mutates pii_type in place.
+        return [
+            TextBox(
+                x=b.x, y=b.y, width=b.width, height=b.height,
+                text=b.text,
+                candidates=list(b.candidates) if b.candidates else None,
+            )
+            for b in source
+        ]
+
+    @property
+    def call_count(self) -> int:
+        return len(self.calls)
+
+    @property
+    def frame_means(self) -> list[float]:
+        return [c["mean"] for c in self.calls]
+
+
+class StubPII:
+    """Stand-in for PIIDetector: month tokens are PII, nothing else is."""
+
+    MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+              "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+    def __init__(self, label="DATE_TEXT"):
+        self.label = label
+        self.queries: list[str] = []
+        self.use_gliner = False
+        self.use_builtin_patterns = False
+        self.custom_pii_patterns = {"DATE_TEXT": "<stub>"}
+
+    def detect_pii(self, text: str):
+        self.queries.append(text)
+        if not text:
+            return None
+        upper = text.upper()
+        return self.label if any(m in upper for m in self.MONTHS) else None
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# Processor factory
+# ───────────────────────────────────────────────────────────────────────────
+def build_processor(
+    recipe: Recipe | None = None,
+    *,
+    ocr=None,
+    pii=None,
+    enable_ocr: bool = True,
+    **kwargs,
+):
+    """Build a DICOMProcessor with stubbed models.
+
+    Constructed with ``enable_ocr=False`` so neither PaddleOCR nor GLiNER is
+    imported, then the flag and the stubs are set directly.
+    """
+    processor = DICOMProcessor(recipe or Recipe(), enable_ocr=False, **kwargs)
+    processor.enable_ocr = enable_ocr
+    if enable_ocr:
+        processor.ocr_engine = ocr if ocr is not None else StubOCR()
+        processor.pii_detector = pii if pii is not None else StubPII()
+    return processor
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# Recipe helpers
+# ───────────────────────────────────────────────────────────────────────────
+def recipe_with(blank=(), set_year=(), remove=()) -> Recipe:
+    """Build a Recipe from tag-name collections."""
+    return Recipe(
+        header_actions=[
+            *[HeaderAction(tag_name=t, action_type=ActionType.BLANK) for t in blank],
+            *[
+                HeaderAction(tag_name=t, action_type=ActionType.REPLACE,
+                             value="func:set_year")
+                for t in set_year
+            ],
+        ],
+        regex_removals=[RegexRemoval(pattern=p) for p in remove],
+    )
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# Fixtures
+# ───────────────────────────────────────────────────────────────────────────
+@pytest.fixture
+def stub_ocr():
+    return StubOCR()
+
+
+@pytest.fixture
+def stub_pii():
+    return StubPII()
+
+
+@pytest.fixture
+def read_back():
+    """Read a written DICOM back from disk, forcing past any missing preamble."""
+
+    def _read(path):
+        return pydicom.dcmread(str(path), force=True)
+
+    return _read
