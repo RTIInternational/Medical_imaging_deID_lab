@@ -20,7 +20,6 @@ from deid_lab.types import (
     FileAuditLog,
     BoundingBoxRule,
 )
-from deid_lab.recipe.engine import RuleEngine
 from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
 from deid_lab.redaction.tag_based_boxes import (
     load_rules_from_json as load_box_rules_from_json,
@@ -183,7 +182,6 @@ class DICOMProcessor:
                 rely solely on ``custom_pii_patterns``.
         """
         self.recipe = recipe
-        self.rule_engine = RuleEngine()
         self.enable_ocr = enable_ocr
         self.mark_pii_mode = mark_pii_mode
         self.detect_all_text = detect_all_text
@@ -1489,57 +1487,6 @@ class DICOMProcessor:
             # Already uncompressed — just ensure consistent transfer syntax
             dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
 
-    @staticmethod
-    def _apply_windowing(pixel_array, window_center, window_width):
-        """Apply windowing to pixel array.
-        
-        Args:
-            pixel_array: numpy array of pixel data
-            window_center: center of the window
-            window_width: width of the window
-            
-        Returns:
-            Windowed pixel array
-        """
-        lower = window_center - window_width / 2
-        upper = window_center + window_width / 2
-        pixel_array = np.clip(pixel_array, lower, upper)
-        return pixel_array
-
-    @staticmethod
-    def _monochrome_to_rgb(dcm: Dataset, pixel_array):
-        """Convert monochrome DICOM image to RGB with proper windowing and rescaling.
-        
-        Args:
-            dcm: DICOM dataset
-            pixel_array: numpy array of pixel data
-            
-        Returns:
-            RGB pixel array (height, width, 3) as uint8
-        """
-        # Apply RescaleSlope and RescaleIntercept
-        if 'RescaleSlope' in dcm and 'RescaleIntercept' in dcm:
-            pixel_array = pixel_array * dcm.RescaleSlope + dcm.RescaleIntercept
-        
-        # Apply windowing
-        if 'WindowCenter' in dcm and 'WindowWidth' in dcm:
-            window_center = dcm.WindowCenter
-            window_width = dcm.WindowWidth
-            # Handle MultiValue arrays
-            if isinstance(window_center, pydicom.multival.MultiValue):
-                window_center = window_center[0]
-            if isinstance(window_width, pydicom.multival.MultiValue):
-                window_width = window_width[0]
-            pixel_array = DICOMProcessor._apply_windowing(pixel_array, window_center, window_width)
-        
-        # Normalize to 0-255
-        pixel_array = (pixel_array - np.min(pixel_array)) / (np.max(pixel_array) - np.min(pixel_array)) * 255
-        pixel_array = pixel_array.astype(np.uint8)
-        
-        # Stack to RGB
-        rgb_image = np.stack((pixel_array,) * 3, axis=-1)
-        return rgb_image
-
     def _prepare_for_compression(self, dcm: Dataset):
         """Prepare DICOM image for compression by converting to RGB if needed.
         
@@ -1701,36 +1648,16 @@ class DICOMProcessor:
         return hasattr(dcm, "PixelData") and dcm.PixelData is not None
 
     @staticmethod
-    def get_available_compression_methods() -> dict:
-        """Return a dictionary of available compression methods and descriptions."""
-        return {
-            "none": "No compression (Explicit VR Little Endian)",
-            "jpeg": "JPEG Baseline (8-bit, lossy)",
-            "jpeg2000": "JPEG 2000 (lossless)",
-            "rle": "RLE Lossless (Run-Length Encoding)",
-        }
-
-    @staticmethod
-    def _normalize_to_uint8(
-        array: np.ndarray,
-        global_range: Optional[tuple] = None,
-    ) -> np.ndarray:
+    def _normalize_to_uint8(array: np.ndarray) -> np.ndarray:
         """Normalize array to uint8 range.
 
         Args:
             array: Input array to normalize.
-            global_range: Optional ``(min_val, max_val)`` tuple.  When
-                provided, uses these values instead of computing per-array
-                min/max.  Useful in multi-frame loops where the range is
-                computed once across all frames.
         """
         if array.size == 0:
             return array
-        if global_range is not None:
-            min_val, max_val = global_range
-        else:
-            min_val = array.min()
-            max_val = array.max()
+        min_val = array.min()
+        max_val = array.max()
         if max_val > min_val:
             normalized = ((array - min_val) / (max_val - min_val) * 255).astype(np.uint8)
         else:
