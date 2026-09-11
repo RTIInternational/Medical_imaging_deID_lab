@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import re
+from typing import List, Optional, Tuple
+
 from deid_lab.types import (
     Recipe,
     Rule,

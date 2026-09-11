@@ -8,28 +8,21 @@ import os
 import re
 from datetime import datetime
 from difflib import SequenceMatcher
-from typing import Optional, Set, Tuple
+from typing import Optional, Tuple
 
 import pydicom
-from pydicom.dataset import Dataset, FileDataset
-from pydicom.uid import generate_uid
-from pydicom.pixel_data_handlers.util import convert_color_space
+from pydicom.dataset import Dataset
 import numpy as np
-import cv2
 
 from deid_lab.types import (
     Recipe,
-    HeaderAction,
     ActionType,
     FileAuditLog,
-    Coordinate,
-    FillColor,
     BoundingBoxRule,
 )
 from deid_lab.recipe.engine import RuleEngine
 from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
 from deid_lab.redaction.tag_based_boxes import (
-    evaluate_and_draw as _evaluate_and_draw_boxes,
     load_rules_from_json as load_box_rules_from_json,
 )
 from deid_lab.utils.dicom_detection import has_dicom_magic

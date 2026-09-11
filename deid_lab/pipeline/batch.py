@@ -10,6 +10,7 @@ import shutil
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed, Future
 from dataclasses import dataclass, field
+from typing import Dict, List, Optional
 from datetime import datetime
 from pathlib import Path
 from tqdm import tqdm

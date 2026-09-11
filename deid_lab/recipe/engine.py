@@ -1,5 +1,7 @@
 """Rule evaluation engine for DICOM datasets."""
 from __future__ import annotations
+from typing import List, Optional, Tuple
+
 from pydicom.dataset import Dataset
 from deid_lab.types import Rule, FilterType, PredicateComparison
 
