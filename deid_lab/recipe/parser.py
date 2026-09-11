@@ -1,6 +1,8 @@
 """Recipe parser for pydicom-style de-identification recipes."""
 from __future__ import annotations
 
+import logging
+import os
 import re
 from typing import List, Optional, Tuple
 
@@ -15,6 +17,8 @@ from deid_lab.types import (
     Coordinate,
     FillColor,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class RecipeParser:
@@ -38,6 +42,16 @@ class RecipeParser:
                 self._parse_filter_section(lines, recipe)
             elif section_type == "header":
                 self._parse_header_section(lines, recipe)
+
+        if recipe.rules:
+            logger.warning(
+                "%s: %d %%filter rule(s) parsed but NOT applied. Nothing in the "
+                "pipeline evaluates recipe.rules, so whitelist/graylist/blacklist "
+                "sections currently have no effect on which files are processed. "
+                "Header actions and pixel redaction are unaffected.",
+                os.path.basename(recipe_path),
+                len(recipe.rules),
+            )
 
         return recipe
 
