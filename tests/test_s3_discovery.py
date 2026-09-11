@@ -65,13 +65,38 @@ class StubPipeline:
         return audit, b"REDACTED-" + file_label.encode()
 
 
-@pytest.fixture
-def s3():
-    """A mocked S3 client with an empty bucket."""
+@pytest.fixture(scope="module")
+def _mocked_aws():
+    """Start moto once for the module.
+
+    Entering ``mock_aws()`` costs 1-4 s because botocore loads its service
+    models, and paying that per test dominated the suite runtime. Isolation is
+    preserved by the ``s3`` fixture below, which recreates the bucket for each
+    test.
+    """
     with mock_aws():
-        client = boto3.client("s3", region_name=REGION)
-        client.create_bucket(Bucket=BUCKET)
-        yield client
+        yield
+
+
+@pytest.fixture
+def s3(_mocked_aws):
+    """A mocked S3 client with an empty bucket, fresh for every test."""
+    client = boto3.client("s3", region_name=REGION)
+
+    # Drop anything a previous test left behind. delete_objects takes at most
+    # 1000 keys per call, so the pagination test needs more than one round.
+    paginator = client.get_paginator("list_objects_v2")
+    try:
+        for page in paginator.paginate(Bucket=BUCKET):
+            keys = [{"Key": o["Key"]} for o in page.get("Contents", [])]
+            if keys:
+                client.delete_objects(Bucket=BUCKET, Delete={"Objects": keys})
+        client.delete_bucket(Bucket=BUCKET)
+    except client.exceptions.NoSuchBucket:
+        pass
+
+    client.create_bucket(Bucket=BUCKET)
+    yield client
 
 
 def put(client, key, body=b"x"):
@@ -218,12 +243,20 @@ class TestS3Listing:
 
         assert loose == [] and archives == []
 
+    @pytest.mark.slow
     def test_pagination_past_the_1000_key_boundary(self, s3):
-        for i in range(1003):
+        """ListObjectsV2 caps a page at 1000 keys.
+
+        Marked slow: ``_list_s3_objects`` sets no ``PageSize``, so the only way
+        to exercise the continuation token is to cross the real boundary, and
+        that means 1001 sequential puts. Run with ``-m "not slow"`` to skip it
+        during quick iteration; CI runs everything.
+        """
+        for i in range(1001):
             put(s3, f"{self.PREFIX}bulk/img{i:05d}.dcm", b"x")
         loose, _ = cli._list_s3_objects(BUCKET, self.PREFIX + "bulk/", None, s3)
 
-        assert len(loose) == 1003, "paginator must follow continuation tokens"
+        assert len(loose) == 1001, "paginator must follow continuation tokens"
 
     @pytest.mark.xfail(strict=True, reason="no S3-aware detection in the backend; "
                                            "the notebook range-probes for DICM")

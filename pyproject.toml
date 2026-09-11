@@ -91,4 +91,7 @@ line_length = 100
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: exercises a real API boundary and takes seconds; skip with -m 'not slow'",
+]
 python_files = "test_*.py"
