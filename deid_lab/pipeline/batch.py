@@ -9,14 +9,14 @@ import tempfile
 import shutil
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed, Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 from datetime import datetime
 from pathlib import Path
 from tqdm import tqdm
 
 from deid_lab.recipe.parser import RecipeParser
-from deid_lab.types import Recipe, JobMetadata, FileAuditLog
+from deid_lab.types import JobMetadata, FileAuditLog
 from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.processors.nifti import NIfTIProcessor
 from deid_lab.audit.logger import AuditLogger, ReportGenerator

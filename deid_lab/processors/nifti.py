@@ -5,8 +5,9 @@ import logging
 import json
 import os
 from datetime import datetime
+from typing import Optional
+
 import nibabel as nib
-import numpy as np
 
 from deid_lab.types import Recipe, FileAuditLog
 

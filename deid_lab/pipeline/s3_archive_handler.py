@@ -18,8 +18,8 @@ import os
 import logging
 import tempfile
 import shutil
-from pathlib import Path
 from collections.abc import Callable
+from typing import Dict, Optional
 from urllib.parse import urlparse
 
 try:

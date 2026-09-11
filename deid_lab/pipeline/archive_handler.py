@@ -20,8 +20,8 @@ import tempfile
 import shutil
 import zipfile
 import tarfile
-from pathlib import Path
 from enum import Enum
+from typing import Dict, Optional
 
 logger = logging.getLogger(__name__)
 

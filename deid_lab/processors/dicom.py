@@ -595,8 +595,7 @@ class DICOMProcessor:
                 # Remove tags matching regex
                 tags_to_remove = []
                 for tag in dcm.keys():
-                    tag_str = str(tag)  # e.g., '(0050, 0010)'
-                    # Convert tag to hex string format
+                    # Match against the bare hex form, e.g. '00500010'
                     tag_hex = f"{tag.group:04x}{tag.elem:04x}"
                     if re.match(pattern, tag_hex):
                         tags_to_remove.append(tag)
@@ -1441,7 +1440,7 @@ class DICOMProcessor:
                 transfer syntax header needs updating — no decompression is
                 attempted.
         """
-        from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian
+        from pydicom.uid import ExplicitVRLittleEndian
         
         # Check if current transfer syntax is compressed BEFORE overwriting
         if not hasattr(dcm, 'file_meta') or not hasattr(dcm.file_meta, 'TransferSyntaxUID'):
