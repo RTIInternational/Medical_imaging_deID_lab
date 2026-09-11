@@ -816,10 +816,10 @@ class PixelRedactor:
     ) -> List[Tuple[int, int, int, int]]:
         """Redact boxes whose pii_type is already set.  Modifies *image* in-place.
 
-        Unlike :meth:`redact_detected_pii`, this method does NOT call
-        ``pii_detector.detect_pii`` and does NOT copy the image array.
-        The caller must ensure *image* is an owned (writable) array and
-        that ``classify_boxes`` has been called on *text_boxes* beforehand.
+        This method does NOT call ``pii_detector.detect_pii`` and does NOT
+        copy the image array.  The caller must ensure *image* is an owned
+        (writable) array and that :meth:`classify_boxes` has been called on
+        *text_boxes* beforehand.
 
         Returns:
             List of ``(x, y, width, height)`` tuples for redacted regions.
@@ -841,31 +841,3 @@ class PixelRedactor:
                 redacted_boxes.append((box.x, box.y, box.width, box.height))
 
         return redacted_boxes
-
-    @staticmethod
-    def redact_detected_pii(
-        image: np.ndarray,
-        text_boxes: List[TextBox],
-        pii_detector: PIIDetector,
-        fill_value: int = 0,
-    ) -> Tuple[np.ndarray, List[Tuple[int, int, int, int]]]:
-        redacted_image = image.copy()
-        redacted_boxes: List[Tuple[int, int, int, int]] = []
-
-        for box in text_boxes:
-            pii_type = box.pii_type or PixelRedactor.detect_box_pii(box, pii_detector)
-            if pii_type:
-                box.pii_type = pii_type
-                x1 = max(0, box.x)
-                y1 = max(0, box.y)
-                x2 = min(image.shape[1], box.x + box.width)
-                y2 = min(image.shape[0], box.y + box.height)
-
-                if len(redacted_image.shape) == 3:
-                    redacted_image[y1:y2, x1:x2, :] = fill_value
-                else:
-                    redacted_image[y1:y2, x1:x2] = fill_value
-
-                redacted_boxes.append((box.x, box.y, box.width, box.height))
-
-        return redacted_image, redacted_boxes
