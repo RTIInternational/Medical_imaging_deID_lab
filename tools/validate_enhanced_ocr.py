@@ -29,8 +29,6 @@ Usage:        python validate_enhanced_ocr.py
 
 import csv
 import os
-import re
-import sys
 import time
 from io import BytesIO
 
@@ -114,19 +112,26 @@ _SKIP_EXTENSIONS = {
 }
 
 # ---- what counts as "date-like" ----------------------------------------
-MONTHS = ("jan", "feb", "mar", "apr", "may", "jun",
-          "jul", "aug", "sep", "oct", "nov", "dec")
-MONTH_RE = re.compile(r"\b(" + "|".join(MONTHS) + r")", re.I)
-NUMERIC_DATE_RE = re.compile(r"\b\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b")
-DATE_LABEL_HINTS = ("date", "dob", "birth")
-
-
-def is_date_label(label):
-    return bool(label) and any(h in str(label).lower() for h in DATE_LABEL_HINTS)
-
-
-def is_date_text(text):
-    return bool(text) and bool(MONTH_RE.search(text) or NUMERIC_DATE_RE.search(text))
+# The criterion now lives in the library so it can be unit-tested without AWS
+# or a model load; see tests/test_date_criterion.py for the fixture set.
+#
+# It replaces an earlier version that produced 10 false flags out of 13:
+#
+#   NUMERIC_DATE_RE = r"\b\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\b"
+#   is_date = is_date_label(label) or is_date_text(text)
+#
+# Two problems. The numeric pattern allowed different separators on either
+# side, so the measurement "1.8/3.6" parsed as a date. And the label arm
+# trusted GLiNER, which labels "5.08" and "2.13" as dates -- OR-ed in, a bad
+# label alone was enough to flag a box.
+#
+# looks_like_date() takes text only. label_hints_date() is kept for reporting
+# so the label/text disagreement stays visible, but it does not vote.
+from deid_lab.utils.date_text import (          # noqa: E402
+    date_match_reason,
+    label_hints_date,
+    looks_like_date,
+)
 
 
 # ============================================================
@@ -294,12 +299,21 @@ def main():
                 e_boxes, e_pii = scan_with(enhanced, detector, frame)
                 e_sec = time.time() - t0
 
-                b_date = any(is_date_label(l) or is_date_text(t) for t, l in b_pii)
-                e_date = any(is_date_label(l) or is_date_text(t) for t, l in e_pii)
-                b_dtext = "|".join(t for t, l in b_pii
-                                   if is_date_label(l) or is_date_text(t))
-                e_dtext = "|".join(t for t, l in e_pii
-                                   if is_date_label(l) or is_date_text(t))
+                b_date = any(looks_like_date(t) for t, _l in b_pii)
+                e_date = any(looks_like_date(t) for t, _l in e_pii)
+                b_dtext = "|".join(f"{t} [{date_match_reason(t)}]"
+                                   for t, _l in b_pii if looks_like_date(t))
+                e_dtext = "|".join(f"{t} [{date_match_reason(t)}]"
+                                   for t, _l in e_pii if looks_like_date(t))
+
+                # Boxes the detector called a date but the criterion did not.
+                # These are what the old label-trusting version flagged; kept
+                # visible so a disagreement can be reviewed rather than hidden.
+                disputed = [t for t, l in e_pii
+                            if label_hints_date(l) and not looks_like_date(t)]
+                if disputed:
+                    print(f"    label/text disagreement on {len(disputed)}: "
+                          f"{', '.join(repr(t) for t in disputed[:5])}")
 
                 # PII the enhanced path found that the baseline did not:
                 # the false-positive proxy
