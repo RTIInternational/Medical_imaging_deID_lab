@@ -68,40 +68,9 @@ class RuleEngine:
         Returns the value or None if not found.
         """
         try:
-            # Try to get the value directly by attribute name
-            value = getattr(dataset, tag_name, None)
-            if value is not None:
-                return value
-
-            # Try common tag aliases
-            aliases = {
-                "ManufacturerModelName": "ManufacturerModelName",
-                "Modality": "Modality",
-                "ImageType": "ImageType",
-                "BurnedInAnnotation": "BurnedInAnnotation",
-                "SeriesDescription": "SeriesDescription",
-                "Manufacturer": "Manufacturer",
-                "OverlayDescription": "OverlayDescription",
-                "ImplementationVersionName": "ImplementationVersionName",
-                "Rows": "Rows",
-                "Columns": "Columns",
-                "WindowWidth": "WindowWidth",
-                "CodeMeaning": "CodeMeaning",
-                "CommentsOnRadiationDose": "CommentsOnRadiationDose",
-                "DateOfSecondaryCapture": "DateOfSecondaryCapture",
-                "SecondaryCaptureDeviceManufacturer": "SecondaryCaptureDeviceManufacturer",
-                "SecondaryCaptureDeviceManufacturerModelName": "SecondaryCaptureDeviceManufacturerModelName",
-                "SecondaryCaptureDeviceSoftwareVersions": "SecondaryCaptureDeviceSoftwareVersions",
-            }
-
-            if tag_name in aliases:
-                value = getattr(dataset, aliases[tag_name], None)
-                if value is not None:
-                    return value
-
-            return None
-
+            return getattr(dataset, tag_name, None)
         except Exception:
+            # pydicom's Dataset.__getattr__ can raise on malformed elements.
             return None
 
     def get_matching_rules(
