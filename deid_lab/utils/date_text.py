@@ -32,7 +32,7 @@ matched "MARKER" and ``may`` matched "MAYO".
 from __future__ import annotations
 
 import re
-from typing import Optional, Tuple
+from typing import Optional
 
 __all__ = [
     "looks_like_date",
