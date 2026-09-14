@@ -81,37 +81,65 @@ class TestDetectLayoutTransitions:
         assert detect(big, min_segment_length=1) == [0, 6]
         assert detect(small, min_segment_length=1) == [0]
 
-    def test_min_segment_length_drops_short_segments(self):
-        """Two real layout changes, both discarded on a short clip.
+    def test_the_default_keeps_every_transition(self):
+        """Bug #13 -- the default was 5, which discarded real layout changes.
 
-        ``[10]x5 + [100]x3 + [200]x4`` has transitions at 5 and 8 with
-        ``min_segment_length=1``.  At the default 5 *both* are dropped, so a
-        12-frame clip with two genuine layout changes is OCR'd on frame 0
-        alone and frame 0's boxes are applied to all 12 frames.
+        ``[10]x5 + [100]x3 + [200]x4`` has genuine transitions at 5 and 8.
+        At the old default *both* were dropped, so a 12-frame clip with two
+        layout changes was OCR'd on frame 0 alone and frame 0's boxes were
+        applied to all 12 frames.  The trade is asymmetric: a spurious
+        transition costs one OCR call, a dropped one can cost a missed date.
         """
         vol = volume([10] * 5 + [100] * 3 + [200] * 4)
+        assert detect(vol) == [0, 5, 8], "nothing dropped by default"
         assert detect(vol, min_segment_length=1) == [0, 5, 8]
-        assert detect(vol, min_segment_length=5) == [0]
 
-    def test_merge_measures_against_the_original_list_not_the_survivors(self):
-        """XFAIL_AFTER_PHASE2 -- pins plan bug #3.
+    def test_opting_in_still_drops_short_segments(self):
+        """min_segment_length > 1 is still honoured for anyone who wants it."""
+        vol = volume([10] * 5 + [100] * 3 + [200] * 4)
+        assert detect(vol, min_segment_length=5) == [0, 5]
 
-        Raw transitions are ``[0, 5, 8]`` over 40 frames.  The merge loop
-        computes each candidate's segment length as the distance to the next
-        entry in the *original* list, so:
+    def test_merge_measures_from_the_last_kept_transition(self):
+        """Bug #3 -- the measurement used to look forward into the raw list.
+
+        Raw transitions are ``[0, 5, 8]`` over 40 frames.  The old loop took
+        each candidate's segment length as the distance to the next entry in
+        the *original* list:
 
             t=5 -> next_t=8  -> len 3 < 5 -> dropped
-            t=8 -> next_t=40 -> len 32    -> kept
+            t=8 -> next_t=40 -> len 32    -> kept      giving [0, 8]
 
-        giving ``[0, 8]``.  Measuring from the last *surviving* transition
-        instead would keep 5 (5-0=5) and drop 8 (8-5=3), giving ``[0, 5]`` --
-        a different representative frame, hence different OCR coverage.  The
-        practical cost of the current form: frames 5-6 carry the value-100
-        layout but are covered by frame 0's boxes.
+        so a candidate that was itself about to be dropped still shortened
+        its predecessor's measurement.  Measuring backwards from the last
+        transition actually kept kept 5 (5-0=5) and drops 8 (8-5=3), giving
+        ``[0, 5]``.  That matters because it changes which frame represents
+        the segment: under the old form frames 5-6 carried the value-100
+        layout but were covered by frame 0's boxes.
         """
         vol = volume([10] * 5 + [100] * 3 + [200] * 32)
         assert detect(vol, min_segment_length=1) == [0, 5, 8]
-        assert detect(vol, min_segment_length=5) == [0, 8]
+        assert detect(vol, min_segment_length=5) == [0, 5]
+
+    def test_a_run_of_close_transitions_does_not_collapse_entirely(self):
+        """Backward measurement re-anchors, so the run is thinned, not erased."""
+        vol = volume([10] * 6 + [60] * 6 + [120] * 6 + [180] * 12)
+        assert detect(vol, min_segment_length=1) == [0, 6, 12, 18]
+        # Each survivor is >= 6 from the previous one, so all are kept.
+        assert detect(vol, min_segment_length=6) == [0, 6, 12, 18]
+        # At 7 the run thins but never empties.
+        assert detect(vol, min_segment_length=7) == [0, 12]
+
+    def test_dropped_transitions_are_reported_to_the_caller(self):
+        """A dropped transition is a coverage gap, so it must be visible."""
+        vol = volume([10] * 5 + [100] * 3 + [200] * 32)
+        dropped = []
+
+        kept = detect(vol, min_segment_length=5, dropped_transitions=dropped)
+
+        assert kept == [0, 5]
+        assert dropped == [
+            {"frame": 8, "frames_since_kept": 3, "covered_by_frame": 5}
+        ]
 
     def test_anchor_mode_compares_against_the_last_transition(self):
         vol = volume([10] * 5 + [100] * 3 + [200] * 4)
@@ -260,13 +288,14 @@ class TestSmartSamplingBranch:
             {"frame": 0, "x": 4, "y": 8, "width": 40, "height": 12}
         ]
 
-    def test_default_min_segment_length_can_collapse_to_a_single_segment(self):
-        """With the shipped default of 5, a 12-frame clip loses its transition.
+    def test_opting_in_can_still_collapse_to_a_single_segment(self):
+        """A high min_segment_length still loses coverage -- now it says so.
 
-        ``min_segment_length=5`` drops the transition at 6 because the tail
-        segment is 6 frames but the *first* segment is measured to it... the
-        net effect here is one OCR call covering all 12 frames, using frame
-        0's boxes.  A date appearing only at frame 6 would be missed.
+        ``min_segment_length=7`` drops the transition at 6, so one OCR call
+        covers all 12 frames using frame 0's boxes and the date appearing at
+        frame 6 is missed. That was the *default* before Phase 2; it is now
+        opt-in, and the loss is recorded in the audit rather than left to a
+        debug log.
         """
         ocr = StubOCR(per_call_boxes=[clean(), dated()])
         processor = build_processor(
@@ -283,3 +312,22 @@ class TestSmartSamplingBranch:
         assert audit.pixel_regions_redacted == []
         assert np.array_equal(read(out_bytes).pixel_array,
                               self._dataset().pixel_array)
+        assert audit.transitions_dropped == [
+            {"frame": 6, "frames_since_kept": 6, "covered_by_frame": 0}
+        ], "the coverage gap is in the audit, not just a log line"
+
+    def test_the_default_now_scans_the_transition(self):
+        """The same clip, left at the default, OCRs frame 6 and finds the date."""
+        ocr = StubOCR(per_call_boxes=[clean(), dated()])
+        processor = build_processor(
+            ocr=ocr, pii=StubPII(), smart_frame_sampling=True,
+            smart_sampling_config={"pre_transition_frames": 0},
+        )
+
+        audit, _out = processor.process_bytes(
+            dataset_bytes(self._dataset()), "u.dcm"
+        )
+
+        assert ocr.call_count == 2, "frame 0 and the transition at 6"
+        assert audit.transitions_dropped == []
+        assert audit.pixel_regions_redacted, "the date at frame 6 is redacted"

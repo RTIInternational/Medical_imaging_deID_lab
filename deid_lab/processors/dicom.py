@@ -802,7 +802,11 @@ class DICOMProcessor:
                     if multi_frame and self.ocr_all_frames:
                         frames_to_scan = range(n_frames)
                     elif multi_frame and self.smart_frame_sampling and n_frames > 1:
-                        transitions = self._detect_layout_transitions(original_array, **self.smart_sampling_config)
+                        transitions = self._detect_layout_transitions(
+                            original_array,
+                            dropped_transitions=audit.transitions_dropped,
+                            **self.smart_sampling_config,
+                        )
                         pre_margin = self.smart_sampling_config.get("pre_transition_frames", 1)
                         frames_to_scan = sorted(set(
                             t_frame
@@ -982,7 +986,11 @@ class DICOMProcessor:
 
                 elif self.smart_frame_sampling and multi_frame and n_frames > 1:
                     # --- Smart frame sampling: OCR transition frames only ---
-                    transitions = self._detect_layout_transitions(original_array, **self.smart_sampling_config)
+                    transitions = self._detect_layout_transitions(
+                        original_array,
+                        dropped_transitions=audit.transitions_dropped,
+                        **self.smart_sampling_config,
+                    )
                     pre_margin = self.smart_sampling_config.get("pre_transition_frames", 1)
                     # Build segments: each transition owns frames until the next,
                     # shifted back by pre_margin so pre-transition frames get
@@ -1156,11 +1164,12 @@ class DICOMProcessor:
         frames: "np.ndarray",
         grid: tuple = (8, 8),
         threshold: float = 30.0,
-        min_segment_length: int = 5,
+        min_segment_length: int = 1,
         min_changed_fraction: float = 0.10,
         anchor_to_transition: bool = False,
         lookback: int = 10,
         pre_transition_frames: int = 1,
+        dropped_transitions: Optional[list] = None,
     ) -> list:
         """Detect frame indices where the image layout changes significantly.
 
@@ -1198,9 +1207,24 @@ class DICOMProcessor:
                 automatically scaled to the 8-bit range regardless of the
                 input dtype (e.g. uint16 values are divided by 257 before
                 comparison).
-            min_segment_length: Minimum number of frames a segment must span
-                to be kept.  Transitions producing shorter segments are
-                discarded (merged into the previous segment).  Default 5.
+            min_segment_length: Minimum number of frames between one kept
+                transition and the next.  A candidate closer than this to the
+                last kept transition is discarded, merging its frames into the
+                preceding segment.  **Default 1, i.e. keep everything.**
+
+                The trade is badly asymmetric: keeping a spurious transition
+                costs one OCR call, while dropping a real one means a layout
+                is never OCR'd and its frames inherit the previous layout's
+                boxes -- so burned-in PHI that appears only in that layout is
+                missed, and the run still reports success.  The default was 5,
+                which silently discarded genuine layout changes on short
+                clips.  Duration-based noise suppression belongs in
+                *threshold* and *min_changed_fraction*, which decide whether a
+                change is real in the first place.
+            dropped_transitions: Optional list; each discarded transition is
+                appended to it as a dict, for the caller to record in the
+                audit.  Left as an out-parameter so the return type stays a
+                plain list of frame indices.
             min_changed_fraction: Minimum fraction of grid blocks that must
                 exceed *threshold* for a frame to be flagged as a layout
                 transition.  Default 0.10 (i.e. at least 10% of blocks
@@ -1303,19 +1327,35 @@ class DICOMProcessor:
         if min_segment_length > 1 and len(transitions) > 1:
             merged = [transitions[0]]
             for t in transitions[1:]:
-                next_t = n_frames  # default: last segment extends to end
-                # Peek at what follows this transition
-                idx = transitions.index(t)
-                if idx + 1 < len(transitions):
-                    next_t = transitions[idx + 1]
-                seg_len = next_t - t
+                # Measured from the last transition we KEPT, not from the next
+                # candidate.  The old form looked forward into the original
+                # list, so a candidate that was itself about to be dropped
+                # still shortened its predecessor's measurement -- raw
+                # [0, 5, 8] over 40 frames kept 8 and dropped 5, when 5 is the
+                # transition that actually starts a long enough segment.
+                seg_len = t - merged[-1]
                 if seg_len >= min_segment_length:
                     merged.append(t)
                 else:
-                    logger.debug(
-                        "Smart frame sampling: dropping short segment at frame %d (len=%d)",
-                        t, seg_len,
+                    # A dropped transition is a layout that never gets OCR'd:
+                    # its frames inherit the previous layout's boxes.  Loud,
+                    # and recorded, because the cost is missed PHI.
+                    logger.warning(
+                        "Smart frame sampling: dropping transition at frame %d "
+                        "(%d frames since the last kept transition, "
+                        "min_segment_length=%d). Frames %d-%d will be covered "
+                        "by frame %d's boxes.",
+                        t, seg_len, min_segment_length, t, t + seg_len - 1,
+                        merged[-1],
                     )
+                    if dropped_transitions is not None:
+                        dropped_transitions.append(
+                            {
+                                "frame": int(t),
+                                "frames_since_kept": int(seg_len),
+                                "covered_by_frame": int(merged[-1]),
+                            }
+                        )
             transitions = merged
 
         logger.debug(
