@@ -19,6 +19,7 @@ import pytest
 from pydicom.datadict import RepeatersDictionary, tag_for_keyword
 
 from deid_lab.recipe.parser import RecipeParser
+from deid_lab.recipe.tag_patterns import compile_tag_pattern
 from deid_lab.types import ActionType
 
 RECIPE_DIR = Path(__file__).parent.parent / "recipes"
@@ -85,10 +86,36 @@ class TestRecipeConformance:
         broken = []
         for removal in recipe.regex_removals:
             try:
-                re.compile(removal.pattern)
+                compile_tag_pattern(removal.pattern)
             except re.error as exc:
                 broken.append(f"{removal.pattern!r}: {exc}")
         assert not broken, f"{path.name}: malformed REMOVE pattern(s):\n  " + "\n  ".join(broken)
+
+    def test_no_remove_pattern_is_dead_under_full_matching(self, path):
+        """A pattern that cannot match an 8-character id removes nothing.
+
+        Matching is ``fullmatch`` (bug #10), so a pattern that was written
+        against the old prefix-anchored behaviour -- ``^200d`` naming a whole
+        group, say -- now silently protects nothing.  A committed recipe must
+        not contain one.  Probed rather than reasoned about: every pattern has
+        to match at least one id out of a broad sample.
+        """
+        recipe = RecipeParser().parse(str(path))
+        sample = [
+            f"{group:04x}{elem:04x}"
+            for group in (0x0008, 0x0009, 0x0010, 0x200d, 0x5000, 0x5002,
+                          0x6000, 0x6002, 0x7fe0)
+            for elem in (0x0000, 0x0010, 0x1001, 0x3000, 0x4000, 0x0100)
+        ]
+        dead = [
+            removal.pattern
+            for removal in recipe.regex_removals
+            if not any(compile_tag_pattern(removal.pattern).fullmatch(t) for t in sample)
+        ]
+        assert not dead, (
+            f"{path.name}: REMOVE pattern(s) match nothing under fullmatch -- "
+            f"rewrite as a gggg,eeee tag spec:\n  " + "\n  ".join(dead)
+        )
 
     def test_every_replace_uses_an_implemented_function(self, path):
         """Only ``func:set_year`` is implemented; any other value is a no-op.

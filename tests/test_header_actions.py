@@ -155,9 +155,26 @@ class TestReplaceSetYear:
         assert audit.tags_replaced["AcquisitionDateTime"] == "20230101"
         assert audit.tags_replaced["StudyDate"] == "19760101"
 
-    def test_unparseable_year_falls_back_to_year_zero(self):
+    def test_years_outside_the_modern_window_are_preserved(self):
+        """Bug #9 -- any four-digit year scrubs, not only 19xx and 20xx.
+
+        The matcher used to be ``(19|20)\\d{2}``, so a pre-1900 date found no
+        year and fell through to ``00000101``.  That is worse than not
+        scrubbing: it discards the real year while recording the tag as
+        successfully replaced, so the audit claims a scrub that lost data.
+        """
         recipe = recipe_with(set_year=["StudyDate"])
-        ds = make_dataset(dates={"StudyDate": "18991231"})  # 18xx: no match
+        ds = make_dataset(dates={"StudyDate": "18991231"})
+        processor = build_processor(recipe, enable_ocr=False)
+
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.tags_replaced["StudyDate"] == "18990101"
+
+    def test_year_zero_only_when_there_is_no_year_at_all(self):
+        """The fallback survives, but now only for values with no 4-digit run."""
+        recipe = recipe_with(set_year=["StudyDate"])
+        ds = make_dataset(dates={"StudyDate": "NOT A DATE"})
         processor = build_processor(recipe, enable_ocr=False)
 
         audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
@@ -226,11 +243,15 @@ class TestReplaceSetYear:
 
 
 class TestRegexRemove:
-    """REMOVE contains:<regex> deletes tags whose 8-hex-digit id matches.
+    """REMOVE contains:<pattern> deletes tags whose 8-hex-digit id matches.
 
     The id is built as ``f"{group:04x}{elem:04x}"`` -- lowercase, zero-padded,
-    no parentheses or comma -- and tested with ``re.match``.  The two patterns
-    used here are the ones shipped in ``recipes/example_recipe.dicom``:
+    no parentheses or comma -- and tested with ``re.fullmatch``.  A pattern is
+    either a ``gggg,eeee`` tag spec (``x`` = one hex wildcard) or a regex; see
+    :mod:`deid_lab.recipe.tag_patterns`.
+
+    The two regexes used here are the ones shipped in
+    ``recipes/example_recipe.dicom``:
 
         ^.{3}[13579].{4}$   odd group number, i.e. any private tag
         ^60.{2}[34]000$     overlay data / overlay comments
@@ -301,13 +322,14 @@ class TestRegexRemove:
         assert len(first.tags_removed) == 4
         assert second.tags_removed == [], "nothing left to remove on rerun"
 
-    def test_pattern_is_prefix_anchored_not_a_full_match(self):
-        """``re.match`` anchors at the start only -- there is no implicit ``$``.
+    def test_a_bare_group_id_now_matches_nothing(self):
+        """Bug #10 -- matching is full, so a bare ``6000`` no longer widens.
 
-        So a pattern written as a bare group id behaves as a range match: the
-        4-character ``6000`` removes every element in group 6000, not just one
-        tag.  Pinned because it is a footgun -- a pattern intended to name a
-        single tag silently widens to a whole group.
+        Under the old ``re.match`` this removed every element in group 6000,
+        because comparison stopped after four characters. A pattern meant to
+        name one tag silently took a whole group, and the run reported
+        success either way. Whole-group removal must now be asked for --
+        see the tag-spec test below.
         """
         recipe = recipe_with(remove=["6000"])
         processor = build_processor(recipe, enable_ocr=False)
@@ -316,7 +338,59 @@ class TestRegexRemove:
             dataset_bytes(self._dataset_with_removable_tags()), "unit.dcm"
         )
 
+        assert audit.success is True
+        assert audit.tags_removed == [], "a 4-char pattern cannot match an 8-char id"
+
+    def test_tag_spec_removes_exactly_one_tag(self):
+        recipe = recipe_with(remove=["6000,4000"])
+        processor = build_processor(recipe, enable_ocr=False)
+
+        audit, _ = processor.process_bytes(
+            dataset_bytes(self._dataset_with_removable_tags()), "unit.dcm"
+        )
+
+        assert audit.tags_removed == ["(6000,4000)"], "(6000,3000) survives"
+
+    def test_tag_spec_wildcard_removes_a_whole_group(self):
+        """``x`` is a single-hex wildcard, so ``6000,xxxx`` is the group."""
+        recipe = recipe_with(remove=["6000,xxxx"])
+        processor = build_processor(recipe, enable_ocr=False)
+
+        audit, _ = processor.process_bytes(
+            dataset_bytes(self._dataset_with_removable_tags()), "unit.dcm"
+        )
+
         assert set(audit.tags_removed) == {"(6000,4000)", "(6000,3000)"}
+
+    def test_tag_spec_is_case_insensitive(self):
+        """A recipe may be written upper-case; ids are matched lower-case.
+
+        Note the two spellings in play: matching builds the id with
+        ``{:04x}`` (lower), while the audit records ``str(tag)``, which
+        pydicom renders upper.  Both appear below deliberately -- the
+        earlier tests never surfaced it because their tag ids are all digits.
+        """
+        ds = self._dataset_with_removable_tags()
+        ds.add_new(0x200D0010, "LO", "vendor private block")
+        recipe = recipe_with(remove=["200D,XXXX"])
+        processor = build_processor(recipe, enable_ocr=False)
+
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.tags_removed == ["(200D,0010)"]
+
+    def test_anchored_regexes_are_unaffected(self):
+        """The three shipped ``^...$`` patterns already asked for a full match."""
+        recipe = recipe_with(remove=[self.PRIVATE_RE, self.OVERLAY_RE])
+        processor = build_processor(recipe, enable_ocr=False)
+
+        audit, _ = processor.process_bytes(
+            dataset_bytes(self._dataset_with_removable_tags()), "unit.dcm"
+        )
+
+        assert set(audit.tags_removed) == {
+            "(0009,0010)", "(0009,1001)", "(6000,4000)", "(6000,3000)",
+        }
 
     def test_invalid_regex_is_swallowed_and_processing_continues(self):
         """A malformed pattern is caught per-removal, logged, and skipped.

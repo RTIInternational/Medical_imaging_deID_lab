@@ -20,6 +20,7 @@ from deid_lab.types import (
     FileAuditLog,
     BoundingBoxRule,
 )
+from deid_lab.recipe.tag_patterns import compile_tag_pattern
 from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
 from deid_lab.redaction.tag_based_boxes import (
     load_rules_from_json as load_box_rules_from_json,
@@ -588,16 +589,17 @@ class DICOMProcessor:
             except Exception as e:
                 logger.warning(f"Error applying action to {action.tag_name}: {e}")
 
-        # Apply REMOVE (regex-based tag removal)
+        # Apply REMOVE (tag-spec or regex tag removal)
         for removal in self.recipe.regex_removals:
             try:
-                pattern = removal.pattern
-                # Remove tags matching regex
+                # Compiled once per removal, not once per tag, and applied
+                # with fullmatch -- see deid_lab.recipe.tag_patterns.
+                matcher = compile_tag_pattern(removal.pattern)
                 tags_to_remove = []
                 for tag in dcm.keys():
                     # Match against the bare hex form, e.g. '00500010'
                     tag_hex = f"{tag.group:04x}{tag.elem:04x}"
-                    if re.match(pattern, tag_hex):
+                    if matcher.fullmatch(tag_hex):
                         tags_to_remove.append(tag)
 
                 for tag in tags_to_remove:
@@ -1669,20 +1671,28 @@ class DICOMProcessor:
         
         Converts dates to January 1st of the original year to comply with
         DICOM VR DA format (YYYYMMDD) while maintaining year-level privacy.
-        
+
+        **Any** four-digit year is preserved, not only ``19xx`` and ``20xx``.
+        DICOM DA legitimately carries dates outside that window -- a birth
+        date of ``18991231`` scrubs to ``18990101``.  Restricting the match
+        to the modern window did not merely fail to scrub such a value, it
+        replaced it with ``00000101``, discarding the real year while
+        reporting the tag as successfully replaced.
+
         Args:
             value: Date value (string or any type)
-        
+
         Returns:
-            Date in YYYYMMDD format (first of year) or '00000101' if year cannot be extracted
+            Date in YYYYMMDD format (first of year), or '00000101' when the
+            value contains no four-digit run at all.
         """
         value_str = str(value)
-        # Try to extract year (first 4 digits that look like a year)
-        match = re.search(r"(19|20)\d{2}", value_str)
+        # First run of four digits: the year in YYYYMMDD, and also in the
+        # separated forms OCR and sidecars produce (e.g. '1976-06-16').
+        match = re.search(r"\d{4}", value_str)
         if match:
-            year = match.group(0)
-            return f"{year}0101"  # First of the year in YYYYMMDD format
-        return "00000101"  # Default to January 1, year 0000
+            return f"{match.group(0)}0101"  # First of the year, YYYYMMDD
+        return "00000101"  # No year found at all
 
     @staticmethod
     def _compute_file_hash(file_path: str) -> str:

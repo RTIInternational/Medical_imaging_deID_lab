@@ -1116,8 +1116,11 @@ BLANK ResultsComments
 # resolve it by keyword, so this action is a no-op.  It is already covered
 # by the REMOVE ^60.{2}[34]000$ pattern below.
 BLANK OverlayComments 
-BLANK DigitalSignaturesSequence  
-REMOVE contains:^200d
+BLANK DigitalSignaturesSequence
+# Every element of group 200d.  Was written '^200d', which only worked
+# because matching used to be prefix-anchored; under full matching the
+# whole-group intent is stated explicitly.
+REMOVE contains:200d,xxxx
 
 # Tags that require custom regex expressions
 # Curve Data"(50xx,xxxx)"
