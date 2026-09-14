@@ -1,23 +1,27 @@
-"""Characterisation: mark_pii_mode, the scan branch (Phase 0a).
+"""mark_pii_mode, the scan branch.
 
-Scan mode draws outlines around detected PII instead of filling it, and is the
-fourth and last of the ``_apply_pixel_redaction`` branches.
+Scan mode draws outlines around detected text instead of filling it, and is
+the fourth and last of the ``_apply_pixel_redaction`` branches.
 
-Two defects are pinned here, both grayscale-only, which is why they have never
-surfaced in production (echo data is RGB/YBR):
+Written in Phase 0a as characterisation. Three defects pinned here were fixed
+in Phase 2c, and those tests are now specifications of the fixed behaviour:
 
-  BUG #6  single-frame grayscale -> corrupt output.  ``draw_boxes_on_pii``
-          returns a 3-channel BGR image for a 2-D input, and the result is
-          written to PixelData without updating SamplesPerPixel or
-          PhotometricInterpretation.  8192 bytes become 24576; pydicom reads
-          the file back as three phantom frames.
+  BUG #6  single-frame grayscale produced a corrupt file. ``draw_boxes_on_pii``
+          converted a 2-D input to 3-channel BGR for OpenCV's benefit, and the
+          result was written to PixelData without updating SamplesPerPixel or
+          PhotometricInterpretation -- 8192 bytes became 24576 and pydicom
+          read the file back as three phantom frames.
 
-  BUG #7  multi-frame grayscale -> silent total failure.  Assigning the
-          (H,W,3) marked frame into the (H,W) slot raises, the blanket
-          ``except Exception`` swallows it, and the audit reports no PII at
-          all while claiming success.
+  BUG #7  multi-frame grayscale failed silently. Assigning the (H,W,3) marked
+          frame into the (H,W) slot raised, the blanket ``except Exception``
+          swallowed it, and the audit reported no PII at all while claiming
+          success.
 
-Both are marked XFAIL_AFTER_PHASE2 -- they are tripwires, not endorsements.
+  BUG #12 ``detect_all_text`` did not reach the drawing. Only PII was ever
+          outlined, so an all-text visual review was impossible.
+
+Both grayscale defects were invisible in production, where the data is
+RGB/YBR -- the conversion only triggered on a 2-D input.
 """
 from __future__ import annotations
 
@@ -25,8 +29,6 @@ import io
 
 import numpy as np
 import pydicom
-import pytest
-
 from conftest import StubOCR, StubPII, build_processor, dataset_bytes, make_dataset
 from deid_lab.redaction.ocr_pii import TextBox
 
@@ -182,17 +184,20 @@ class TestEarlyReturn:
 
 
 # ───────────────────────────────────────────────────────────────────────────
-class TestGrayscaleDefects:
-    """XFAIL_AFTER_PHASE2 -- pins bugs #6 and #7."""
+class TestGrayscaleScanning:
+    """Bugs #6 and #7 -- scan mode no longer changes the pixel format.
 
-    def test_single_frame_grayscale_corrupts_pixel_data(self):
-        """BUG #6: PixelData triples without updating the geometry tags.
+    Both defects had one cause: ``draw_boxes_on_pii`` converted a 2-D input
+    to 3-channel BGR so OpenCV could draw on it. The outline is now drawn by
+    array slicing in the source dtype, so nothing is converted.
+    """
 
-        ``draw_boxes_on_pii`` returns BGR for a 2-D input, the result is
-        written straight to PixelData, and SamplesPerPixel stays 1 with
-        PhotometricInterpretation still MONOCHROME2.  pydicom then reads the
-        file back as three phantom frames and warns about excess data.
-        The audit reports success.
+    def test_single_frame_grayscale_keeps_its_pixel_format(self):
+        """Bug #6: PixelData used to triple while the geometry tags stood still.
+
+        8192 bytes became 24576 with SamplesPerPixel still 1 and
+        PhotometricInterpretation still MONOCHROME2, so pydicom read the file
+        back as three phantom frames -- and the audit reported success.
         """
         processor = build_processor(
             ocr=StubOCR(), pii=StubPII(), mark_pii_mode=True,
@@ -202,26 +207,21 @@ class TestGrayscaleDefects:
 
         audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "u.dcm")
 
-        assert audit.success is True, "reported as successful"
+        assert audit.success is True
         result = read(out_bytes)
 
-        assert len(result.PixelData) == original_len * 3, "8192 -> 24576"
-        assert result.SamplesPerPixel == 1, "not updated to 3"
-        assert result.PhotometricInterpretation == "MONOCHROME2", "not updated"
+        assert len(result.PixelData) == original_len, "byte count unchanged"
+        assert result.SamplesPerPixel == 1
+        assert result.PhotometricInterpretation == "MONOCHROME2"
         assert result.Rows == 64 and result.Columns == 128
+        assert result.pixel_array.shape == (64, 128), "one frame, not three"
 
-        # The file is malformed: pydicom infers three frames from the byte count
-        with pytest.warns(UserWarning, match="sufficient to contain 3 frames"):
-            assert result.pixel_array.shape == (3, 64, 128)
+    def test_multi_frame_grayscale_reports_its_detections(self):
+        """Bug #7: assigning (H,W,3) into an (H,W) slot raised and was swallowed.
 
-    def test_multi_frame_grayscale_silently_finds_nothing(self):
-        """BUG #7: the broadcast error is swallowed; scan reports no PII.
-
-        ``final_array[fi] = marked_frame`` cannot fit (64,128,3) into
-        (64,128).  The blanket ``except Exception`` logs a warning and returns
-        False, so a scan over multi-frame grayscale reports zero detections
-        for every file while claiming success.  The only evidence is one log
-        line.
+        The blanket ``except Exception`` turned a shape error into "no PII
+        found", so scanning multi-frame grayscale reported zero detections for
+        every file while claiming success. The only evidence was one log line.
         """
         ocr = StubOCR()
         processor = build_processor(
@@ -232,14 +232,19 @@ class TestGrayscaleDefects:
 
         audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "u.dcm")
 
-        assert audit.success is True, "no error surfaces to the caller"
-        assert audit.errors == [], "nothing recorded in the audit"
-        assert ocr.call_count == 1, "OCR ran -- the failure is downstream"
-        assert audit.detected_pii == [], "the detection is thrown away"
-        assert np.array_equal(read(out_bytes).pixel_array, before)
+        assert audit.success is True
+        assert audit.errors == []
+        assert ocr.call_count == 1
+        assert len(audit.detected_pii) == 1, "the detection survives"
+        assert audit.detected_pii[0]["frame"] == 0
 
-    def test_multi_frame_grayscale_fails_on_every_frame_selection(self):
-        """The defect is independent of which frames are scanned."""
+        after = read(out_bytes).pixel_array
+        assert after.shape == before.shape == (6, 64, 128)
+        assert not np.array_equal(after, before), "frame 0 was marked"
+        assert np.array_equal(after[1:], before[1:]), "only the scanned frame"
+
+    def test_every_frame_selection_works_on_grayscale(self):
+        """The defect was independent of which frames were scanned; so is the fix."""
         for kwargs in (
             {"ocr_all_frames": True},
             {"smart_frame_sampling": True,
@@ -253,4 +258,65 @@ class TestGrayscaleDefects:
 
             audit, _ = processor.process_bytes(dataset_bytes(ds), "u.dcm")
 
-            assert audit.detected_pii == [], f"{kwargs}: still no detections"
+            assert audit.detected_pii, f"{kwargs}: detections reported"
+
+    def test_the_outline_is_white_in_the_arrays_own_dtype(self):
+        """Grayscale gets a white outline box, not a rescaled BGR image."""
+        processor = build_processor(
+            ocr=StubOCR(), pii=StubPII(), mark_pii_mode=True,
+        )
+        ds = make_dataset(frames=1, dtype=np.uint16, frame_fill=lambda i: 10)
+
+        _audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "u.dcm")
+
+        arr = read(out_bytes).pixel_array
+        assert arr.dtype == np.uint16
+        x, y, w, h = PII_BOX
+        assert arr[y, x] == 65535, "white at 16-bit, not 255"
+        assert arr[y + h // 2, x + w // 2] == 10, "interior untouched"
+
+    def test_monochrome1_outline_is_zero(self):
+        """White is 0 on MONOCHROME1 -- the same resolver as the fill path."""
+        processor = build_processor(
+            ocr=StubOCR(), pii=StubPII(), mark_pii_mode=True,
+        )
+        ds = make_dataset(frames=1, photometric="MONOCHROME1",
+                          frame_fill=lambda i: 200)
+
+        _audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "u.dcm")
+
+        arr = read(out_bytes).pixel_array
+        x, y, _w, _h = PII_BOX
+        assert arr[y, x] == 0
+
+
+class TestDetectAllTextDrawsBoxes:
+    """Bug #12 -- scan mode drew PII-only regardless of detect_all_text."""
+
+    def test_all_text_is_outlined_when_requested(self):
+        processor = build_processor(
+            ocr=StubOCR(boxes=clean()), pii=StubPII(),
+            mark_pii_mode=True, detect_all_text=True,
+        )
+        ds = make_dataset(frames=4, samples=3, frame_fill=lambda i: 10 + i)
+        before = ds.pixel_array.copy()
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "u.dcm")
+
+        assert audit.detected_pii == [], "none of it is PII"
+        assert len(audit.detected_text) == 1
+        assert not np.array_equal(read(out_bytes).pixel_array, before), (
+            "the non-PII box is outlined because detect_all_text is on"
+        )
+
+    def test_pii_only_when_not_requested(self):
+        """The default is unchanged: no PII, nothing drawn."""
+        processor = build_processor(
+            ocr=StubOCR(boxes=clean()), pii=StubPII(), mark_pii_mode=True,
+        )
+        ds = make_dataset(frames=4, samples=3, frame_fill=lambda i: 10 + i)
+        before = ds.pixel_array.copy()
+
+        _audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "u.dcm")
+
+        assert np.array_equal(read(out_bytes).pixel_array, before)

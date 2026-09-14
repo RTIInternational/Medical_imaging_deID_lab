@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import cv2
+
+from deid_lab.redaction.fill import image_fill_context, resolve_fill, resolve_rgb
+from deid_lab.types import FillColor
 import numpy as np
 
 logger = logging.getLogger(__name__)
@@ -729,68 +732,116 @@ class PixelRedactor:
         return image_copy
 
     @staticmethod
+    def _draw_outline(image: np.ndarray, x1, y1, x2, y2, value, thickness: int) -> None:
+        """Draw a rectangle outline in-place using array slicing.
+
+        Deliberately not ``cv2.rectangle``: slicing carries no depth
+        restrictions, so the same code works on uint8, uint16, int16 and
+        float without converting the array to something OpenCV prefers.
+        Converting is what corrupted grayscale output in the first place.
+        """
+        border = max(1, int(thickness))
+        # A thick border on a small box must not swallow it whole.
+        border = min(border, max(1, (y2 - y1) // 2), max(1, (x2 - x1) // 2))
+
+        image[y1:y1 + border, x1:x2] = value          # top
+        image[y2 - border:y2, x1:x2] = value          # bottom
+        image[y1:y2, x1:x1 + border] = value          # left
+        image[y1:y2, x2 - border:x2] = value          # right
+
+    @staticmethod
     def draw_boxes_on_pii(
         image: np.ndarray,
         text_boxes: List[TextBox],
         pii_detector: PIIDetector,
-        box_color: Tuple[int, int, int] = (0, 0, 255),
+        box_color: Optional[Tuple[int, int, int]] = None,
         thickness: int = 2,
+        detect_all_text: bool = False,
+        fill_context: Optional[dict] = None,
     ) -> Tuple[np.ndarray, List[TextBox]]:
-        """Draw boxes around detected PII instead of redacting.
-        
+        """Outline detected text instead of redacting it.
+
+        The returned array has the **same dtype, shape and channel count** as
+        *image*.  It previously did not: a 2-D input was converted to 3-channel
+        BGR and rescaled to uint8 for OpenCV's benefit, which produced two
+        distinct failures downstream (bugs #6 and #7).  On a single-frame
+        grayscale file the 3-channel result was written to PixelData while
+        SamplesPerPixel and PhotometricInterpretation stayed as they were,
+        tripling the byte count and leaving a file pydicom reads back as three
+        phantom frames.  On a multi-frame one, assigning ``(H, W, 3)`` into the
+        ``(H, W)`` frame slot raised, a blanket ``except`` swallowed it, and
+        the scan reported zero detections for every file while claiming
+        success.
+
         Args:
-            image: Input image array
-            text_boxes: List of detected text boxes
-            pii_detector: PII detector instance
-            box_color: RGB color for box (default: red)
-            thickness: Line thickness for box
-            
+            image: Input image array; neither dtype nor shape is changed.
+            text_boxes: Detected text boxes.
+            pii_detector: Used only for boxes not already classified.
+            box_color: RGB outline colour.  ``None`` (default) means white,
+                resolved for this image's photometric interpretation -- so it
+                is 0 on MONOCHROME1, where 0 *is* white.
+            thickness: Outline thickness in pixels.
+            detect_all_text: Draw every box rather than only the PII ones.
+                Bug #12: scan mode drew PII-only regardless of this setting,
+                so an all-text review was impossible.
+            fill_context: Output of
+                :func:`~deid_lab.redaction.fill.image_fill_context`.  Without
+                it the array alone is used, which assumes MONOCHROME2.
+
         Returns:
-            Tuple of (marked_image, detected_pii_boxes)
+            ``(marked_image, detected_pii_boxes)``.  The second element is
+            always the PII subset, whatever was drawn -- the audit's
+            ``detected_pii`` must not acquire non-PII entries just because
+            *detect_all_text* widened the drawing.
         """
-        # Convert to RGB if grayscale for visualization
-        if len(image.shape) == 2:
-            marked_image = cv2.cvtColor(
-                (image * 255 / image.max()).astype(np.uint8), cv2.COLOR_GRAY2BGR
-            )
-        else:
-            marked_image = image.copy()
-        
-        # Ensure it's uint8 for cv2.rectangle
-        if marked_image.dtype != np.uint8:
-            marked_image = (marked_image * 255 / marked_image.max()).astype(np.uint8)
-        
+        marked_image = image.copy()
+
+        context = dict(fill_context) if fill_context else image_fill_context(
+            None, marked_image
+        )
+        context["dtype"] = marked_image.dtype
+        outline = (
+            resolve_fill(FillColor.WHITE, **context)
+            if box_color is None
+            else resolve_rgb(box_color, **context)
+        )
+
         detected_pii: List[TextBox] = []
-        
+
         for box in text_boxes:
             pii_type = box.pii_type or PixelRedactor.detect_box_pii(box, pii_detector)
             if pii_type:
                 box.pii_type = pii_type
-                x1 = max(0, box.x)
-                y1 = max(0, box.y)
-                x2 = min(marked_image.shape[1], box.x + box.width)
-                y2 = min(marked_image.shape[0], box.y + box.height)
-                
-                # Draw rectangle around PII
-                cv2.rectangle(marked_image, (x1, y1), (x2, y2), box_color, thickness)
-                
-                # Draw label with PII type if space
-                label = f"{pii_type}"
+                detected_pii.append(box)
+            elif not detect_all_text:
+                continue
+
+            x1 = max(0, box.x)
+            y1 = max(0, box.y)
+            x2 = min(marked_image.shape[1], box.x + box.width)
+            y2 = min(marked_image.shape[0], box.y + box.height)
+            if x2 <= x1 or y2 <= y1:
+                continue
+
+            PixelRedactor._draw_outline(
+                marked_image, x1, y1, x2, y2, outline, thickness
+            )
+
+            if pii_type:
+                # The label is for human review; losing it must not lose the box.
                 try:
                     cv2.putText(
                         marked_image,
-                        label,
+                        str(pii_type),
                         (x1, max(y1 - 5, 15)),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.4,
-                        box_color,
+                        outline,
                         1,
                     )
                 except Exception:
                     pass  # Ignore text rendering errors
-                
-                detected_pii.append(box)
-        
+
         return marked_image, detected_pii
 
     @staticmethod

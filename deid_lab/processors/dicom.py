@@ -837,7 +837,11 @@ class DICOMProcessor:
                         PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
 
                         marked_frame, detected_pii = PixelRedactor.draw_boxes_on_pii(
-                            frame, text_boxes, self.pii_detector
+                            frame,
+                            text_boxes,
+                            self.pii_detector,
+                            detect_all_text=self.detect_all_text,
+                            fill_context=image_fill_context(dcm, frame),
                         )
                         if fi is not None:
                             final_array[fi] = marked_frame
