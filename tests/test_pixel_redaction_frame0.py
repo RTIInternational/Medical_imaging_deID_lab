@@ -18,6 +18,7 @@ import pydicom
 import pytest
 
 from conftest import StubOCR, StubPII, build_processor, dataset_bytes, make_dataset
+from deid_lab.types import FillColor
 
 PII_BOX = (4, 8, 40, 12)      # x, y, w, h
 CLEAN_BOX = (4, 40, 30, 10)
@@ -169,7 +170,13 @@ class TestMultiFrame:
 
 
 class TestFillValue:
-    """The fill is the maximum of the pixel dtype, not a fixed 255."""
+    """The fill is resolved per image, not taken from the dtype alone.
+
+    ``fill_color`` defaults to WHITE, which on MONOCHROME2 is dtype max --
+    the value the old dtype-only code produced, so default output is
+    unchanged.  What changes is everything the dtype does not describe:
+    MONOCHROME1's inverted scale, YBR's chroma, and BitsStored.
+    """
 
     @pytest.mark.parametrize(
         "dtype,expected",
@@ -187,13 +194,12 @@ class TestFillValue:
         for fi in range(4):
             assert np.all(region(arr[fi], PII_BOX) == expected)
 
-    def test_monochrome1_gets_the_same_numeric_fill(self):
-        """MONOCHROME1 is filled with dtype max too -- which renders BLACK.
+    def test_monochrome1_inverts_so_white_is_zero(self):
+        """Bug #11 -- MONOCHROME1 runs the other way: 0 is white, max is black.
 
-        The fill is chosen from the dtype alone; photometric interpretation is
-        not consulted.  Under MONOCHROME2 dtype-max is white, under
-        MONOCHROME1 the scale is inverted so the same value is black.  Pinned
-        because it is a real inconsistency, not a test artefact.
+        Filling it with dtype max, as the old code did, drew a *black* box
+        while the caller asked for white.  The request is the same as on
+        MONOCHROME2; only the number that satisfies it differs.
         """
         processor = build_processor(ocr=StubOCR(), pii=StubPII())
         ds = make_dataset(photometric="MONOCHROME1", frame_fill=lambda i: 10)
@@ -202,7 +208,40 @@ class TestFillValue:
 
         result = read(out_bytes)
         assert result.PhotometricInterpretation == "MONOCHROME1"
-        assert np.all(region(result.pixel_array, PII_BOX) == 255)
+        assert np.all(region(result.pixel_array, PII_BOX) == 0), "0 is white here"
+
+    def test_monochrome2_is_unchanged_by_the_resolver(self):
+        """The default path must produce exactly what it produced before."""
+        processor = build_processor(ocr=StubOCR(), pii=StubPII())
+        ds = make_dataset(photometric="MONOCHROME2", frame_fill=lambda i: 10)
+
+        _, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert np.all(region(read(out_bytes).pixel_array, PII_BOX) == 255)
+
+    def test_black_fill_is_selectable_and_inverts_too(self):
+        for photometric, expected in [("MONOCHROME2", 0), ("MONOCHROME1", 255)]:
+            processor = build_processor(
+                ocr=StubOCR(), pii=StubPII(), fill_color=FillColor.BLACK
+            )
+            ds = make_dataset(photometric=photometric, frame_fill=lambda i: 10)
+
+            _, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+            assert np.all(region(read(out_bytes).pixel_array, PII_BOX) == expected), (
+                f"{photometric}: black should be {expected}"
+            )
+
+    def test_bits_stored_bounds_the_fill(self):
+        """A 12-bit-stored image must not receive a 16-bit white."""
+        processor = build_processor(ocr=StubOCR(), pii=StubPII())
+        ds = make_dataset(dtype=np.uint16, frame_fill=lambda i: 10)
+        ds.BitsStored = 12
+        ds.HighBit = 11
+
+        _, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert np.all(region(read(out_bytes).pixel_array, PII_BOX) == 4095)
 
 
 class TestBoxGeometry:

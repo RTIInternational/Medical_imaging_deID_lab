@@ -40,12 +40,14 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
 from pydicom.dataset import Dataset
 
 from deid_lab.recipe.engine import RuleEngine
+from deid_lab.redaction.fill import image_fill_context, resolve_rgb
 from deid_lab.types import (
     BoundingBoxRule,
     BoxMode,
@@ -140,16 +142,22 @@ def evaluate_rules(
 def draw_boxes(
     image: np.ndarray,
     rules: list[BoundingBoxRule],
+    dcm: Optional[Dataset] = None,
 ) -> np.ndarray:
     """Draw bounding boxes defined by *rules* onto *image*.
 
     Parameters
     ----------
     image : np.ndarray
-        Pixel array (2-D grayscale or 3-D RGB/BGR).
+        Pixel array (2-D grayscale or 3-D RGB/YBR).
     rules : list[BoundingBoxRule]
         Rules whose boxes should be drawn.  Each rule carries its own
         ``mode``, ``color``, and ``thickness``.
+    dcm : Dataset, optional
+        The dataset the pixels came from.  Supplies PhotometricInterpretation
+        and BitsStored so a colour is written in the units this image
+        actually uses -- without it MONOCHROME2 is assumed, which renders a
+        MONOCHROME1 box inverted and a 12-bit-stored box over-bright.
 
     Returns
     -------
@@ -157,6 +165,7 @@ def draw_boxes(
         A **copy** of *image* with boxes drawn.
     """
     result = image.copy()
+    context = image_fill_context(dcm, result)
 
     for rule in rules:
         for box in rule.boxes:
@@ -166,9 +175,11 @@ def draw_boxes(
             y2 = min(result.shape[0], box.y + box.height)
 
             if rule.mode == BoxMode.FILLED:
-                _fill_rect(result, x1, y1, x2, y2, rule.color)
+                _fill_rect(result, x1, y1, x2, y2, rule.color, context)
             else:
-                _outline_rect(result, x1, y1, x2, y2, rule.color, rule.thickness)
+                _outline_rect(
+                    result, x1, y1, x2, y2, rule.color, rule.thickness, context
+                )
 
     return result
 
@@ -202,7 +213,7 @@ def evaluate_and_draw(
     if not matched:
         return image, []
 
-    modified = draw_boxes(image, matched)
+    modified = draw_boxes(image, matched, dcm)
 
     audit_entries: list[dict] = []
     for rule in matched:
@@ -238,18 +249,15 @@ def _fill_rect(
     x2: int,
     y2: int,
     color: tuple,
+    context: Optional[dict] = None,
 ) -> None:
-    """Fill a rectangular region in-place."""
+    """Fill a rectangular region in-place, in the image's own pixel space."""
+    value = _resolve(color, image, context)
     if len(image.shape) == 3:
-        # Multi-channel (RGB / BGR)
-        image[y1:y2, x1:x2, :] = color[:image.shape[2]]
+        # Multi-channel (RGB / YBR)
+        image[y1:y2, x1:x2, :] = value[:image.shape[2]]
     else:
-        # Grayscale — use the first channel value or luminance
-        if isinstance(color, (list, tuple)) and len(color) >= 3:
-            lum = int(0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2])
-        else:
-            lum = int(color) if not isinstance(color, (list, tuple)) else int(color[0])
-        image[y1:y2, x1:x2] = lum
+        image[y1:y2, x1:x2] = value
 
 
 def _outline_rect(
@@ -260,18 +268,26 @@ def _outline_rect(
     y2: int,
     color: tuple,
     thickness: int,
+    context: Optional[dict] = None,
 ) -> None:
     """Draw a rectangle outline using OpenCV."""
-    if len(image.shape) == 2:
-        # Grayscale — convert colour to luminance scalar
-        if isinstance(color, (list, tuple)) and len(color) >= 3:
-            draw_color = int(0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2])
-        else:
-            draw_color = int(color) if not isinstance(color, (list, tuple)) else int(color[0])
-    else:
-        draw_color = tuple(int(c) for c in color[:3])
-
+    value = _resolve(color, image, context)
+    draw_color = value if len(image.shape) == 2 else tuple(value[:3])
     cv2.rectangle(image, (x1, y1), (x2, y2), draw_color, thickness)
+
+
+def _resolve(color, image: np.ndarray, context: Optional[dict]):
+    """Map *color* into *image*'s pixel space.
+
+    *context* comes from :func:`~deid_lab.redaction.fill.image_fill_context`
+    and carries the photometric interpretation and BitsStored.  Without it
+    the array alone is used, which assumes MONOCHROME2 -- adequate for a
+    direct caller, but :func:`evaluate_and_draw` always has the dataset and
+    passes it.
+    """
+    resolved = image_fill_context(None, image) if context is None else dict(context)
+    resolved["dtype"] = image.dtype
+    return resolve_rgb(color, **resolved)
 
 
 def _parse_rule_entry(entry: dict) -> BoundingBoxRule:

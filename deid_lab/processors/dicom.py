@@ -19,8 +19,10 @@ from deid_lab.types import (
     ActionType,
     FileAuditLog,
     BoundingBoxRule,
+    FillColor,
 )
 from deid_lab.recipe.tag_patterns import compile_tag_pattern
+from deid_lab.redaction.fill import image_fill_context, resolve_fill
 from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
 from deid_lab.redaction.tag_based_boxes import (
     load_rules_from_json as load_box_rules_from_json,
@@ -113,12 +115,17 @@ class DICOMProcessor:
         ocr_enhanced_config: Optional[dict] = None,
         use_gliner: bool = True,
         use_builtin_patterns: bool = True,
+        fill_color: FillColor = FillColor.WHITE,
     ):
         """
         Initialize DICOM processor.
 
         Args:
             recipe: De-identification recipe
+            fill_color: Colour of the redaction box -- ``FillColor.WHITE``
+                (default, matching previous behaviour) or ``FillColor.BLACK``.
+                Resolved per image, so it renders correctly on MONOCHROME1,
+                MONOCHROME2, RGB and YBR, at any dtype and BitsStored.
             mark_pii_mode: If True, draw boxes around PII instead of redacting
             enable_ocr: Enable OCR-based pixel redaction
             use_gpu: Use GPU for OCR (not recommended for large batches)
@@ -183,6 +190,7 @@ class DICOMProcessor:
                 rely solely on ``custom_pii_patterns``.
         """
         self.recipe = recipe
+        self.fill_color = FillColor(fill_color)
         self.enable_ocr = enable_ocr
         self.mark_pii_mode = mark_pii_mode
         self.detect_all_text = detect_all_text
@@ -892,11 +900,13 @@ class DICOMProcessor:
                 # run OCR on every frame independently.
                 sample_frame = original_array[0] if multi_frame else original_array
 
-                # Pick a fill value that matches the original pixel dtype
-                if np.issubdtype(sample_frame.dtype, np.integer):
-                    fill_value = int(np.iinfo(sample_frame.dtype).max)
-                else:
-                    fill_value = 1.0
+                # Resolve the fill in this image's own pixel space.  dtype
+                # alone is not enough: MONOCHROME1 inverts the scale, YBR
+                # white is (max, mid, mid) rather than all-channels-max, and
+                # BitsStored may be narrower than the container.
+                fill_value = resolve_fill(
+                    self.fill_color, **image_fill_context(dcm, sample_frame)
+                )
 
                 if self.ocr_all_frames and multi_frame:
                     # --- Per-frame OCR redaction ---
