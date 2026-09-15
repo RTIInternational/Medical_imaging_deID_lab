@@ -117,6 +117,32 @@ class TestRecipeConformance:
             f"rewrite as a gggg,eeee tag spec:\n  " + "\n  ".join(dead)
         )
 
+    def test_every_filter_marker_names_a_valid_list(self, path):
+        """A malformed ``%filter`` marker silently drops its section's rules.
+
+        The parser warns and skips rather than raising, so the header actions
+        in the same file still apply -- which means a typo'd list name would
+        otherwise cost a whole section of rules with nothing failing.
+        """
+        from deid_lab.types import FilterType
+
+        valid = {f.value for f in FilterType}
+        bad = []
+        for lineno, line in enumerate(
+            path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            stripped = line.strip()
+            if not stripped.startswith("%filter"):
+                continue
+            parts = stripped.split()
+            if len(parts) < 2 or parts[1].lower() not in valid:
+                bad.append(f"line {lineno}: {stripped!r}")
+
+        assert not bad, (
+            f"{path.name}: %filter marker(s) naming no valid list "
+            f"({', '.join(sorted(valid))}):\n  " + "\n  ".join(bad)
+        )
+
     def test_every_replace_uses_an_implemented_function(self, path):
         """Only ``func:set_year`` is implemented; any other value is a no-op.
 

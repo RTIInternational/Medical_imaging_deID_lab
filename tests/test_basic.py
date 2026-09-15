@@ -2,7 +2,7 @@
 import pytest
 from pathlib import Path
 from deid_lab.recipe.parser import RecipeParser
-from deid_lab.types import FilterType, ActionType
+from deid_lab.types import FilterType
 
 
 def test_recipe_parser():
@@ -20,9 +20,15 @@ def test_recipe_parser():
     assert len(recipe.rules) > 0
     assert len(recipe.header_actions) > 0
     
-    # Check filter types
+    # Check filter types.  The `or` this assertion used to use passed whether
+    # or not bug #14 was present -- every rule coming out blacklist satisfied
+    # it.  The example recipe declares all three lists, so require all three.
     filter_types = {r.filter_type for r in recipe.rules}
-    assert FilterType.WHITELIST in filter_types or FilterType.BLACKLIST in filter_types
+    assert filter_types == {
+        FilterType.WHITELIST,
+        FilterType.GRAYLIST,
+        FilterType.BLACKLIST,
+    }, f"expected all three lists to be represented, got {filter_types}"
 
 
 def test_types_import():

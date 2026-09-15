@@ -22,10 +22,13 @@ logger = logging.getLogger(__name__)
 
 
 class RecipeParser:
-    """Parser for pydicom de-identification recipe format."""
+    """Parser for pydicom de-identification recipe format.
 
-    def __init__(self):
-        self.current_filter_type: Optional[FilterType] = None
+    Stateless across sections: everything a section needs is passed to the
+    method that parses it.  The parser used to hold ``current_filter_type``
+    between calls, which is what let one section's list type leak into
+    another's rules.
+    """
 
     def parse(self, recipe_path: str) -> Recipe:
         """Parse a recipe file and return a Recipe object."""
@@ -37,9 +40,9 @@ class RecipeParser:
         # Split into sections
         sections = self._split_sections(content)
 
-        for section_type, lines in sections:
+        for section_type, filter_type, lines in sections:
             if section_type == "filter":
-                self._parse_filter_section(lines, recipe)
+                self._parse_filter_section(lines, recipe, filter_type)
             elif section_type == "header":
                 self._parse_header_section(lines, recipe)
 
@@ -55,42 +58,98 @@ class RecipeParser:
 
         return recipe
 
-    def _split_sections(self, content: str) -> List[Tuple[str, List[str]]]:
-        """Split content into filter and header sections."""
-        sections = []
-        current_section = None
-        current_lines = []
+    def _split_sections(
+        self, content: str
+    ) -> List[Tuple[str, Optional[FilterType], List[str]]]:
+        """Split content into filter and header sections.
+
+        Each section carries its own filter type.  It used to be stored on the
+        parser instead, as ``self.current_filter_type``, and assigned here
+        while scanning the whole file -- but the sections are not *parsed*
+        until this method has returned, so by then the attribute held whatever
+        the last ``%filter`` line said and every rule in the file inherited
+        it.  Both shipped recipes declare whitelist, graylist and blacklist;
+        every rule in them came out blacklist.
+        """
+        sections: List[Tuple[str, Optional[FilterType], List[str]]] = []
+        current_section: Optional[str] = None
+        current_filter: Optional[FilterType] = None
+        current_lines: List[str] = []
+
+        def flush():
+            if current_section and current_lines:
+                sections.append((current_section, current_filter, list(current_lines)))
 
         for line in content.split("\n"):
             stripped = line.strip()
 
             # Check for section markers
             if stripped.startswith("%filter"):
-                if current_section and current_lines:
-                    sections.append((current_section, current_lines))
+                flush()
                 current_section = "filter"
+                current_filter = self._parse_filter_type(stripped)
                 current_lines = []
-                # Extract filter type from the line
-                parts = stripped.split()
-                if len(parts) > 1:
-                    filter_type = parts[1].lower()
-                    self.current_filter_type = FilterType[filter_type.upper()]
             elif stripped.startswith("%header"):
-                if current_section and current_lines:
-                    sections.append((current_section, current_lines))
+                flush()
                 current_section = "header"
+                current_filter = None
                 current_lines = []
             elif stripped and not stripped.startswith("#"):
                 # Skip comments and empty lines
                 current_lines.append(line)
 
-        if current_section and current_lines:
-            sections.append((current_section, current_lines))
-
+        flush()
         return sections
 
-    def _parse_filter_section(self, lines: List[str], recipe: Recipe):
-        """Parse a filter section (whitelist/graylist/blacklist)."""
+    @staticmethod
+    def _parse_filter_type(marker_line: str) -> Optional[FilterType]:
+        """Read the list name off a ``%filter <name>`` line.
+
+        Returns ``None`` when the name is missing or unrecognised, which makes
+        the section's rules skip rather than silently adopt a neighbouring
+        section's type.  Warned about rather than raised: the header actions
+        in the same file are what actually de-identify today, and one typo in
+        a filter name should not stop them being applied.
+        """
+        parts = marker_line.split()
+        if len(parts) < 2 or parts[1].startswith("#"):
+            logger.warning(
+                "Recipe: '%s' names no list. A filter section must be "
+                "'%%filter whitelist', 'graylist' or 'blacklist'; the rules in "
+                "this section will be ignored.",
+                marker_line.strip(),
+            )
+            return None
+
+        name = parts[1].lower()
+        try:
+            return FilterType(name)
+        except ValueError:
+            logger.warning(
+                "Recipe: unknown filter list '%s' in '%s'. Expected one of "
+                "%s; the rules in this section will be ignored.",
+                parts[1],
+                marker_line.strip(),
+                ", ".join(f.value for f in FilterType),
+            )
+            return None
+
+    def _parse_filter_section(
+        self,
+        lines: List[str],
+        recipe: Recipe,
+        filter_type: Optional[FilterType],
+    ):
+        """Parse a filter section (whitelist/graylist/blacklist).
+
+        *filter_type* comes from this section's own ``%filter`` marker.  When
+        it is ``None`` the marker was missing or unrecognised, and the
+        section's rules are skipped -- adopting a neighbouring section's type
+        instead is what bug #14 did.
+        """
+        if filter_type is None:
+            return
+
         current_label = None
         predicates = []
         pixel_coordinates = []
@@ -104,10 +163,10 @@ class RecipeParser:
 
             if stripped.startswith("LABEL"):
                 # Save previous rule if any
-                if current_label and self.current_filter_type:
+                if current_label:
                     rule = Rule(
                         label=current_label,
-                        filter_type=self.current_filter_type,
+                        filter_type=filter_type,
                         predicates=predicates,
                         pixel_redaction=pixel_coordinates,
                         fill_color=fill_color,
@@ -159,10 +218,10 @@ class RecipeParser:
                     pixel_coordinates.append(coords)
 
         # Save final rule
-        if current_label and self.current_filter_type:
+        if current_label:
             rule = Rule(
                 label=current_label,
-                filter_type=self.current_filter_type,
+                filter_type=filter_type,
                 predicates=predicates,
                 pixel_redaction=pixel_coordinates,
                 fill_color=fill_color,
