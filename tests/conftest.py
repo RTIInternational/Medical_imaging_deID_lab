@@ -116,7 +116,7 @@ def make_dataset(
 
 def write_dataset(ds: FileDataset, path) -> str:
     """Persist a dataset to *path* and return the path as a string."""
-    ds.save_as(str(path), write_like_original=False)
+    ds.save_as(str(path), enforce_file_format=True)
     return str(path)
 
 
@@ -125,7 +125,7 @@ def dataset_bytes(ds: FileDataset) -> bytes:
     import io
 
     buf = io.BytesIO()
-    ds.save_as(buf, write_like_original=False)
+    ds.save_as(buf, enforce_file_format=True)
     return buf.getvalue()
 
 

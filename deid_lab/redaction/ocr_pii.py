@@ -234,7 +234,7 @@ class OCREngine:
             raise
 
         if self.enhanced_small_text:
-            logger.warning(
+            logger.info(
                 "OCREngine: enhanced small-text mode ON "
                 "(det %.1fx invert=%s drop=%s, variants: %s)",
                 self.det_upscale, self.det_invert,
@@ -515,13 +515,13 @@ class PIIDetector:
             self._load_custom_patterns_file(custom_patterns_path)
 
         if not self.use_builtin_patterns:
-            logger.warning(
+            logger.info(
                 "PIIDetector: built-in regex patterns DISABLED "
                 "(ZIP/MRN/PHONE/SSN/EMAIL/DATE_OF_BIRTH/PATIENT_ID)"
             )
 
         if not use_gliner:
-            logger.warning(
+            logger.info(
                 "PIIDetector: GLiNER DISABLED by configuration; model not loaded"
             )
             if not self.custom_pii_patterns and not self.use_builtin_patterns:
@@ -534,17 +534,17 @@ class PIIDetector:
 
         self._configure_windows_torch_dll_paths()
 
-        logger.warning("GLiNER env: executable=%s", sys.executable)
-        logger.warning("GLiNER env: cwd=%s", os.getcwd())
-        logger.warning("GLiNER env: PYTHONHOME=%s", os.environ.get("PYTHONHOME"))
-        logger.warning("GLiNER env: CONDA_PREFIX=%s", os.environ.get("CONDA_PREFIX"))
+        logger.debug("GLiNER env: executable=%s", sys.executable)
+        logger.debug("GLiNER env: cwd=%s", os.getcwd())
+        logger.debug("GLiNER env: PYTHONHOME=%s", os.environ.get("PYTHONHOME"))
+        logger.debug("GLiNER env: CONDA_PREFIX=%s", os.environ.get("CONDA_PREFIX"))
         path_value = os.environ.get("PATH", "")
-        logger.warning("GLiNER env: PATH(head)=%s", path_value[:600])
+        logger.debug("GLiNER env: PATH(head)=%s", path_value[:600])
 
         try:
             import torch
 
-            logger.warning("GLiNER preflight: torch import OK (%s)", torch.__version__)
+            logger.debug("GLiNER preflight: torch import OK (%s)", torch.__version__)
         except Exception as e:
             logger.warning(
                 "GLiNER preflight: torch import failed (%s): %s",
@@ -555,19 +555,19 @@ class PIIDetector:
         try:
             from gliner import GLiNER
 
-            logger.warning("GLiNER import OK. Loading model: %s", model_name)
+            logger.info("GLiNER import OK. Loading model: %s", model_name)
             self.model = GLiNER.from_pretrained(model_name)
             self.use_gliner = True
-            logger.warning("GLiNER initialized successfully: %s", model_name)
+            logger.info("GLiNER initialized successfully: %s", model_name)
         except Exception as e:
             logger.warning(
                 "GLiNER initialization failed (%s): %s",
                 type(e).__name__,
                 e,
             )
-            logger.warning("Python: %s", sys.version)
-            logger.warning("CWD: %s", os.getcwd())
-            logger.warning("Traceback:\n%s", traceback.format_exc())
+            logger.debug("Python: %s", sys.version)
+            logger.debug("CWD: %s", os.getcwd())
+            logger.debug("Traceback:\n%s", traceback.format_exc())
 
     def _add_custom_patterns(self, patterns: Dict[str, str]) -> None:
         """Validate and add custom regex patterns."""
@@ -591,7 +591,7 @@ class PIIDetector:
                 )
 
         if self.custom_pii_patterns:
-            logger.warning(
+            logger.info(
                 "Loaded %d custom PII regex patterns",
                 len(self.custom_pii_patterns),
             )
@@ -617,7 +617,7 @@ class PIIDetector:
                 return
 
             self._add_custom_patterns(data)
-            logger.warning("Custom PII regex pattern file loaded: %s", custom_patterns_path)
+            logger.info("Custom PII regex pattern file loaded: %s", custom_patterns_path)
         except Exception as error:
             logger.warning(
                 "Failed to load custom PII regex pattern file %s: %s",

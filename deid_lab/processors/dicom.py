@@ -248,32 +248,32 @@ class DICOMProcessor:
             self.bounding_box_rules = []
 
         if self.bounding_box_rules:
-            logger.warning(
+            logger.info(
                 "✓ Loaded %d tag-based bounding-box rule(s)",
                 len(self.bounding_box_rules),
             )
 
         if enable_ocr:
-            logger.warning("✓ Initializing PII detector...")
+            logger.info("✓ Initializing PII detector...")
             self.pii_detector = PIIDetector(
                 custom_patterns_path=custom_pii_patterns,
                 use_gliner=use_gliner,
                 use_builtin_patterns=use_builtin_patterns,
             )
-            logger.warning(
+            logger.info(
                 "✓ PII detector initialized (GLiNER: %s, built-in patterns: %s, "
                 "custom patterns: %d)",
                 self.pii_detector.use_gliner,
                 self.pii_detector.use_builtin_patterns,
                 len(self.pii_detector.custom_pii_patterns),
             )
-            logger.warning("✓ Initializing OCR engine...")
+            logger.info("✓ Initializing OCR engine...")
             self.ocr_engine = OCREngine(
                 use_gpu=use_gpu,
                 enhanced_small_text=enhanced_small_text,
                 enhanced_config=ocr_enhanced_config,
             )
-            logger.warning(
+            logger.info(
                 "✓ OCR engine initialized (enhanced path active: %s)",
                 self.ocr_engine.enhanced_small_text,
             )
@@ -344,7 +344,7 @@ class DICOMProcessor:
                     if patient_id:
                         self.lookup_table_dict[patient_id] = lookup_id
 
-            logger.warning(f"✓ Loaded {len(self.lookup_table_dict)} entries from lookup table")
+            logger.info(f"✓ Loaded {len(self.lookup_table_dict)} entries from lookup table")
 
         except Exception as e:
             logger.error(f"Error loading lookup table {lookup_table_path}: {e}")
@@ -468,7 +468,7 @@ class DICOMProcessor:
                 self._apply_compression(dcm)
 
             # Save de-identified DICOM
-            dcm.save_as(output_path, write_like_original=False)
+            dcm.save_as(output_path, enforce_file_format=True)
             audit.output_hash = self._compute_file_hash(output_path)
             audit.success = True
 
@@ -555,7 +555,7 @@ class DICOMProcessor:
 
             # Serialise processed DICOM to bytes
             buf = io.BytesIO()
-            dcm.save_as(buf, write_like_original=False)
+            dcm.save_as(buf, enforce_file_format=True)
             output_bytes = buf.getvalue()
 
             # Optionally persist to disk as well
@@ -614,7 +614,7 @@ class DICOMProcessor:
                             audit.tags_replaced['PatientID'] = lookup_id
                             audit.tags_replaced['PatientName'] = lookup_id
                             
-                            logger.warning(
+                            logger.info(
                                 f"Fuzzy lookup: PatientID '{current_patient_id_str}' "
                                 f"partially matched key '{matched_key}' -> '{lookup_id}'"
                             )
@@ -826,7 +826,11 @@ class DICOMProcessor:
         if not self.ocr_engine or not self.pii_detector:
             return False
 
-        debug_ocr = os.path.basename(input_path).lower() == "0_original.dcm"
+        # OCR detail is DEBUG-level, so let the log level decide whether it
+        # is emitted.  This used to be gated on the input being named
+        # "0_original.dcm" -- leftover scaffolding that made the detail
+        # unreachable for every real file.
+        debug_ocr = logger.isEnabledFor(logging.DEBUG)
 
         try:
             # Extract pixel data
@@ -886,7 +890,7 @@ class DICOMProcessor:
                         if patient_tokens:
                             self._apply_patient_tag_matching(text_boxes, patient_tokens)
                         if debug_ocr:
-                            logger.warning(
+                            logger.debug(
                                 "OCR debug for %s frame %d: %d text boxes detected",
                                 input_path, frame_idx, len(text_boxes),
                             )
@@ -939,7 +943,7 @@ class DICOMProcessor:
 
                         if debug_ocr:
                             for box in detected_pii:
-                                logger.warning(
+                                logger.debug(
                                     "OCR box: text='%s' frame=%d x=%d y=%d w=%d h=%d pii=%s",
                                     box.text, frame_idx,
                                     box.x, box.y, box.width, box.height,
@@ -990,7 +994,7 @@ class DICOMProcessor:
                         if patient_tokens:
                             self._apply_patient_tag_matching(text_boxes, patient_tokens)
                         if debug_ocr:
-                            logger.warning(
+                            logger.debug(
                                 "OCR debug for %s frame %d: %d text boxes detected",
                                 input_path, fi, len(text_boxes),
                             )
@@ -1075,7 +1079,7 @@ class DICOMProcessor:
                         if patient_tokens:
                             self._apply_patient_tag_matching(text_boxes, patient_tokens)
                         if debug_ocr:
-                            logger.warning(
+                            logger.debug(
                                 "OCR debug for %s frame %d: %d text boxes detected",
                                 input_path, rep_frame, len(text_boxes),
                             )
@@ -1141,7 +1145,7 @@ class DICOMProcessor:
                     if patient_tokens:
                         self._apply_patient_tag_matching(text_boxes, patient_tokens)
                     if debug_ocr:
-                        logger.warning(
+                        logger.debug(
                             "OCR debug for %s: %d text boxes detected",
                             input_path,
                             len(text_boxes),
@@ -1157,7 +1161,7 @@ class DICOMProcessor:
 
                     if debug_ocr:
                         for box in text_boxes:
-                            logger.warning(
+                            logger.debug(
                                 "OCR box: text='%s' x=%d y=%d w=%d h=%d pii=%s",
                                 box.text,
                                 box.x,
@@ -1166,7 +1170,7 @@ class DICOMProcessor:
                                 box.height,
                                 box.pii_type,
                             )
-                        logger.warning(
+                        logger.debug(
                             "OCR debug for %s: %d boxes redacted",
                             input_path,
                             len(redacted_boxes),
@@ -1592,7 +1596,7 @@ class DICOMProcessor:
                 pixel_array = DICOMProcessor._safe_pixel_array(dcm)
                 dcm.PixelData = pixel_array.tobytes()
                 dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
-                logger.debug(f"Pixel data decompressed successfully")
+                logger.debug("Pixel data decompressed successfully")
             except Exception as e:
                 logger.warning(f"Failed to decompress pixel data: {e}. Leaving as-is.")
         else:

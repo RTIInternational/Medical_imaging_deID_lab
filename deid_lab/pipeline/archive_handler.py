@@ -238,12 +238,12 @@ class ArchiveHandler:
             ArchiveHandler.extract_archive(archive_path, temp_extract_dir)
             
             # Step 2: Process files through callback
-            logger.info(f"Processing archive contents")
+            logger.info("Processing archive contents")
             processor_callback(temp_extract_dir, temp_process_dir)
             
             # Step 3: Handle path ID replacement if enabled
             if replace_path_ids and lookup_table_dict:
-                logger.info(f"Replacing path IDs in processed files")
+                logger.info("Replacing path IDs in processed files")
                 temp_process_dir = ArchiveHandler._replace_ids_in_directory(
                     temp_process_dir,
                     lookup_table_dict
@@ -262,7 +262,7 @@ class ArchiveHandler:
                 )
             else:
                 # Copy uncompressed results
-                logger.info(f"Copying uncompressed results")
+                logger.info("Copying uncompressed results")
                 if os.path.exists(output_path):
                     shutil.rmtree(output_path)
                 shutil.copytree(temp_process_dir, output_path)

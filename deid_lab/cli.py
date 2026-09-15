@@ -13,7 +13,6 @@ import os
 import sys
 import tempfile
 import time
-import warnings
 from datetime import datetime
 from typing import List, Optional, Tuple
 
@@ -21,6 +20,7 @@ import click
 from tqdm import tqdm
 
 from deid_lab import __version__
+from deid_lab.logging_config import configure_logging
 from deid_lab.pipeline.batch import BatchPipeline
 from deid_lab.pipeline.archive_handler import ArchiveHandler
 from deid_lab.audit.logger import ReportGenerator
@@ -215,36 +215,25 @@ def _apply_filters_and_selection(
 # ────────────────────────────────────────────────────────────
 # Helpers — structured logging
 # ────────────────────────────────────────────────────────────
-def _setup_structured_logging(log_dir: str, mode: str):
-    """Create per-run log files and configure the deid_lab logger."""
+def _setup_structured_logging(log_dir: str, mode: str, verbosity: int = 0):
+    """Create per-run log files and configure the deid_lab logger.
+
+    Delegates to :func:`deid_lab.logging_config.configure_logging`, which owns
+    handler setup and third-party quieting alike -- this used to build a
+    handler by hand and call a separate ``_silence_library_loggers`` that knew
+    the names of four dependencies.
+    """
     os.makedirs(log_dir, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     debug_path = os.path.join(log_dir, f"{mode}_{ts}_debug.log")
     errors_path = os.path.join(log_dir, f"{mode}_{ts}_errors.jsonl")
 
-    # File handler for deid_lab logger
-    deid_logger = logging.getLogger("deid_lab")
-    deid_logger.setLevel(logging.DEBUG)
-    fh = logging.FileHandler(debug_path, encoding="utf-8")
-    fh.setLevel(logging.DEBUG)
-    fh.setFormatter(
-        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    deid_logger = configure_logging(verbosity=verbosity, log_file=debug_path)
+    file_handler = next(
+        (h for h in deid_logger.handlers if isinstance(h, logging.FileHandler)), None
     )
-    deid_logger.addHandler(fh)
 
-    return debug_path, errors_path, fh
-
-
-def _silence_library_loggers():
-    """Suppress noisy library output on the console."""
-    warnings.filterwarnings("ignore", message=".*write_like_original.*")
-    for name in ("ppocr", "paddle", "paddleocr"):
-        lg = logging.getLogger(name)
-        lg.setLevel(logging.WARNING)
-        lg.propagate = False
-    logging.getLogger("pydicom").setLevel(logging.ERROR)
-    logging.getLogger("pydicom").propagate = False
-    logging.getLogger("deid_lab").propagate = False
+    return debug_path, errors_path, file_handler
 
 
 # ────────────────────────────────────────────────────────────
@@ -413,8 +402,10 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         debug_path, errors_path, file_handler = _setup_structured_logging(log_dir, mode)
         error_tracker = _ErrorTracker(errors_path)
         click.echo(f"Logs → {debug_path}")
-
-    _silence_library_loggers()
+    else:
+        # No log directory: still take ownership of levels and third-party
+        # noise, just without a file handler.
+        configure_logging()
 
     # ── Build pipeline ──────────────────────────────────────
     is_s3 = input_path.startswith("s3://")

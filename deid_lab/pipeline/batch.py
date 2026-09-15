@@ -229,7 +229,7 @@ class BatchPipeline:
                     if patient_id:
                         self.lookup_table_dict[patient_id] = lookup_id
 
-            logger.warning(
+            logger.info(
                 f"✓ Loaded {len(self.lookup_table_dict)} entries from lookup table for path replacement"
             )
 
