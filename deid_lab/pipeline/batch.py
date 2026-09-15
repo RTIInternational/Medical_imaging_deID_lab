@@ -16,7 +16,7 @@ from pathlib import Path
 from tqdm import tqdm
 
 from deid_lab.recipe.parser import RecipeParser
-from deid_lab.types import JobMetadata, FileAuditLog
+from deid_lab.types import FillColor, JobMetadata, FileAuditLog
 from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.processors.nifti import NIfTIProcessor
 from deid_lab.audit.logger import AuditLogger, ReportGenerator
@@ -70,6 +70,7 @@ class BatchPipeline:
         ocr_enhanced_config: Optional[dict] = None,
         use_gliner: bool = True,
         use_builtin_patterns: bool = True,
+        fill_color: FillColor = FillColor.WHITE,
     ):
         """
         Initialize batch pipeline.
@@ -99,6 +100,10 @@ class BatchPipeline:
                 purely regex-driven run and skips the model load entirely.
             use_builtin_patterns: Use the built-in regex set. False relies
                 solely on custom_pii_patterns.
+            fill_color: Redaction box colour -- FillColor.WHITE (default,
+                matching previous behaviour) or FillColor.BLACK. Resolved per
+                image, so it renders correctly on MONOCHROME1, MONOCHROME2,
+                RGB and YBR at any dtype and BitsStored.
             detect_all_text: If True, record ALL OCR-detected text (not just PII)
                 in audit logs and CSV exports.  Works in both scan and redact modes.
             fuzzy_lookup: If True, enable partial/substring matching when
@@ -157,6 +162,7 @@ class BatchPipeline:
             ocr_enhanced_config=ocr_enhanced_config,
             use_gliner=use_gliner,
             use_builtin_patterns=use_builtin_patterns,
+            fill_color=fill_color,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         

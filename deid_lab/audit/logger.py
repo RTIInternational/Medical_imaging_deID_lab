@@ -71,6 +71,7 @@ class AuditLogger:
             "tag_based_boxes_drawn": audit.tag_based_boxes_drawn,
             "detected_pii": audit.detected_pii,
             "detected_text": audit.detected_text,
+            "transitions_dropped": audit.transitions_dropped,
             "processing_time_sec": audit.processing_time_sec,
             "errors": audit.errors,
             "success": audit.success,
@@ -141,6 +142,10 @@ class ReportGenerator:
                     "tags_replaced_count",
                     "tags_removed_count",
                     "pixel_regions_redacted_count",
+                    # Non-zero means smart sampling discarded a layout
+                    # transition, so some frames were never OCR'd and carry an
+                    # earlier layout's boxes.  A coverage gap, not a statistic.
+                    "transitions_dropped_count",
                     "errors",
                 ]
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -156,6 +161,7 @@ class ReportGenerator:
                         "tags_replaced_count": len(row.get("tags_replaced", {})),
                         "tags_removed_count": len(row.get("tags_removed", [])),
                         "pixel_regions_redacted_count": len(row.get("pixel_regions_redacted", [])),
+                        "transitions_dropped_count": len(row.get("transitions_dropped", [])),
                         "errors": "; ".join(row.get("errors", [])),
                     })
 
@@ -178,6 +184,8 @@ class ReportGenerator:
             "total_tags_replaced": 0,
             "total_tags_removed": 0,
             "total_pixel_regions_redacted": 0,
+            "total_transitions_dropped": 0,
+            "files_with_transitions_dropped": 0,
             "file_types": {},
         }
 
@@ -207,6 +215,11 @@ class ReportGenerator:
                         summary["total_pixel_regions_redacted"] += len(
                             data.get("pixel_regions_redacted", [])
                         )
+
+                        dropped = data.get("transitions_dropped", [])
+                        if dropped:
+                            summary["total_transitions_dropped"] += len(dropped)
+                            summary["files_with_transitions_dropped"] += 1
 
                         file_type = data.get("file_type", "unknown")
                         summary["file_types"][file_type] = (
