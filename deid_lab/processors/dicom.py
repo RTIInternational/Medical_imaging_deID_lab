@@ -374,9 +374,39 @@ class DICOMProcessor:
                     best_id = lookup_id
         return best_key, best_id
 
+    @staticmethod
+    def _warn_if_not_dicom(header: bytes, label: str) -> None:
+        """Warn when the DICM prefix is absent, without refusing the file.
+
+        Extension-less, preamble-less DICOM is common in this data, so the
+        check is advisory rather than a rejection.
+
+        It is also not a predictor of success, and callers must not treat it
+        as one: a file whose prefix is *corrupted* rather than absent warns
+        here and then fails at write time, because ``force=True`` reads the
+        128-byte preamble region as dataset content and yields Command Set
+        elements ``(0000,eeee)`` that ``dcmwrite`` refuses.  The warning flags
+        suspicion, not outcome.
+        """
+        if not has_dicom_magic(header):
+            logger.warning(
+                "File %s does not have DICM magic bytes at offset 128 — "
+                "it may not be a valid DICOM file",
+                label,
+            )
+
     def process_file(self, input_path: str, output_path: str) -> FileAuditLog:
         """
         De-identify a DICOM file.
+
+        Accepts preamble-less DICOM, matching :meth:`process_bytes`.  The two
+        entry points used to disagree: this one read without ``force=True``,
+        so pydicom raised ``InvalidDicomError`` on a file with no 128-byte
+        preamble and the same content passed through ``process_bytes``
+        without complaint.  Since such files are common here, and are
+        discovered by content rather than by name, the strict reading meant
+        real DICOM went un-de-identified -- recorded as a failure, but only
+        for whoever read the audit.
 
         Args:
             input_path: Path to input DICOM file
@@ -393,8 +423,11 @@ class DICOMProcessor:
         )
 
         try:
-            # Read DICOM
-            dcm = pydicom.dcmread(input_path)
+            # Read DICOM.  force=True and the advisory magic-byte check keep
+            # this identical to process_bytes -- see _warn_if_not_dicom.
+            with open(input_path, "rb") as handle:
+                self._warn_if_not_dicom(handle.read(132), input_path)
+            dcm = pydicom.dcmread(input_path, force=True)
 
             # Capture original patient tags before header de-identification
             patient_tokens = (
@@ -484,12 +517,7 @@ class DICOMProcessor:
 
         try:
             # Read DICOM from bytes
-            if not has_dicom_magic(data):
-                logger.warning(
-                    "File %s does not have DICM magic bytes at offset 128 — "
-                    "it may not be a valid DICOM file",
-                    file_label,
-                )
+            self._warn_if_not_dicom(data, file_label)
             dcm = pydicom.dcmread(io.BytesIO(data), force=True)
 
             # Capture original patient tags before header de-identification

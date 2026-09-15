@@ -1,20 +1,23 @@
-"""Characterisation: process_file vs process_bytes equivalence (Phase 0a).
+"""process_file vs process_bytes equivalence.
 
-The two entry points are ~95% duplicated and Phase 4 merges them.  These tests
-pin what must stay identical afterwards -- and the two places where they
-legitimately differ today.
+The two entry points are ~95% duplicated and Phase 5 merges them.  These
+tests pin what must stay identical afterwards.
 
-The important divergence: ``process_file`` calls ``dcmread(path)`` with no
-``force``, so a DICOM lacking the 128-byte preamble and ``DICM`` prefix raises
-``InvalidDicomError``.  ``process_bytes`` passes ``force=True`` and parses it.
-Same file, two entry points, opposite outcomes.
+Written in Phase 0a as characterisation, when they disagreed about
+preamble-less DICOM: ``process_file`` called ``dcmread(path)`` with no
+``force``, so a file lacking the 128-byte preamble and ``DICM`` prefix raised
+``InvalidDicomError``, while ``process_bytes`` passed ``force=True`` and
+parsed the same content. Same file, two doors, opposite outcomes -- and since
+those files are common here, the strict door left real DICOM
+un-de-identified.
+
+Phase 2h converged them on the permissive reading behind one shared advisory
+check. ``TestPreambleHandlingAgrees`` is now a specification of that, and
+also pins the floor: a *corrupted* prefix is still refused, by both.
 """
 from __future__ import annotations
 
 import hashlib
-
-import numpy as np
-import pytest
 
 from conftest import (
     StubOCR,
@@ -133,11 +136,18 @@ class TestAuditEquivalence:
         assert not out_path.exists(), "no file written on skip"
 
 
-class TestPreambleDivergence:
-    """XFAIL_AFTER_PHASE4 -- the two doors disagree on preamble-less DICOM.
+class TestPreambleHandlingAgrees:
+    """Bug #8 -- both doors accept preamble-less DICOM.
 
-    Extension-less, preamble-less files are common in this data.  Whichever
-    behaviour Phase 4's merged implementation picks, it changes one of these.
+    They used to disagree: ``process_file`` read without ``force=True``, so
+    pydicom raised ``InvalidDicomError`` on a file with no 128-byte preamble,
+    while the same content passed through ``process_bytes`` untroubled. Since
+    such files are common here -- and are found by content, not by name -- the
+    strict door meant real DICOM went un-de-identified. Recorded as a failure,
+    but only for whoever read the audit.
+
+    Both now read with ``force=True`` behind one shared advisory check, so
+    there is no spelling of "read this file" that silently protects less.
     """
 
     @staticmethod
@@ -158,7 +168,7 @@ class TestPreambleDivergence:
         # The written output gains a proper preamble
         assert out_bytes[128:132] == b"DICM"
 
-    def test_process_file_refuses_it(self, tmp_path):
+    def test_process_file_parses_it_too(self, tmp_path):
         payload = self._preamble_less(dataset_bytes(_dataset()))
         path = tmp_path / "no-preamble.dcm"
         path.write_bytes(payload)
@@ -167,10 +177,78 @@ class TestPreambleDivergence:
 
         audit = processor.process_file(str(path), str(out_path))
 
-        assert audit.success is False
-        assert len(audit.errors) == 1
-        assert "DICM" in audit.errors[0] or "File Meta Information" in audit.errors[0]
-        assert not out_path.exists()
+        assert audit.success is True, "no longer refused"
+        assert audit.errors == []
+        assert audit.tags_blanked == ["InstitutionName"], "it was de-identified"
+        assert out_path.exists()
+        assert out_path.read_bytes()[128:132] == b"DICM", "output gains a preamble"
+
+    def test_both_doors_warn_about_the_missing_prefix(self, tmp_path, caplog):
+        """Permissive, not silent: the same advisory fires on both paths."""
+        import logging
+
+        payload = self._preamble_less(dataset_bytes(_dataset()))
+        path = tmp_path / "no-preamble.dcm"
+        path.write_bytes(payload)
+
+        with caplog.at_level(logging.WARNING, logger="deid_lab.processors.dicom"):
+            build_processor(_recipe(), ocr=StubOCR(), pii=StubPII()).process_file(
+                str(path), str(tmp_path / "a.dcm")
+            )
+            from_file = [r for r in caplog.records if "DICM magic bytes" in r.message]
+
+            caplog.clear()
+            build_processor(_recipe(), ocr=StubOCR(), pii=StubPII()).process_bytes(
+                payload, "no-preamble.dcm"
+            )
+            from_bytes = [r for r in caplog.records if "DICM magic bytes" in r.message]
+
+        assert from_file and from_bytes, "both paths warn"
+
+    def test_both_doors_produce_the_same_de_identified_output(self, tmp_path):
+        """The point of the fix: one file, one outcome, whichever door."""
+        payload = self._preamble_less(dataset_bytes(_dataset()))
+        path = tmp_path / "no-preamble.dcm"
+        path.write_bytes(payload)
+        via_file = tmp_path / "via_file.dcm"
+
+        file_audit = build_processor(
+            _recipe(), ocr=StubOCR(), pii=StubPII()
+        ).process_file(str(path), str(via_file))
+        bytes_audit, via_bytes = build_processor(
+            _recipe(), ocr=StubOCR(), pii=StubPII()
+        ).process_bytes(payload, str(path))
+
+        assert file_audit.success == bytes_audit.success is True
+        assert file_audit.tags_blanked == bytes_audit.tags_blanked
+        assert file_audit.output_hash == bytes_audit.output_hash
+        assert via_file.read_bytes() == via_bytes, "byte-identical"
+
+    def test_a_corrupted_prefix_is_still_refused_by_both(self, tmp_path):
+        """force=True is not "accept anything" -- the floor still holds.
+
+        With the prefix overwritten rather than absent, pydicom reads the
+        preamble region as dataset content and yields Command Set elements
+        that dcmwrite refuses. Both doors must fail the same way, or the
+        warning would become a predictor of success on one of them.
+        """
+        payload = bytearray(dataset_bytes(_dataset()))
+        payload[128:132] = b"XXXX"
+        path = tmp_path / "corrupt.dcm"
+        path.write_bytes(bytes(payload))
+
+        file_audit = build_processor(
+            _recipe(), ocr=StubOCR(), pii=StubPII()
+        ).process_file(str(path), str(tmp_path / "out.dcm"))
+        bytes_audit, out_bytes = build_processor(
+            _recipe(), ocr=StubOCR(), pii=StubPII()
+        ).process_bytes(bytes(payload), "corrupt.dcm")
+
+        assert file_audit.success is False
+        assert bytes_audit.success is False
+        assert out_bytes is None
+        assert "Command Set elements" in file_audit.errors[0]
+        assert "Command Set elements" in bytes_audit.errors[0]
 
 
 class TestProcessBytesOutputPath:
