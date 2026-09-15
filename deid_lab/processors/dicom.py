@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import re
+import threading
 from datetime import datetime
 from difflib import SequenceMatcher
 from typing import Optional, Tuple
@@ -30,6 +31,34 @@ from deid_lab.redaction.tag_based_boxes import (
 from deid_lab.utils.dicom_detection import has_dicom_magic
 
 logger = logging.getLogger(__name__)
+
+# Serialises every call into pydicom's pixel-data encoders.
+#
+# Compressing from several threads at once killed the interpreter with
+# 0xC0000005 -- a Windows access violation.  Python raises nothing for this:
+# no traceback, no exception, no audit entry, the process simply vanishes
+# mid-run.  Serialising the call made the same workload complete 48/48.
+#
+# The mechanism is a native one.  In this environment JPEG 2000 has exactly
+# one encoder plugin available -- pylibjpeg, over pylibjpeg-openjpeg, over
+# the OpenJPEG C library -- so concurrent entry corrupts state somewhere in
+# that native path.  (The crash and the fix are measured; blaming OpenJPEG's
+# global state specifically is inference from "serialising it fixed it".)
+#
+# Nothing in the library threads compression today, and the planned
+# architecture never will: Phase 8a is *process* parallelism, where each
+# worker has its own address space and its own encoder state.  This is
+# therefore insurance, not a fix for a live defect -- but it guards a cheap
+# mistake with an expensive failure mode.  ParallelS3Pipeline's docstring
+# warns that GLiNER and PaddleOCR are not thread-safe and says nothing about
+# the encoder, and the notebook already imports ThreadPoolExecutor, so
+# wrapping process_dicom_bytes in a thread pool is the obvious first move
+# when a run feels slow.  Do that with compression="jpeg2000" and the process
+# dies with no diagnostic at all.
+#
+# The cost is a small serialisation on a call that is not the bottleneck, and
+# only when compression is enabled at all.
+_ENCODE_LOCK = threading.Lock()
 
 
 def apply_windowing(pixel_array: np.ndarray, window_center, window_width) -> np.ndarray:
@@ -1685,8 +1714,10 @@ class DICOMProcessor:
                 f"Applying {self.compression} compression using pydicom.pixels.compress"
             )
             
-            # Use pydicom's compress() function which handles encoding and encapsulation
-            compress(dcm, target_uid)
+            # Use pydicom's compress() function which handles encoding and
+            # encapsulation.  Serialised: see _ENCODE_LOCK.
+            with _ENCODE_LOCK:
+                compress(dcm, target_uid)
             logger.debug(f"Transfer syntax set to {target_uid.name}")
             
         except Exception as e:
