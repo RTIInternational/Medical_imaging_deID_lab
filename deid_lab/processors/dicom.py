@@ -475,7 +475,12 @@ class DICOMProcessor:
             if self.compression != "none":
                 self._apply_compression(dcm)
 
-            # Save de-identified DICOM
+            # Save de-identified DICOM.  Creating the directory here, as
+            # process_bytes already did, means a caller need not pre-create
+            # it for a file that may turn out to be skipped.
+            parent = os.path.dirname(output_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             dcm.save_as(output_path, enforce_file_format=True)
             audit.output_hash = self._compute_file_hash(output_path)
             audit.success = True

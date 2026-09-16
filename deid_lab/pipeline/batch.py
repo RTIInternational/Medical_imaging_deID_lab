@@ -15,9 +15,11 @@ from datetime import datetime
 from pathlib import Path
 from tqdm import tqdm
 
+import pydicom
+
 from deid_lab.recipe.parser import RecipeParser
 from deid_lab.types import FillColor, JobMetadata, FileAuditLog
-from deid_lab.ids import require_usable_table
+from deid_lab.ids import require_usable_table, resolve_ids, rewrite_for
 from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.processors.nifti import NIfTIProcessor
 from deid_lab.audit.logger import AuditLogger, ReportGenerator
@@ -67,6 +69,7 @@ class BatchPipeline:
         match_patient_tags: bool = False,
         fuzzy_lookup: bool = False,
         skip_unmatched: bool = False,
+        replace_header_ids: bool = True,
         enhanced_small_text: bool = False,
         ocr_enhanced_config: Optional[dict] = None,
         use_gliner: bool = True,
@@ -85,7 +88,15 @@ class BatchPipeline:
             mark_pii_mode: If True, mark PII with boxes instead of redacting
             pii_output_file: If provided, export detected PII to CSV file
             custom_pii_patterns: Path to JSON file containing custom regex PII patterns
-            replace_path_ids: If True, replace patient IDs in file paths with lookup IDs
+            replace_path_ids: If True, replace patient IDs in file paths with
+                lookup IDs.  Independent of replace_header_ids: either can be
+                set without the other, and neither affects whether a file is
+                matched or skipped.  See deid_lab.ids.
+            replace_header_ids: If True (the default, and the previous
+                behaviour), write the lookup value into PatientID and
+                PatientName on a match.  With both this and replace_path_ids
+                False the table is a cohort filter only -- matching and
+                skip_unmatched still apply, no ID is rewritten.
             preserve_archive_format: If True, output archives in same format as input; if False, output uncompressed
             aws_access_key_id: AWS access key ID for S3 operations (optional, uses default credential chain if not provided)
             aws_secret_access_key: AWS secret access key for S3 operations (optional)
@@ -131,6 +142,7 @@ class BatchPipeline:
         self.bounding_box_rules = bounding_box_rules
         self.fuzzy_lookup = fuzzy_lookup
         self.skip_unmatched = skip_unmatched
+        self.replace_header_ids = replace_header_ids
         
         # Load lookup table for path replacement
         self.lookup_table_dict: Dict[str, str] = {}
@@ -150,8 +162,11 @@ class BatchPipeline:
             enable_ocr=enable_ocr,
             use_gpu=use_gpu,
             compression=compression,
-            lookup_table_dict=self.lookup_table_dict if self.lookup_table_dict else None,
-            lookup_table=lookup_table if not self.lookup_table_dict else None,
+            # Always the parsed dict, never the path: require_usable_table
+            # guarantees it is non-empty whenever a table was supplied, so the
+            # old fallback that had the processor re-read the same file is
+            # unreachable.
+            lookup_table_dict=self.lookup_table_dict or None,
             mark_pii_mode=mark_pii_mode,
             custom_pii_patterns=custom_pii_patterns,
             detect_all_text=detect_all_text,
@@ -162,6 +177,7 @@ class BatchPipeline:
             bounding_box_rules_path=bounding_box_rules,
             fuzzy_lookup=fuzzy_lookup,
             skip_unmatched=skip_unmatched,
+            replace_header_ids=replace_header_ids,
             enhanced_small_text=enhanced_small_text,
             ocr_enhanced_config=ocr_enhanced_config,
             use_gliner=use_gliner,
@@ -579,61 +595,39 @@ class BatchPipeline:
                     files.append(file_path)
         return files
     
-    def _replace_ids_in_path(self, relative_path: str) -> str:
-        """Replace IDs in file path with lookup IDs.
-        
-        Iterates through each component of the path and replaces any that match
-        keys in the lookup table with their corresponding lookup IDs.
-        
-        Args:
-            relative_path: Relative path like 'folder/12345/file.dcm'
-        
-        Returns:
-            Path with IDs replaced like 'folder/XXXXX/file.dcm'
+    @staticmethod
+    def _peek_patient_id(path: str) -> Optional[str]:
+        """Read just the PatientID, without decoding pixels.
+
+        The output location depends on the ID, and the ID is only knowable by
+        opening the file -- so one of the two has to happen first.  This is
+        the cheap half: ``stop_before_pixels`` means the header alone is read,
+        and the result feeds the same pure resolver the processor uses, so
+        both arrive at the same decision without either being plumbed into the
+        other.
+
+        Returns None when the file cannot be read at all, leaving resolution
+        to fall back on the path.  The processor reads the file properly a
+        moment later and reports the real failure.
         """
-        path_parts = relative_path.split(os.sep)
-        replaced_parts = []
-        
-        for part in path_parts:
-            # Check if this part is a key in the lookup table
-            if part in self.lookup_table_dict:
-                lookup_id = self.lookup_table_dict[part]
-                replaced_parts.append(lookup_id)
-                logger.debug(f"Replaced path component '{part}' with '{lookup_id}'")
-            elif self.fuzzy_lookup:
-                # Partial match: check if any key is a substring of this component
-                part_lower = part.lower()
-                best_key = None
-                best_id = None
-                for key, lid in self.lookup_table_dict.items():
-                    if key.lower() in part_lower:
-                        if best_key is None or len(key) > len(best_key):
-                            best_key = key
-                            best_id = lid
-                if best_key is not None:
-                    replaced_parts.append(best_id)
-                    logger.debug(f"Fuzzy replaced path component '{part}' (matched key '{best_key}') with '{best_id}'")
-                else:
-                    replaced_parts.append(part)
-            else:
-                replaced_parts.append(part)
-        
-        return os.sep.join(replaced_parts)
+        try:
+            dcm = pydicom.dcmread(
+                path,
+                force=True,
+                stop_before_pixels=True,
+                specific_tags=["PatientID"],
+            )
+        except Exception as e:
+            logger.debug("Could not peek PatientID in %s: %s", path, e)
+            return None
+        value = getattr(dcm, "PatientID", None)
+        return str(value) if value else None
 
     def _process_single_file(
         self, input_path: str, input_root: str, output_dir: str
     ) -> FileAuditLog:
         """Process a single file."""
         relative_path = os.path.relpath(input_path, start=input_root)
-        
-        # Replace IDs in path using lookup table
-        if self.replace_path_ids and self.lookup_table_dict:
-            relative_path = self._replace_ids_in_path(relative_path)
-        
-        output_path = os.path.normpath(os.path.join(output_dir, relative_path))
-
-        # Ensure output directory structure
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
         # Determine file type
         if input_path.endswith(".nii.gz"):
@@ -648,9 +642,45 @@ class BatchPipeline:
                 else:
                     file_type = "unknown"
 
-        # Process
+        # Resolve the patient ID before choosing where the output goes, so a
+        # header/path disagreement lands the file under the header's blinded
+        # ID rather than under the folder that named someone else.  Only DICOM
+        # has a header to consult; for anything else the path is all there is,
+        # which is what the old code assumed for every file.
+        header_id = (
+            self._peek_patient_id(input_path) if file_type == "dicom" else None
+        )
+        resolution = resolve_ids(
+            header_id,
+            relative_path,
+            self.lookup_table_dict,
+            fuzzy=self.fuzzy_lookup,
+            replace_header_ids=self.replace_header_ids,
+            replace_path_ids=self.replace_path_ids,
+            skip_unmatched=self.skip_unmatched,
+        )
+        relative_path = rewrite_for(
+            resolution, relative_path, self.lookup_table_dict,
+            fuzzy=self.fuzzy_lookup,
+        )
+        output_path = os.path.normpath(os.path.join(output_dir, relative_path))
+
+        # Ensure output directory structure, unless nothing will be written
+        # there.  Skips now include whole-run cases -- rule 0, and rule 7 --
+        # and pre-creating the tree for those leaves an output directory full
+        # of empty folders that looks like a successful run.
+        if not resolution.skip:
+            parent = os.path.dirname(output_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+
+        # Process.  The processor is handed the *input* relative path, not the
+        # rewritten one, so that it resolves the same ID this method did.
         if file_type == "dicom":
-            audit = self.dicom_processor.process_file(input_path, output_path)
+            audit = self.dicom_processor.process_file(
+                input_path, output_path,
+                source_path=os.path.relpath(input_path, start=input_root),
+            )
         elif file_type == "nifti":
             audit = self.nifti_processor.process_file(input_path, output_path)
         else:
@@ -1155,10 +1185,13 @@ class ParallelS3Pipeline:
                 local_file = os.path.join(root, fname)
                 rel_path = os.path.relpath(local_file, output_dir)
 
-                # Replace IDs in path if lookup table was used
-                if self.pipeline.lookup_table_dict and self.pipeline.replace_path_ids:
-                    for old_id, new_id in self.pipeline.lookup_table_dict.items():
-                        rel_path = rel_path.replace(old_id, new_id)
+                # No ID replacement here. _process_single_file already
+                # rewrote the path when asked to, so this walk sees the
+                # rewritten tree -- and the whole-string str.replace that used
+                # to run here rewrote matches inside unrelated components,
+                # turning 21/Visit_21/IM21.dcm into
+                # BLIND_0001/Visit_BLIND_0001/IMBLIND_0001.dcm and chaining
+                # through a table whose values are also keys.
 
                 s3_key = (
                     f"{base_prefix.rstrip('/')}/{archive_name}/"
