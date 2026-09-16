@@ -361,8 +361,6 @@ class BatchPipeline:
                 output_path=output_path,
                 processor_callback=archive_processor,
                 preserve_format=self.preserve_archive_format,
-                replace_path_ids=self.replace_path_ids,
-                lookup_table_dict=self.lookup_table_dict,
             )
             
             job.status = "completed"
@@ -451,8 +449,6 @@ class BatchPipeline:
                 input_s3_uri=input_s3_uri,
                 output_s3_uri=output_s3_uri,
                 callback=s3_archive_processor,
-                replace_path_ids=self.replace_path_ids,
-                lookup_table_dict=self.lookup_table_dict,
                 preserve_archive_format=self.preserve_archive_format,
             )
             

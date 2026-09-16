@@ -394,3 +394,72 @@ class TestTheArchiveUploaderDoesNotRewriteAgain:
         keys = self.upload(workspace, pipeline, ["PT001234/img.dcm"])
 
         assert keys == ["out/archive/PT001234/img.dcm"]
+
+
+class TestTheArchiveFlowRewritesOnce:
+    """``ArchiveHandler.process_archive`` no longer renames the output tree.
+
+    Its Step 3 walked ``temp_process_dir`` -- the tree ``run_job`` had just
+    written -- and renamed directories matching a table key.  Since
+    ``_process_single_file`` already wrote the rewritten path, that was a
+    second application, and the weaker one: exact directory-name matches only,
+    no fuzzy matching, and no access to the header, so it could not file a
+    conflicting patient under the header's blinded ID.
+    """
+
+    def archive_of(self, workspace, tree):
+        import zipfile
+
+        path = workspace / "input.zip"
+        with zipfile.ZipFile(path, "w") as zf:
+            for relative, kwargs in tree.items():
+                zf.writestr(relative, dataset_bytes(make_dataset(**kwargs)))
+        return str(path)
+
+    def run_archive(self, workspace, pipeline, archive):
+        """Run the job and return the output archive's member names.
+
+        ``preserve_archive_format`` is on by default, so an archive input
+        produces an archive output -- at ``output_dir`` itself, as a file.
+        """
+        import zipfile
+
+        out = workspace / "out" / "result"
+        job = pipeline.run_job(input_dir=archive, output_dir=str(out),
+                               audit_dir=str(workspace / "audit"))
+        assert job.status == "completed", job.errors
+        assert zipfile.is_zipfile(out), f"{out} is not the output archive"
+        return sorted(zipfile.ZipFile(out).namelist())
+
+    def test_a_matching_folder_is_rewritten_exactly_once(self, workspace):
+        """A chaining table is the probe: two hops would give CHAINED."""
+        (workspace / "table.csv").write_text(
+            "patient_id,blinded_id\n21,BLIND_0001\nBLIND_0001,CHAINED\n",
+            encoding="utf-8")
+        pipeline = build_pipeline(workspace, replace_path_ids=True)
+        archive = self.archive_of(
+            workspace, {"21/Visit_21/IM21.dcm": dict(patient_id="21")})
+
+        assert self.run_archive(workspace, pipeline, archive) == [
+            "BLIND_0001/Visit_21/IM21.dcm"
+        ], "one hop, and only the patient folder"
+
+    def test_the_folder_is_left_alone_when_path_rewriting_is_off(self, workspace):
+        pipeline = build_pipeline(workspace, replace_path_ids=False)
+        archive = self.archive_of(
+            workspace, {"PT001234/Visit_1/img.dcm": dict(patient_id="PT001234")})
+
+        assert self.run_archive(workspace, pipeline, archive) == [
+            "PT001234/Visit_1/img.dcm"
+        ]
+
+    def test_process_archive_no_longer_accepts_the_retired_arguments(self):
+        """Removed rather than ignored: a caller passing them should hear about it."""
+        import inspect
+
+        from deid_lab.pipeline.archive_handler import ArchiveHandler
+
+        params = inspect.signature(ArchiveHandler.process_archive).parameters
+        assert "replace_path_ids" not in params
+        assert "lookup_table_dict" not in params
+        assert not hasattr(ArchiveHandler, "_replace_ids_in_directory")

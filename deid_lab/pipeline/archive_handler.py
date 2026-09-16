@@ -21,7 +21,6 @@ import shutil
 import zipfile
 import tarfile
 from enum import Enum
-from typing import Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -198,15 +197,12 @@ class ArchiveHandler:
         output_path: str,
         processor_callback,
         preserve_format: bool = True,
-        replace_path_ids: bool = False,
-        lookup_table_dict: Optional[Dict[str, str]] = None,
     ) -> bool:
         """Process contents of an archive and save results.
         
         This method:
         1. Extracts the archive to a temporary directory
         2. Calls the processor_callback to process the files
-        3. Optionally replaces IDs in file paths using lookup_table
         4. Compresses back to the original format (or uncompressed)
         
         Args:
@@ -214,8 +210,6 @@ class ArchiveHandler:
             output_path: Path to output archive or directory
             processor_callback: Function(input_dir, output_dir) that processes files
             preserve_format: If True, output in same format as input; if False, output uncompressed
-            replace_path_ids: If True, replace path components with lookup IDs
-            lookup_table_dict: Dictionary mapping original IDs to lookup IDs
             
         Returns:
             True if processing succeeded
@@ -241,15 +235,15 @@ class ArchiveHandler:
             logger.info("Processing archive contents")
             processor_callback(temp_extract_dir, temp_process_dir)
             
-            # Step 3: Handle path ID replacement if enabled
-            if replace_path_ids and lookup_table_dict:
-                logger.info("Replacing path IDs in processed files")
-                temp_process_dir = ArchiveHandler._replace_ids_in_directory(
-                    temp_process_dir,
-                    lookup_table_dict
-                )
-            
-            # Step 4: Prepare output
+            # Step 3: Prepare output.  Path IDs are *not* replaced here:
+            # the callback is BatchPipeline.run_job, whose _process_single_file
+            # already resolved each file's ID and wrote it to the rewritten
+            # relative path.  Renaming again walked an already-rewritten tree,
+            # the same double application the S3 uploader had.
+            #
+            # It was also the weaker algorithm -- exact directory-name matches
+            # only, no fuzzy matching, and no access to the header, so it
+            # could not put a conflicting file under the header's blinded ID.
             os.makedirs(os.path.dirname(output_path) if os.path.dirname(output_path) else '.', exist_ok=True)
             
             if preserve_format:
@@ -276,53 +270,3 @@ class ArchiveHandler:
                 shutil.rmtree(temp_extract_dir)
             if os.path.exists(temp_process_dir):
                 shutil.rmtree(temp_process_dir)
-
-    @staticmethod
-    def _replace_ids_in_directory(
-        directory: str,
-        lookup_table_dict: Dict[str, str]
-    ) -> str:
-        """Replace path component IDs in directory structure using lookup table.
-        
-        Creates a new directory structure with IDs replaced, preserving the
-        original directory while returning path to the modified structure.
-        
-        Args:
-            directory: Root directory to process
-            lookup_table_dict: Dictionary mapping original IDs to lookup IDs
-            
-        Returns:
-            Path to directory with replaced IDs (same as input if no replacements made)
-        """
-        if not lookup_table_dict:
-            return directory
-        
-        # Build mapping of old paths to new paths
-        replacements = {}
-        needs_replacement = False
-        
-        for root, dirs, files in os.walk(directory):
-            # Check directory names
-            for dir_name in dirs:
-                if dir_name in lookup_table_dict:
-                    old_path = os.path.join(root, dir_name)
-                    new_dir_name = lookup_table_dict[dir_name]
-                    new_path = os.path.join(root, new_dir_name)
-                    replacements[old_path] = new_path
-                    needs_replacement = True
-                    logger.debug(f"Will rename dir: '{dir_name}' → '{new_dir_name}'")
-        
-        if not needs_replacement:
-            logger.debug("No path IDs to replace")
-            return directory
-        
-        # Apply replacements (sort by length descending to handle nested dirs correctly)
-        for old_path in sorted(replacements.keys(), key=len, reverse=True):
-            new_path = replacements[old_path]
-            if os.path.exists(old_path) and old_path != new_path:
-                os.makedirs(os.path.dirname(new_path), exist_ok=True)
-                shutil.move(old_path, new_path)
-                logger.debug(f"Renamed: {old_path} → {new_path}")
-        
-        logger.info(f"✓ Replaced {len(replacements)} path components with lookup IDs")
-        return directory

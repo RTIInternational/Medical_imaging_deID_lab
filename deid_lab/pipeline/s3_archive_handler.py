@@ -170,8 +170,6 @@ class S3ArchiveHandler:
         input_s3_uri: str,
         output_s3_uri: str,
         callback: Optional[Callable] = None,
-        replace_path_ids: bool = False,
-        lookup_table_dict: Optional[Dict[str, str]] = None,
         preserve_archive_format: bool = True,
         temp_dir: Optional[str] = None,
     ) -> Dict:
@@ -191,8 +189,6 @@ class S3ArchiveHandler:
             input_s3_uri: S3 URI of input archive (e.g., s3://bucket/path/archive.tar.gz)
             output_s3_uri: S3 URI for output archive (e.g., s3://bucket/path/processed.tar.gz)
             callback: Function to call on extracted files. Signature: callback(file_path: str) -> None
-            replace_path_ids: If True, replace patient IDs in paths using lookup table
-            lookup_table_dict: Dictionary mapping original IDs to replacement IDs
             preserve_archive_format: If True, output in same format as input; if False, output uncompressed
             temp_dir: Optional base temporary directory. If None, uses system temp.
 
@@ -204,7 +200,6 @@ class S3ArchiveHandler:
                 - processed_files: Number of files processed
                 - archive_format: Original archive format
                 - output_format: Output archive format
-                - path_ids_replaced: Number of path components replaced (if replace_path_ids=True)
 
         Raises:
             ValueError: If S3 URIs are invalid or archive format is unsupported
@@ -247,8 +242,6 @@ class S3ArchiveHandler:
                 archive_path=local_input_archive,
                 output_path=local_output_archive,
                 processor_callback=callback,
-                replace_path_ids=replace_path_ids,
-                lookup_table_dict=lookup_table_dict,
                 preserve_format=preserve_archive_format,
             )
 
