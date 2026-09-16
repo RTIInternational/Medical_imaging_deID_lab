@@ -36,6 +36,40 @@ def resolve(header=None, path=None, table=TABLE, **kwargs) -> IdResolution:
     return resolve_ids(header, path, table, **kwargs)
 
 
+# One worked example per rule, shared by the flag matrix and the coverage
+# guard below so the two cannot drift apart.
+RULE_CASES = {
+    Rule.NO_TABLE: dict(header="PT001234", path="PT001234/img.dcm", table=None),
+    Rule.HEADER_ONLY: dict(header="PT001234", path="Visit_1/img.dcm"),
+    Rule.HEADER_AND_PATH: dict(header="PT001234", path="PT001234/img.dcm"),
+    Rule.CONFLICT_HEADER_WINS: dict(header="PT001234", path="PT009999/img.dcm"),
+    Rule.UNMATCHED: dict(header="PT777777", path="Visit_1/img.dcm"),
+    Rule.CONFLICT_UNMATCHED_HEADER: dict(header="PT777777",
+                                         path="PT001234/img.dcm"),
+    Rule.PATH_ONLY: dict(header=None, path="PT001234/img.dcm"),
+    Rule.UNIDENTIFIABLE: dict(header=None, path="Visit_1/img.dcm"),
+}
+
+# Per rule: does each rewrite follow its flag, or is it always False?
+#
+# "Always False" is never a flag being ignored -- it is there being nothing
+# to rewrite: no table (0), no match (4, 5, 7), no path ID (1), or no header
+# element to write into (6).  Where there *is* something, the flag decides,
+# and nothing else does: not whether the IDs agree, not whether the path ID
+# is in the table, not which rule fired.
+FOLLOWS_FLAG = {
+    #                                 header  path
+    Rule.NO_TABLE:                   (False, False),
+    Rule.HEADER_ONLY:                (True,  False),
+    Rule.HEADER_AND_PATH:            (True,  True),
+    Rule.CONFLICT_HEADER_WINS:       (True,  True),
+    Rule.UNMATCHED:                  (False, False),
+    Rule.CONFLICT_UNMATCHED_HEADER:  (False, False),
+    Rule.PATH_ONLY:                  (False, True),
+    Rule.UNIDENTIFIABLE:             (False, False),
+}
+
+
 # ============================================================ the lookup
 class TestLookup:
     """One algorithm, replacing two copies of it."""
@@ -475,6 +509,89 @@ class TestFlagsAreIndependent:
             assert variant.error == baseline.error
 
 
+class TestFlagMatrix:
+    """Every rule against every flag combination. Exhaustive on purpose.
+
+    The flags are the whole story about what gets rewritten.  A matching path
+    ID, an agreeing header, a table hit -- none of them can rewrite a path
+    that ``replace_path_ids`` did not ask for, and none of them can decline
+    one it did.
+    """
+
+    @pytest.mark.parametrize("replace_path_ids", [True, False], ids="path={}".format)
+    @pytest.mark.parametrize("replace_header_ids", [True, False], ids="header={}".format)
+    @pytest.mark.parametrize("rule", list(Rule), ids=lambda r: r.name)
+    def test_rewrite_flags_follow_the_configuration(
+        self, rule, replace_header_ids, replace_path_ids
+    ):
+        follows_header, follows_path = FOLLOWS_FLAG[rule]
+        got = resolve(**RULE_CASES[rule],
+                      replace_header_ids=replace_header_ids,
+                      replace_path_ids=replace_path_ids)
+
+        assert got.rule is rule, "the worked example stopped producing its rule"
+        assert got.rewrite_header is (
+            replace_header_ids if follows_header else False)
+        assert got.rewrite_path is (
+            replace_path_ids if follows_path else False)
+
+    @pytest.mark.parametrize("rule", [
+        Rule.HEADER_AND_PATH,        # path ID matches and agrees
+        Rule.CONFLICT_HEADER_WINS,   # path ID matches and disagrees
+        Rule.PATH_ONLY,              # path ID is the only ID there is
+    ], ids=lambda r: r.name)
+    def test_a_matching_path_is_untouched_when_only_the_header_flag_is_set(
+        self, rule
+    ):
+        """The case worth being sure about, asserted on the path itself.
+
+        Every one of these rules has a path ID that resolves against the
+        table.  With ``replace_path_ids=False`` the path comes back byte
+        for byte, whether or not it agrees with the header.
+        """
+        case = RULE_CASES[rule]
+        got = resolve(**case, replace_header_ids=True, replace_path_ids=False)
+
+        assert got.path_id is not None, "this rule must have a path ID"
+        assert got.rewrite_path is False
+        assert rewrite_for(got, case["path"], TABLE) == case["path"]
+
+    @pytest.mark.parametrize("rule", [
+        Rule.HEADER_AND_PATH,
+        Rule.CONFLICT_HEADER_WINS,
+        Rule.PATH_ONLY,
+    ], ids=lambda r: r.name)
+    def test_and_is_rewritten_when_the_path_flag_is_set(self, rule):
+        """The other half: the same inputs, one flag flipped, path rewritten.
+
+        Without this, a resolver that simply never rewrote paths would pass
+        the test above.
+        """
+        case = RULE_CASES[rule]
+        got = resolve(**case, replace_header_ids=True, replace_path_ids=True)
+
+        assert got.rewrite_path is True
+        assert rewrite_for(got, case["path"], TABLE) != case["path"]
+
+    @pytest.mark.parametrize("rule", [
+        Rule.HEADER_ONLY,
+        Rule.HEADER_AND_PATH,
+        Rule.CONFLICT_HEADER_WINS,
+    ], ids=lambda r: r.name)
+    def test_a_matching_header_is_untouched_when_only_the_path_flag_is_set(
+        self, rule
+    ):
+        """The mirror image: path rewriting on, header replacement off.
+
+        The header resolved in all three rules, so there is something to
+        write; ``replace_header_ids=False`` is what declines it.
+        """
+        got = resolve(**RULE_CASES[rule],
+                      replace_header_ids=False, replace_path_ids=True)
+        assert got.matched is True, "an ID did resolve"
+        assert got.rewrite_header is False
+
+
 class TestRewriteFor:
     """The single gate, so no surface re-implements the condition."""
 
@@ -500,22 +617,15 @@ class TestEveryRuleIsCovered:
     fails -- rather than the coverage claim quietly becoming untrue.
     """
 
-    CASES = {
-        Rule.NO_TABLE: dict(header="PT001234", path="img.dcm", table=None),
-        Rule.HEADER_ONLY: dict(header="PT001234", path="Visit_1/img.dcm"),
-        Rule.HEADER_AND_PATH: dict(header="PT001234", path="PT001234/img.dcm"),
-        Rule.CONFLICT_HEADER_WINS: dict(header="PT001234",
-                                        path="PT009999/img.dcm"),
-        Rule.UNMATCHED: dict(header="PT777777", path="Visit_1/img.dcm"),
-        Rule.CONFLICT_UNMATCHED_HEADER: dict(header="PT777777",
-                                             path="PT001234/img.dcm"),
-        Rule.PATH_ONLY: dict(header=None, path="PT001234/img.dcm"),
-        Rule.UNIDENTIFIABLE: dict(header=None, path="Visit_1/img.dcm"),
-    }
-
     def test_no_rule_is_unreachable(self):
-        assert set(self.CASES) == set(Rule), "a rule has no worked example"
+        assert set(RULE_CASES) == set(Rule), "a rule has no worked example"
+
+    def test_every_rule_has_a_flag_expectation(self):
+        assert set(FOLLOWS_FLAG) == set(Rule), (
+            "a rule is missing from the flag matrix, so nothing asserts what "
+            "replace_header_ids / replace_path_ids do to it"
+        )
 
     @pytest.mark.parametrize("rule", list(Rule), ids=lambda r: r.name)
     def test_case_produces_its_rule(self, rule):
-        assert resolve(**self.CASES[rule]).rule is rule
+        assert resolve(**RULE_CASES[rule]).rule is rule
