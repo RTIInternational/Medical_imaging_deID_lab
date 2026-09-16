@@ -1,0 +1,406 @@
+"""Patient-ID resolution: one algorithm, shared by every surface.
+
+The header ``PatientID`` is the source of truth.  A path ID is used only when
+the header carries none, and a disagreement between them is resolved in the
+header's favour.
+
+This module is deliberately **pure** -- no pydicom, no boto3, no filesystem.
+It takes a header ID and a path string and returns a decision.  That is what
+makes the decision table testable without a DICOM file, and what keeps the
+five separate path-rewriting implementations this replaces from diverging
+again.
+
+Why a path ID can never be "found but unmatched"
+------------------------------------------------
+A path ID is detected *by* resolving components against the lookup table, so
+a detected path ID is always in the table.  There is no way to tell "this
+path contains no patient ID" from "it contains one the table doesn't know" --
+both look like "no component resolved".  The consequence is accepted: the
+two cases share one error message.  Distinguishing them would need
+pattern-based extraction, i.e. guessing the corpus's folder-naming
+convention, which buys only error-message precision.
+
+The seven rules
+---------------
+All of them presuppose a non-empty lookup table.  **With no table the
+resolver always returns proceed-untouched** regardless of ``skip_unmatched``
+-- there is nothing to match against, so nothing is unmatched.  Getting this
+wrong would skip every file in a run configured with ``skip_unmatched=True``
+and no table, and the run would report success having redacted nothing.
+
+  #  Header      Path ID   Behaviour
+  0  --          --        no table: proceed, nothing touched
+  1  in table    absent    replace header; path unchanged
+  2  in table    same key  replace header and path
+  3  in table    other key CONFLICT, header wins: replace both with the
+                           header's value; discrepancy recorded; proceeds
+  4  not in tbl  absent    unmatched -> skip_unmatched
+  5  not in tbl  present   ALWAYS SKIP -- distinct error
+  6  absent      present   replace path only; header stays absent
+  7  absent      absent    unidentifiable -> skip_unmatched
+
+Rule 5 is unconditional because processing it would write the file into the
+*path* ID's folder while its header names someone else -- a cohort patient's
+folder holding another patient's file.  That is linkage corruption, and
+materially worse than a plain unmatched file.
+
+Rule 3 changes the output location: the folder becomes the header's blinded
+ID, so the file is written to a different key than it was read from.
+
+Rule 6 leaves the header with no PatientID.  Preserving a received file's
+integrity beats inferring an identifier for it.
+
+These rules map onto the ten-row table in the refactor plan as: 3->1, 1->2,
+8->3, 2 and 4 and 10->4, 9->5, 5->6, 6 and 7->7.  Plan rows 2 and 10 merge
+into rule 4 because neither has a path ID the table can see, and rows 6 and 7
+merge into rule 7 for the reason given above.
+
+Replacement is gated by two independent booleans, ``replace_header_ids``
+(default True, today's behaviour) and ``replace_path_ids`` (default False).
+Neither affects which rule fires or whether a file is skipped -- the table is
+a cohort filter either way.  Turning both off is the cohort-filter-only mode:
+match, skip the unmatched, touch no IDs.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import List, Mapping, Optional, Tuple
+
+__all__ = [
+    "Rule",
+    "PathId",
+    "IdResolution",
+    "SKIP_UNMATCHED_ERROR",
+    "UNIDENTIFIABLE_ERROR",
+    "conflict_error",
+    "lookup",
+    "split_path",
+    "find_path_id",
+    "rewrite_path",
+    "rewrite_for",
+    "resolve_ids",
+]
+
+
+# ---------------------------------------------------------------- errors
+# Kept verbatim: reports and tests match on it, at both entry points.
+SKIP_UNMATCHED_ERROR = "Skipped: PatientID not found in lookup table"
+
+# Covers rules 7 and the "path ID not in the table" case that cannot be
+# distinguished from it.  Worded so it claims no precision it does not have.
+UNIDENTIFIABLE_ERROR = (
+    "Unidentifiable: no PatientID in header, and no filepath component "
+    "matched the lookup table"
+)
+
+
+def conflict_error(path_id: str, header_id: str) -> str:
+    """The rule 3 / rule 5 message, naming both IDs so a report can triage."""
+    return f"ID conflict: path '{path_id}' vs header '{header_id}'"
+
+
+class Rule(IntEnum):
+    """Which row of the decision table fired. Recorded for the audit."""
+
+    NO_TABLE = 0
+    HEADER_ONLY = 1
+    HEADER_AND_PATH = 2
+    CONFLICT_HEADER_WINS = 3
+    UNMATCHED = 4
+    CONFLICT_UNMATCHED_HEADER = 5
+    PATH_ONLY = 6
+    UNIDENTIFIABLE = 7
+
+
+# ---------------------------------------------------------------- lookup
+def lookup(
+    value: Optional[str],
+    table: Optional[Mapping[str, str]],
+    *,
+    fuzzy: bool = False,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve *value* against *table*.
+
+    Exact match on the stripped value first; then, when *fuzzy* is set, any
+    table key appearing as a case-insensitive substring of it, longest key
+    winning.  This is the algorithm that was duplicated in
+    ``DICOMProcessor._fuzzy_lookup_match`` and
+    ``BatchPipeline._replace_ids_in_path``.
+
+    Returns:
+        ``(matched_key, replacement)``, or ``(None, None)`` on no match.
+    """
+    if not table or value is None:
+        return None, None
+
+    text = value.strip()
+    if text in table:
+        return text, table[text]
+    if not fuzzy or not text:
+        return None, None
+
+    lowered = text.lower()
+    best_key: Optional[str] = None
+    for key in table:
+        if key.lower() in lowered and (
+            best_key is None or len(key) > len(best_key)
+        ):
+            best_key = key
+    if best_key is None:
+        return None, None
+    return best_key, table[best_key]
+
+
+# ------------------------------------------------------------------ path
+# Captures the separators so they survive the round trip: S3 keys use "/",
+# local paths use os.sep, and a path can legitimately mix them.
+_SEP = re.compile(r"([/\\])")
+
+
+def split_path(path: str) -> List[str]:
+    """Split *path* into components **and** separators, in order.
+
+    ``split_path("a/b\\c")`` -> ``["a", "/", "b", "\\", "c"]``, so
+    ``"".join(...)`` reproduces the input exactly.
+    """
+    return _SEP.split(path)
+
+
+@dataclass(frozen=True)
+class PathId:
+    """A patient ID found in a path, and what it resolves to."""
+
+    text: str            # the component as it appears in the path
+    matched_key: str     # the lookup-table key it resolved through
+    replacement: str     # that key's value
+
+
+def find_path_id(
+    path: Optional[str],
+    table: Optional[Mapping[str, str]],
+    *,
+    fuzzy: bool = False,
+) -> Optional[PathId]:
+    """The leftmost *directory* component of *path* that resolves.
+
+    The basename is excluded: a filename is not a patient folder, and in a
+    flat layout it is the file's own name rather than the cohort key.  Note
+    that ``rewrite_path`` still rewrites a matching basename -- detection and
+    rewriting are deliberately different scopes, because leaving an original
+    ID in an output filename would be a de-identification gap.
+    """
+    if not path or not table:
+        return None
+
+    components = [t for t in split_path(path) if not _SEP.fullmatch(t)]
+    # Drop the basename -- or, for a path ending in a separator, the empty
+    # token standing in for it.
+    for component in components[:-1]:
+        if not component or component in (".", ".."):
+            continue
+        matched_key, replacement = lookup(component, table, fuzzy=fuzzy)
+        if matched_key is not None:
+            return PathId(
+                text=component.strip(),
+                matched_key=matched_key,
+                replacement=replacement,
+            )
+    return None
+
+
+def rewrite_path(
+    path: str,
+    table: Optional[Mapping[str, str]],
+    *,
+    fuzzy: bool = False,
+    override_key: Optional[str] = None,
+    override_value: Optional[str] = None,
+) -> str:
+    """Replace every resolving component of *path* with its lookup value.
+
+    Every component is rewritten, the basename included -- an original ID
+    left anywhere in the output path is an identifier that escaped.
+    Components that resolve through *override_key* are given *override_value*
+    instead of that key's own value, which is how rule 3 puts the header's
+    blinded ID into a folder named after a different patient.
+
+    With no override this is exactly the old component-wise behaviour of
+    ``BatchPipeline._replace_ids_in_path``.  It is **not** the whole-string
+    ``str.replace`` that three other call sites used: that one rewrote
+    matches inside unrelated components, turning ``21/Visit_21/IM21.dcm``
+    into ``BLIND_0001/Visit_BLIND_0001/IMBLIND_0001.dcm``.
+    """
+    if not path or not table:
+        return path
+
+    out = []
+    for token in split_path(path):
+        if _SEP.fullmatch(token) or not token:
+            out.append(token)
+            continue
+        matched_key, replacement = lookup(token, table, fuzzy=fuzzy)
+        if matched_key is None:
+            out.append(token)
+        elif override_key is not None and matched_key == override_key:
+            out.append(override_value if override_value is not None else token)
+        else:
+            out.append(replacement)
+    return "".join(out)
+
+
+# -------------------------------------------------------------- decision
+@dataclass(frozen=True)
+class IdResolution:
+    """What to do with one file's IDs.
+
+    ``skip`` is the whole answer to "process this file?".  Callers must not
+    re-derive it from ``rule`` and ``skip_unmatched``; that is the duplication
+    this module exists to remove.
+    """
+
+    rule: Rule
+    skip: bool
+    error: str = ""
+    header_id: Optional[str] = None      # stripped; None when absent
+    path_id: Optional[str] = None        # None when none was detected
+    replacement: Optional[str] = None    # the value to write
+    source: str = ""                     # "header" | "path" | ""
+    rewrite_header: bool = False
+    rewrite_path: bool = False
+    override_key: Optional[str] = None
+    conflict: bool = False
+
+    @property
+    def matched(self) -> bool:
+        """True when an ID resolved against the table, whatever was rewritten."""
+        return self.replacement is not None
+
+
+def resolve_ids(
+    header_id: Optional[str],
+    path: Optional[str],
+    table: Optional[Mapping[str, str]],
+    *,
+    fuzzy: bool = False,
+    replace_header_ids: bool = True,
+    replace_path_ids: bool = False,
+    skip_unmatched: bool = False,
+) -> IdResolution:
+    """Decide what happens to one file's IDs. See the module docstring.
+
+    Args:
+        header_id: The raw ``PatientID`` value, or None when the element is
+            absent.  A whitespace-only value counts as **present** and then
+            fails to match, which is the existing behaviour: it is a header
+            that claims an identity it cannot substantiate, and failing loudly
+            beats treating it as anonymous.
+        path: The file's path, relative to the input root where the caller
+            knows it.  None or "" when there is no meaningful path.
+        table: The lookup table, or None/empty for no table.
+        fuzzy: Enable substring matching (``fuzzy_lookup``).
+        replace_header_ids: Rewrite PatientID / PatientName on a match.
+        replace_path_ids: Rewrite matching path components on a match.
+        skip_unmatched: Skip files that do not resolve.  Ignored when there
+            is no table, and overridden by rule 5, which always skips.
+    """
+    if not table:
+        return IdResolution(rule=Rule.NO_TABLE, skip=False)
+
+    has_header = bool(header_id)
+    header_text = header_id.strip() if header_id is not None else None
+    header_key, header_value = (
+        lookup(header_id, table, fuzzy=fuzzy) if has_header else (None, None)
+    )
+    path_id = find_path_id(path, table, fuzzy=fuzzy)
+
+    # ---- header present and resolved: rules 1, 2, 3
+    if header_key is not None:
+        conflict = path_id is not None and path_id.matched_key != header_key
+        if path_id is None:
+            rule = Rule.HEADER_ONLY
+        elif conflict:
+            rule = Rule.CONFLICT_HEADER_WINS
+        else:
+            rule = Rule.HEADER_AND_PATH
+        return IdResolution(
+            rule=rule,
+            skip=False,
+            error=(
+                conflict_error(path_id.text, header_text) if conflict else ""
+            ),
+            header_id=header_text,
+            path_id=path_id.text if path_id else None,
+            replacement=header_value,
+            source="header",
+            rewrite_header=replace_header_ids,
+            # Rule 1 has no path ID to rewrite, so asking for one is a no-op
+            # rather than a special case.
+            rewrite_path=replace_path_ids and path_id is not None,
+            override_key=path_id.matched_key if conflict else None,
+            conflict=conflict,
+        )
+
+    # ---- header present but unresolved: rules 4, 5
+    if has_header:
+        if path_id is not None:
+            # Rule 5. Skips whatever skip_unmatched says.
+            return IdResolution(
+                rule=Rule.CONFLICT_UNMATCHED_HEADER,
+                skip=True,
+                error=conflict_error(path_id.text, header_text),
+                header_id=header_text,
+                path_id=path_id.text,
+                conflict=True,
+            )
+        return IdResolution(
+            rule=Rule.UNMATCHED,
+            skip=skip_unmatched,
+            error=SKIP_UNMATCHED_ERROR if skip_unmatched else "",
+            header_id=header_text,
+        )
+
+    # ---- header absent: rules 6, 7
+    if path_id is not None:
+        return IdResolution(
+            rule=Rule.PATH_ONLY,
+            skip=False,
+            path_id=path_id.text,
+            replacement=path_id.replacement,
+            source="path",
+            # The header stays absent; there is nothing there to rewrite.
+            rewrite_header=False,
+            rewrite_path=replace_path_ids,
+        )
+
+    return IdResolution(
+        rule=Rule.UNIDENTIFIABLE,
+        skip=skip_unmatched,
+        error=UNIDENTIFIABLE_ERROR if skip_unmatched else "",
+    )
+
+
+def rewrite_for(
+    resolution: IdResolution,
+    path: str,
+    table: Optional[Mapping[str, str]],
+    *,
+    fuzzy: bool = False,
+) -> str:
+    """Apply *resolution* to *path*, or return it unchanged.
+
+    The single place the ``rewrite_path`` flag is consulted, so no surface
+    re-implements the condition -- which is how the old code ended up with
+    four gates and three algorithms.
+    """
+    if not resolution.rewrite_path:
+        return path
+    return rewrite_path(
+        path,
+        table,
+        fuzzy=fuzzy,
+        override_key=resolution.override_key,
+        override_value=resolution.replacement,
+    )
