@@ -54,15 +54,35 @@ class StubPipeline:
 
     def __init__(self, lookup_table_dict=None, replace_path_ids=False):
         self.calls: list[tuple[str, int]] = []
+        self.source_paths: list[str | None] = []
         self.lookup_table_dict = lookup_table_dict or {}
         self.replace_path_ids = replace_path_ids
 
-    def process_dicom_bytes(self, data, file_label, output_path=None):
+    def process_dicom_bytes(self, data, file_label, output_path=None, *,
+                            source_path=None):
         self.calls.append((file_label, len(data)))
+        self.source_paths.append(source_path)
         audit = FileAuditLog(
             file_path=file_label, file_type="dicom", input_hash="stub",
         )
         return audit, b"REDACTED-" + file_label.encode()
+
+
+def test_stub_pipeline_matches_the_real_signature():
+    """The stub is only useful while it accepts what the real one accepts.
+
+    Extending ``process_dicom_bytes`` with ``source_path`` in Phase 3d broke
+    three tests here in a way that looked like a discovery bug: the CLI passed
+    an argument the stub refused, the TypeError was absorbed into a failed
+    audit, and the assertion that failed was "nothing was written".
+    """
+    import inspect
+
+    from deid_lab.pipeline.batch import BatchPipeline
+
+    real = inspect.signature(BatchPipeline.process_dicom_bytes).parameters
+    stub = inspect.signature(StubPipeline.process_dicom_bytes).parameters
+    assert set(real) - {"self"} == set(stub) - {"self"}
 
 
 @pytest.fixture(scope="module")
@@ -295,6 +315,50 @@ class TestOutputKeyMapping:
 
     IN_PREFIX = "deID/output_20260723/VISIT01/"
     OUT_PREFIX = f"s3://{BUCKET}/deID/redacted/"
+
+    def test_the_prefix_relative_path_is_what_resolves_the_id(self, s3):
+        """Phase 3d. The label is the whole URI; the resolver gets the path.
+
+        Handing the resolver the full ``s3://bucket/key`` puts the bucket and
+        every prefix component in scope for path-ID detection. With fuzzy
+        matching on, a bucket or prefix that merely *contains* a cohort ID
+        resolves as that patient, disagrees with the header and skips the file
+        as an ID conflict -- so it is never de-identified.
+        """
+        key = self.IN_PREFIX + "21/Visit_1/img.dcm"
+        put(s3, key, dicom_bytes())
+        pipeline = StubPipeline()
+
+        cli._process_s3_loose(
+            BUCKET, key, pipeline, s3, self.OUT_PREFIX, "scan",
+            input_prefix=self.IN_PREFIX,
+        )
+
+        assert pipeline.source_paths == ["21/Visit_1/img.dcm"]
+        assert pipeline.calls[0][0] == f"s3://{BUCKET}/{key}", (
+            "the label keeps the full URI, which is what the audit reports"
+        )
+
+    def test_a_key_outside_the_prefix_falls_back_to_the_whole_key(self, s3):
+        key = "somewhere/else/img.dcm"
+        put(s3, key, dicom_bytes())
+        pipeline = StubPipeline()
+
+        cli._process_s3_loose(
+            BUCKET, key, pipeline, s3, self.OUT_PREFIX, "scan",
+            input_prefix=self.IN_PREFIX,
+        )
+
+        assert pipeline.source_paths == [key]
+
+    def test_no_prefix_given_passes_the_key_unchanged(self, s3):
+        key = self.IN_PREFIX + "21/img.dcm"
+        put(s3, key, dicom_bytes())
+        pipeline = StubPipeline()
+
+        cli._process_s3_loose(BUCKET, key, pipeline, s3, self.OUT_PREFIX, "scan")
+
+        assert pipeline.source_paths == [key], "still a key, never the URI"
 
     def test_scan_mode_writes_nothing(self, s3):
         key = self.IN_PREFIX + "21/Visit_1/img.dcm"

@@ -94,14 +94,35 @@ def _list_s3_objects(
 # ────────────────────────────────────────────────────────────
 # Helpers — streaming processors
 # ────────────────────────────────────────────────────────────
-def _process_s3_loose(bucket, key, pipeline, s3_client, output_prefix, mode):
+def _process_s3_loose(bucket, key, pipeline, s3_client, output_prefix, mode,
+                      input_prefix=""):
+    """De-identify one loose S3 object.
+
+    *input_prefix* is the prefix the keys were listed under.  It is what makes
+    patient-ID resolution correct here: ``process_dicom_bytes`` is given the
+    **prefix-relative** path as ``source_path``, so only the folders below the
+    prefix are candidates for a path ID.  Passing the whole
+    ``s3://bucket/key`` URI instead puts the bucket and every prefix component
+    in scope, and with ``fuzzy_lookup`` on a bucket named
+    ``imaging-001234-prod`` resolves as patient ``001234``, disagrees with the
+    header, and skips the file as an ID conflict -- never de-identifying it.
+
+    Note the output key is still ``basename(key)``, which flattens the tree
+    and is bug #4, tracked for the runner in Phase 4.  So the blinded ID does
+    not yet reach the key; resolution being right is the half that protects
+    the data.
+    """
     from deid_lab.types import FileAuditLog
     from deid_lab.pipeline.s3_archive_handler import S3ArchiveHandler
 
     try:
         data = s3_client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        relative_key = key[len(input_prefix):] if (
+            input_prefix and key.startswith(input_prefix)
+        ) else key
         audit, out_bytes = pipeline.process_dicom_bytes(
-            data, f"s3://{bucket}/{key}", output_path=None
+            data, f"s3://{bucket}/{key}", output_path=None,
+            source_path=relative_key,
         )
         if mode == "redact" and out_bytes and output_prefix:
             ob, op = S3ArchiveHandler.parse_s3_uri(output_prefix)
@@ -479,7 +500,10 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
     try:
         if is_s3:
             for key in selected_loose:
-                audit = _process_s3_loose(bucket, key, pipeline, s3_client, s3_out, mode)
+                audit = _process_s3_loose(
+                    bucket, key, pipeline, s3_client, s3_out, mode,
+                    input_prefix=prefix,
+                )
                 all_audits.append(audit)
                 bar.update(1)
             for key in selected_archives:

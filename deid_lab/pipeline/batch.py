@@ -697,6 +697,8 @@ class BatchPipeline:
         data: bytes,
         file_label: str,
         output_path: str | None = None,
+        *,
+        source_path: str | None = None,
     ) -> tuple:
         """Process a single DICOM from raw bytes (e.g. streamed from S3).
 
@@ -709,12 +711,16 @@ class BatchPipeline:
             data: Raw DICOM file content.
             file_label: Identifier for audit/logging (e.g. S3 key).
             output_path: Optional path to persist the processed file.
+            source_path: Path used for patient-ID resolution -- the path
+                relative to the input root or S3 prefix.  Not defaulted from
+                *file_label*; see :meth:`DICOMProcessor.process_bytes` for why
+                a label must not be read as a path.
 
         Returns:
             ``(FileAuditLog, bytes | None)``
         """
         audit, output_bytes = self.dicom_processor.process_bytes(
-            data, file_label, output_path
+            data, file_label, output_path, source_path=source_path
         )
 
         # Incrementally append detected text/PII to CSV
