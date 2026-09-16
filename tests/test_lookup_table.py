@@ -432,31 +432,67 @@ class TestPathIsPartOfTheDecision:
             "the header's value, not the path's BLIND_0002"
         )
 
-    def test_source_path_defaults_to_the_label(self):
-        """No caller has to opt in for the path to be consulted."""
-        processor = build_processor(
-            enable_ocr=False, lookup_table_dict=self.TABLE,
-        )
-        ds = make_dataset(patient_id=None, patient_name=None)
+    def test_a_label_is_not_treated_as_a_path(self):
+        """``process_bytes`` needs ``source_path`` explicitly.
 
-        audit, out_bytes = processor.process_bytes(
-            dataset_bytes(ds), "PT001234/Visit_1/unit.dcm",
-        )
-
-        assert audit.success is True
-        assert out_bytes is not None
-
-    def test_a_bare_label_resolves_nothing_from_the_path(self):
-        """A filename is not a patient folder, so this stays rule 7."""
+        ``file_label`` is documented as whatever the caller found readable,
+        and for loose S3 files it is the whole ``s3://bucket/key`` URI.  If it
+        were used as a path, the bucket and every prefix component would be in
+        scope for ID detection -- see the hazard pinned below.
+        """
         processor = build_processor(
             enable_ocr=False, lookup_table_dict=self.TABLE, skip_unmatched=True,
         )
         ds = make_dataset(patient_id=None, patient_name=None)
 
-        audit, _ = processor.process_bytes(dataset_bytes(ds), "PT001234")
+        audit, _ = processor.process_bytes(
+            dataset_bytes(ds), "PT001234/Visit_1/unit.dcm",
+        )
 
-        assert audit.success is False
-        assert audit.errors == [UNIDENTIFIABLE_ERROR]
+        assert audit.errors == [UNIDENTIFIABLE_ERROR], (
+            "the label names a matching folder, but a label is not a path"
+        )
+
+    def test_a_bucket_name_cannot_hijack_the_resolution(self):
+        """The reason the label default was removed.
+
+        With fuzzy matching on -- which the pixel-complete notebook sets --
+        a bucket whose name merely *contains* a cohort ID resolved as that
+        patient, disagreed with the header, and skipped the file as an ID
+        conflict.  Rule 5 skips regardless of ``skip_unmatched``, so the file
+        was never de-identified and the run reported it as a failure nobody
+        could explain.
+        """
+        processor = build_processor(
+            enable_ocr=False,
+            lookup_table_dict={"001234": "BLIND_0001"},
+            fuzzy_lookup=True,
+            skip_unmatched=False,
+        )
+        ds = make_dataset(patient_id="PT999")
+
+        audit, out_bytes = processor.process_bytes(
+            dataset_bytes(ds),
+            "s3://imaging-001234-prod/deID/input/PT999/Visit_1/img.dcm",
+        )
+
+        assert audit.success is True, "not skipped by a bucket name"
+        assert out_bytes is not None
+
+    def test_an_explicit_source_path_still_resolves(self):
+        """Opting in is what the S3 surfaces do with the prefix-relative path."""
+        processor = build_processor(
+            enable_ocr=False, lookup_table_dict=self.TABLE, skip_unmatched=True,
+        )
+        ds = make_dataset(patient_id=None, patient_name=None)
+
+        audit, out_bytes = processor.process_bytes(
+            dataset_bytes(ds), "s3://bucket/deID/in/PT001234/Visit_1/unit.dcm",
+            source_path="PT001234/Visit_1/unit.dcm",
+        )
+
+        assert audit.success is True
+        assert out_bytes is not None
 
 
 class TestUnusableLookupTable:

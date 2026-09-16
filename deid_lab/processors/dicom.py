@@ -414,11 +414,12 @@ class DICOMProcessor:
             input_path: Path to input DICOM file
             output_path: Path to output de-identified DICOM file
             source_path: Path used for patient-ID resolution, defaulting to
-                *input_path*.  A caller that knows the input root should pass
-                the path relative to it, so that the ID resolved here is the
-                same one the caller uses to place the output -- an absolute
-                path works, but carries components above the root that could
-                coincidentally match a lookup-table key.
+                *input_path* -- which genuinely is this file's path, unlike
+                :meth:`process_bytes`'s label.  A caller that knows the input
+                root should still pass the path relative to it, so that the ID
+                resolved here is the one the caller uses to place the output:
+                an absolute path works, but carries components above the root
+                that could coincidentally match a lookup-table key.
 
         Returns:
             Audit log for the file
@@ -514,17 +515,24 @@ class DICOMProcessor:
                 S3 key or original filename).
             output_path: Optional filesystem path.  When provided the
                 processed DICOM is saved here **and** returned as bytes.
-            source_path: Path used for patient-ID resolution, defaulting to
-                *file_label*.  For an S3 key the label is usually the whole
-                key; pass the prefix-relative path when the caller knows the
-                input prefix.  See :meth:`process_file`.
+            source_path: Path used for patient-ID resolution.  **Not**
+                defaulted from *file_label*: a label is whatever the caller
+                found readable, commonly a whole ``s3://bucket/key`` URI, and
+                treating one as a path puts the bucket and every prefix
+                component in scope for ID detection.  With ``fuzzy_lookup``
+                on, a bucket named ``imaging-001234-prod`` then resolves as
+                patient ``001234`` and the file is skipped as an ID conflict
+                -- never de-identified, whatever ``skip_unmatched`` says.
+
+                Pass the path relative to the input root or prefix to enable
+                path-based resolution.  Without it the header alone decides,
+                which is how this entry point behaved before Phase 3.
 
         Returns:
             A 2-tuple ``(audit, output_bytes)`` where *output_bytes* is the
             serialised DICOM (or ``None`` when processing fails).
         """
         start_time = datetime.now()
-        source_path = source_path if source_path is not None else file_label
 
         input_hash = hashlib.sha256(data).hexdigest()
         audit = FileAuditLog(
