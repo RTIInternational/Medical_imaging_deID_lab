@@ -85,6 +85,7 @@ __all__ = [
     "SKIP_UNMATCHED_ERROR",
     "UNIDENTIFIABLE_ERROR",
     "conflict_error",
+    "require_usable_table",
     "lookup",
     "split_path",
     "find_path_id",
@@ -119,6 +120,36 @@ UNIDENTIFIABLE_ERROR = (
 def conflict_error(path_id: str, header_id: str) -> str:
     """The rule 3 / rule 5 message, naming both IDs so a report can triage."""
     return f"ID conflict: path '{path_id}' vs header '{header_id}'"
+
+
+def require_usable_table(
+    table: Optional[Mapping[str, str]], source: str
+) -> None:
+    """Raise when a table was *supplied* but yields nothing to match against.
+
+    A missing lookup-table file already raises out of the loaders.  A file
+    that exists, parses, and produces zero entries used to be indistinguishable
+    from passing no table at all -- so a header-only CSV, a single-column
+    file, or a zero-byte file meant every ID passed through unblinded while
+    the run reported success and logged ``Loaded 0 entries`` with a tick.
+
+    There is no reading of "I supplied a table, it has no usable rows, carry
+    on" that is worth supporting, and failing here matches what a missing
+    file already does.  Rule 0 is then only ever reached when no table was
+    asked for, which is what makes ``NO_TABLE_ERROR``'s wording true.
+
+    Raises:
+        ValueError: when *table* is empty.
+    """
+    if table:
+        return
+    raise ValueError(
+        f"Lookup table '{source}' was supplied but contains no usable "
+        f"entries. Expected a header row followed by at least one data row, "
+        f"with the original PatientID in the first column and the "
+        f"replacement in the second. Pass no lookup table to run without "
+        f"one."
+    )
 
 
 class Rule(IntEnum):

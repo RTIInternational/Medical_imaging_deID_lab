@@ -17,6 +17,7 @@ from tqdm import tqdm
 
 from deid_lab.recipe.parser import RecipeParser
 from deid_lab.types import FillColor, JobMetadata, FileAuditLog
+from deid_lab.ids import require_usable_table
 from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.processors.nifti import NIfTIProcessor
 from deid_lab.audit.logger import AuditLogger, ReportGenerator
@@ -135,6 +136,9 @@ class BatchPipeline:
         self.lookup_table_dict: Dict[str, str] = {}
         if lookup_table:
             self._load_lookup_table(lookup_table)
+            # A supplied-but-empty table would otherwise be indistinguishable
+            # from no table, and every ID would pass through unblinded.
+            require_usable_table(self.lookup_table_dict, lookup_table)
 
         # Parse recipe
         parser = RecipeParser()

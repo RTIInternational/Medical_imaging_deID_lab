@@ -22,7 +22,12 @@ from deid_lab.types import (
     BoundingBoxRule,
     FillColor,
 )
-from deid_lab.ids import IdResolution, Rule, resolve_ids
+from deid_lab.ids import (
+    IdResolution,
+    Rule,
+    require_usable_table,
+    resolve_ids,
+)
 from deid_lab.recipe.tag_patterns import compile_tag_pattern
 from deid_lab.redaction.fill import image_fill_context, resolve_fill
 from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
@@ -250,6 +255,9 @@ class DICOMProcessor:
             self.lookup_table_dict = dict(lookup_table_dict)
         elif lookup_table:
             self._load_lookup_table(lookup_table)
+            # Checked here rather than inside the loader, which returns early
+            # on some malformed files without reaching its own tail.
+            require_usable_table(self.lookup_table_dict, lookup_table)
 
         # --- Bounding-box rules (tag-based) --------------------------------
         if bounding_box_rules is not None:

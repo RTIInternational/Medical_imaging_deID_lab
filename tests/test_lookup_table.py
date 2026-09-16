@@ -14,6 +14,8 @@ nothing.
 """
 from __future__ import annotations
 
+import pytest
+
 from conftest import (
     StubOCR,
     StubPII,
@@ -455,3 +457,86 @@ class TestPathIsPartOfTheDecision:
 
         assert audit.success is False
         assert audit.errors == [UNIDENTIFIABLE_ERROR]
+
+
+class TestUnusableLookupTable:
+    """A table that was asked for and cannot be used stops the run.
+
+    A *missing* file already raised out of the loader.  A file that exists,
+    parses, and yields zero entries used to be indistinguishable from passing
+    no table at all: with ``skip_unmatched=False`` every ID passed through
+    unblinded while the run reported success, and the log said
+    ``Loaded 0 entries`` with a tick.
+    """
+
+    @staticmethod
+    def write(tmp_path, name, content):
+        path = tmp_path / name
+        path.write_text(content, encoding="utf-8")
+        return str(path)
+
+    def test_missing_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            build_processor(
+                enable_ocr=False,
+                lookup_table=str(tmp_path / "does_not_exist.csv"),
+            )
+
+    @pytest.mark.parametrize("name,content", [
+        ("header_only.csv", "patient_id,blinded_id\n"),
+        ("single_column.csv", "patient_id\nPT001234\n"),
+        ("zero_bytes.csv", ""),
+        ("blank_ids.csv", "patient_id,blinded_id\n,BLIND_0001\n"),
+    ], ids=["header row only", "single column", "zero bytes", "no usable rows"])
+    def test_a_table_with_no_entries_raises(self, tmp_path, name, content):
+        with pytest.raises(ValueError, match="no usable entries"):
+            build_processor(
+                enable_ocr=False,
+                lookup_table=self.write(tmp_path, name, content),
+            )
+
+    def test_the_message_names_the_file_and_the_way_out(self, tmp_path):
+        path = self.write(tmp_path, "empty.csv", "patient_id,blinded_id\n")
+        with pytest.raises(ValueError) as excinfo:
+            build_processor(enable_ocr=False, lookup_table=path)
+
+        message = str(excinfo.value)
+        assert path in message, "which file"
+        assert "first column" in message, "what it should have contained"
+        assert "Pass no lookup table" in message, "how to run without one"
+
+    def test_a_usable_table_still_loads(self, tmp_path):
+        path = self.write(
+            tmp_path, "good.csv", "patient_id,blinded_id\nPT001234,BLIND_0001\n")
+        processor = build_processor(enable_ocr=False, lookup_table=path)
+
+        assert processor.lookup_table_dict == {"PT001234": "BLIND_0001"}
+
+        ds = make_dataset(patient_id="PT001234")
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+        assert audit.tags_replaced["PatientID"] == "BLIND_0001"
+
+    def test_tab_separated_still_loads(self, tmp_path):
+        path = self.write(
+            tmp_path, "good.tsv", "patient_id\tblinded_id\nPT001234\tBLIND_0001\n")
+        processor = build_processor(enable_ocr=False, lookup_table=path)
+        assert processor.lookup_table_dict == {"PT001234": "BLIND_0001"}
+
+    def test_rule_0_is_now_only_reachable_without_a_table(self, tmp_path):
+        """Which is what makes NO_TABLE_ERROR's wording true.
+
+        It says "no lookup table was supplied".  Before this check it also
+        fired for a table that was supplied and turned out empty, sending
+        whoever read the report looking for the wrong problem.
+        """
+        with pytest.raises(ValueError):
+            build_processor(
+                enable_ocr=False, skip_unmatched=True,
+                lookup_table=self.write(tmp_path, "e.csv", "a,b\n"),
+            )
+
+        # No table at all: rule 0, and the message is accurate.
+        processor = build_processor(enable_ocr=False, skip_unmatched=True)
+        ds = make_dataset(patient_id="PT001234")
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+        assert audit.errors == [NO_TABLE_ERROR]
