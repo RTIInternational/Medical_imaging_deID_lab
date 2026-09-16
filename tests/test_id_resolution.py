@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 
 from deid_lab.ids import (
+    NO_TABLE_ERROR,
     SKIP_UNMATCHED_ERROR,
     UNIDENTIFIABLE_ERROR,
     IdResolution,
@@ -230,23 +231,55 @@ class TestRewritePath:
 
 # ======================================================= the seven rules
 class TestRule0NoTable:
-    """With no table nothing is unmatched, so nothing may be skipped.
+    """With no table nothing can resolve, so nothing is ever rewritten.
 
-    A run configured with skip_unmatched=True and no lookup table would
-    otherwise skip every file and report success having redacted nothing.
+    Whether that counts as a miss is ``skip_unmatched``'s to decide: "not in
+    the lookup table" is true of every file when there is no table.  A run
+    that asked to be restricted to a cohort should not quietly process
+    everything because its table failed to arrive.
     """
 
     @pytest.mark.parametrize("table", [None, {}])
-    @pytest.mark.parametrize("skip_unmatched", [True, False])
-    def test_proceeds_untouched(self, table, skip_unmatched):
+    def test_nothing_is_rewritten_either_way(self, table):
+        for skip_unmatched in (True, False):
+            got = resolve("PT001234", "PT001234/img.dcm", table,
+                          replace_header_ids=True, replace_path_ids=True,
+                          skip_unmatched=skip_unmatched)
+            assert got.rule is Rule.NO_TABLE
+            assert got.rewrite_header is False
+            assert got.rewrite_path is False
+            assert got.matched is False
+
+    @pytest.mark.parametrize("table", [None, {}])
+    def test_every_file_is_skipped_when_the_flag_is_set(self, table):
         got = resolve("PT001234", "PT001234/img.dcm", table,
-                      skip_unmatched=skip_unmatched)
-        assert got.rule is Rule.NO_TABLE
+                      skip_unmatched=True)
+        assert got.skip is True
+        assert got.error == NO_TABLE_ERROR
+
+    @pytest.mark.parametrize("table", [None, {}])
+    def test_proceeds_when_the_flag_is_not_set(self, table):
+        got = resolve("PT001234", "PT001234/img.dcm", table,
+                      skip_unmatched=False)
         assert got.skip is False
         assert got.error == ""
-        assert got.rewrite_header is False
-        assert got.rewrite_path is False
-        assert got.matched is False
+
+    def test_the_message_names_the_configuration_not_the_file(self):
+        """Every file in such a run carries it, so it must say what to change.
+
+        Distinct from SKIP_UNMATCHED_ERROR: that one means this file's ID was
+        looked up and missed, which is a fact about the data.  This one is a
+        fault in the run.
+        """
+        got = resolve("PT001234", "img.dcm", None, skip_unmatched=True)
+        assert got.error != SKIP_UNMATCHED_ERROR
+        assert "skip_unmatched=False" in got.error, "the remedy is in the text"
+
+    @pytest.mark.parametrize("header", [None, "", "   ", "PT001234"])
+    def test_applies_to_every_file_regardless_of_its_header(self, header):
+        got = resolve(header, "img.dcm", None, skip_unmatched=True)
+        assert got.rule is Rule.NO_TABLE
+        assert got.skip is True
 
 
 class TestRule1HeaderOnly:

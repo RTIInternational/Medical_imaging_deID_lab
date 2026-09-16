@@ -22,14 +22,22 @@ convention, which buys only error-message precision.
 
 The seven rules
 ---------------
-All of them presuppose a non-empty lookup table.  **With no table the
-resolver always returns proceed-untouched** regardless of ``skip_unmatched``
--- there is nothing to match against, so nothing is unmatched.  Getting this
-wrong would skip every file in a run configured with ``skip_unmatched=True``
-and no table, and the run would report success having redacted nothing.
+Rules 1-7 presuppose a non-empty lookup table.  Rule 0 covers every file when
+there is none: nothing can be resolved, so nothing is rewritten, and
+``skip_unmatched`` decides whether that counts as a miss.
+
+**With no table and skip_unmatched=True, every file is skipped.**  That is
+deliberate.  "Skip files whose PatientID is not in the lookup table" is
+literally true of every file when the table is absent, and a run that asked
+to be restricted to a cohort should not quietly process everything because
+its table failed to arrive -- exporting de-identified files from outside the
+cohort is the worse outcome.  It is also loud: every file is reported skipped
+carrying ``NO_TABLE_ERROR``, which names the *configuration* rather than the
+file, so the cause is in the report rather than inferred from an empty
+output directory.  **To process without a table, set skip_unmatched=False.**
 
   #  Header      Path ID   Behaviour
-  0  --          --        no table: proceed, nothing touched
+  0  --          --        no table: nothing rewritten; skip_unmatched decides
   1  in table    absent    replace header; path unchanged
   2  in table    same key  replace header and path
   3  in table    other key CONFLICT, header wins: replace both with the
@@ -73,6 +81,7 @@ __all__ = [
     "Rule",
     "PathId",
     "IdResolution",
+    "NO_TABLE_ERROR",
     "SKIP_UNMATCHED_ERROR",
     "UNIDENTIFIABLE_ERROR",
     "conflict_error",
@@ -88,6 +97,16 @@ __all__ = [
 # ---------------------------------------------------------------- errors
 # Kept verbatim: reports and tests match on it, at both entry points.
 SKIP_UNMATCHED_ERROR = "Skipped: PatientID not found in lookup table"
+
+# Rule 0 with skip_unmatched set. Distinct from SKIP_UNMATCHED_ERROR because
+# this one is a configuration fault, not a property of the file: every file
+# in the run carries it, and the remedy is in the message rather than in the
+# data.  Phase 4's validate() should refuse the combination at preflight, so
+# that a run does not have to start to find out.
+NO_TABLE_ERROR = (
+    "Skipped: skip_unmatched is set but no lookup table was supplied, so "
+    "nothing can match. Set skip_unmatched=False to process without a table."
+)
 
 # Covers rules 7 and the "path ID not in the table" case that cannot be
 # distinguished from it.  Worded so it claims no precision it does not have.
@@ -308,11 +327,16 @@ def resolve_ids(
         fuzzy: Enable substring matching (``fuzzy_lookup``).
         replace_header_ids: Rewrite PatientID / PatientName on a match.
         replace_path_ids: Rewrite matching path components on a match.
-        skip_unmatched: Skip files that do not resolve.  Ignored when there
-            is no table, and overridden by rule 5, which always skips.
+        skip_unmatched: Skip files that do not resolve.  With no table that
+            is every file -- see rule 0 in the module docstring.  Rule 5
+            skips regardless of it.
     """
     if not table:
-        return IdResolution(rule=Rule.NO_TABLE, skip=False)
+        return IdResolution(
+            rule=Rule.NO_TABLE,
+            skip=skip_unmatched,
+            error=NO_TABLE_ERROR if skip_unmatched else "",
+        )
 
     has_header = bool(header_id)
     header_text = header_id.strip() if header_id is not None else None

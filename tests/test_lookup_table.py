@@ -24,6 +24,7 @@ from conftest import (
 )
 
 from deid_lab.ids import (
+    NO_TABLE_ERROR,
     SKIP_UNMATCHED_ERROR,
     UNIDENTIFIABLE_ERROR,
     conflict_error,
@@ -184,7 +185,28 @@ class TestSkipUnmatched:
         assert ocr.call_count == 1
 
     def test_no_lookup_table_means_no_replacement_and_no_skip(self):
-        """With no table configured the whole block is bypassed."""
+        """With no table and the flag off, the whole block is bypassed."""
+        ocr = StubOCR()
+        processor = build_processor(
+            ocr=ocr, pii=StubPII(), enable_ocr=True, skip_unmatched=False,
+        )
+        ds = make_dataset(patient_id="PT001234")
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.success is True
+        assert audit.errors == []
+        assert audit.tags_replaced == {}
+        assert ocr.call_count == 1
+
+    def test_no_lookup_table_with_the_flag_set_skips_everything(self):
+        """Rule 0. Asking to filter by a table you did not supply filters all.
+
+        The alternative -- processing everything because the table is absent
+        -- exports de-identified files from outside the intended cohort, and
+        does it quietly.  So the combination fails loudly instead, with a
+        message naming the configuration rather than the file.
+        """
         ocr = StubOCR()
         processor = build_processor(
             ocr=ocr, pii=StubPII(), enable_ocr=True, skip_unmatched=True,
@@ -193,31 +215,21 @@ class TestSkipUnmatched:
 
         audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
 
-        assert audit.success is True
-        assert audit.tags_replaced == {}
-        assert ocr.call_count == 1
+        assert audit.success is False
+        assert audit.errors == [NO_TABLE_ERROR]
+        assert out_bytes is None
+        assert ocr.call_count == 0
 
-    def test_no_lookup_table_never_skips_even_with_no_patient_id(self):
-        """Rule 0, and the reason rule 7 is not allowed to fire without a table.
+    def test_the_no_table_skip_does_not_depend_on_the_header(self):
+        """Nothing can be checked, so it applies to every file in the run."""
+        processor = build_processor(enable_ocr=False, skip_unmatched=True)
 
-        This is the pixel-complete notebook's own configuration:
-        ``SKIP_UNMATCHED_IDS = True`` with ``USE_LOOKUP_TABLE = False``.  If
-        a missing ID counted as unidentifiable here, every file in such a run
-        would be skipped and the run would report success having redacted
-        nothing -- the exact failure this module's docstring warns about.
-        """
-        ocr = StubOCR()
-        processor = build_processor(
-            ocr=ocr, pii=StubPII(), enable_ocr=True, skip_unmatched=True,
-        )
-        ds = make_dataset(patient_id=None, patient_name=None)
-
-        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
-
-        assert audit.success is True, "nothing to match against, so nothing is unmatched"
-        assert audit.errors == []
-        assert out_bytes is not None
-        assert ocr.call_count == 1
+        for patient_id in (None, "", "PT001234"):
+            ds = make_dataset(patient_id=patient_id, patient_name=None)
+            audit, out_bytes = processor.process_bytes(
+                dataset_bytes(ds), "unit.dcm")
+            assert audit.errors == [NO_TABLE_ERROR], f"patient_id={patient_id!r}"
+            assert out_bytes is None
 
 
 class TestFuzzyLookup:
