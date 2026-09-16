@@ -275,8 +275,11 @@ def main():
     print(f"  GLiNER active: {detector.use_gliner}")
     print(f"  custom patterns: {sorted(detector.custom_pii_patterns) or 'none'}")
     baseline = OCREngine(use_gpu=False, enhanced_small_text=False)
+    # One dict, not splatted kwargs: 4b07917 collapsed det_upscale/det_invert/
+    # rec_* into a single enhanced_config parameter and this call was not
+    # updated, so it raised TypeError before reading a file.
     enhanced = OCREngine(use_gpu=False, enhanced_small_text=True,
-                         **(ENHANCED_CONFIG or {}))
+                         enhanced_config=ENHANCED_CONFIG)
     print()
 
     new_file = not os.path.exists(OUTPUT_CSV)
