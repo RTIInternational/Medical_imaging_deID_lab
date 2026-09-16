@@ -22,6 +22,7 @@ from deid_lab.types import (
     BoundingBoxRule,
     FillColor,
 )
+from deid_lab.ids import IdResolution, Rule, resolve_ids
 from deid_lab.recipe.tag_patterns import compile_tag_pattern
 from deid_lab.redaction.fill import image_fill_context, resolve_fill
 from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
@@ -140,6 +141,7 @@ class DICOMProcessor:
         match_patient_tags: bool = False,
         fuzzy_lookup: bool = False,
         skip_unmatched: bool = False,
+        replace_header_ids: bool = True,
         enhanced_small_text: bool = False,
         ocr_enhanced_config: Optional[dict] = None,
         use_gliner: bool = True,
@@ -187,6 +189,15 @@ class DICOMProcessor:
             skip_unmatched: If True, skip files whose PatientID is not
                 found in the lookup table (exact or fuzzy).  The file
                 will not be pixel-processed or written to output.
+                Ignored when no lookup table is supplied -- with nothing to
+                match against, nothing is unmatched.
+            replace_header_ids: If True (the default, and today's behaviour),
+                write the lookup value into PatientID and PatientName on a
+                match.  Set False to use the lookup table purely as a cohort
+                filter: matching and ``skip_unmatched`` still apply, but no
+                ID is rewritten.  Independent of ``replace_path_ids`` on
+                :class:`~deid_lab.pipeline.batch.BatchPipeline`, which
+                governs the output path; see :mod:`deid_lab.ids`.
             enhanced_small_text: Request the two-pass small-text OCR path
                 (detection on an upscaled image, then several recognition
                 variants per box, unioned).  Recovers burned-in text near the
@@ -229,6 +240,7 @@ class DICOMProcessor:
         self.match_patient_tags = match_patient_tags
         self.fuzzy_lookup = fuzzy_lookup
         self.skip_unmatched = skip_unmatched
+        self.replace_header_ids = replace_header_ids
         self.compression = (compression or "none").lower()
         self._validate_compression_method()
         
@@ -350,30 +362,6 @@ class DICOMProcessor:
             logger.error(f"Error loading lookup table {lookup_table_path}: {e}")
             raise
 
-    def _fuzzy_lookup_match(self, patient_id: str):
-        """Find a partial match for *patient_id* in the lookup table.
-
-        Checks whether any lookup-table key appears as a case-insensitive
-        substring of *patient_id*.  When multiple keys match, the longest
-        key wins (most specific match).
-
-        Args:
-            patient_id: The PatientID string from the DICOM file.
-
-        Returns:
-            A ``(matched_key, lookup_id)`` tuple, or ``(None, None)`` when
-            no partial match is found.
-        """
-        pid_lower = patient_id.lower()
-        best_key = None
-        best_id = None
-        for key, lookup_id in self.lookup_table_dict.items():
-            if key.lower() in pid_lower:
-                if best_key is None or len(key) > len(best_key):
-                    best_key = key
-                    best_id = lookup_id
-        return best_key, best_id
-
     @staticmethod
     def _warn_if_not_dicom(header: bytes, label: str) -> None:
         """Warn when the DICM prefix is absent, without refusing the file.
@@ -395,7 +383,13 @@ class DICOMProcessor:
                 label,
             )
 
-    def process_file(self, input_path: str, output_path: str) -> FileAuditLog:
+    def process_file(
+        self,
+        input_path: str,
+        output_path: str,
+        *,
+        source_path: Optional[str] = None,
+    ) -> FileAuditLog:
         """
         De-identify a DICOM file.
 
@@ -411,11 +405,18 @@ class DICOMProcessor:
         Args:
             input_path: Path to input DICOM file
             output_path: Path to output de-identified DICOM file
+            source_path: Path used for patient-ID resolution, defaulting to
+                *input_path*.  A caller that knows the input root should pass
+                the path relative to it, so that the ID resolved here is the
+                same one the caller uses to place the output -- an absolute
+                path works, but carries components above the root that could
+                coincidentally match a lookup-table key.
 
         Returns:
             Audit log for the file
         """
         start_time = datetime.now()
+        source_path = source_path if source_path is not None else input_path
         audit = FileAuditLog(
             file_path=input_path,
             file_type="dicom",
@@ -436,10 +437,9 @@ class DICOMProcessor:
             )
 
             # Apply header de-identification
-            should_continue = self._apply_header_actions(dcm, audit)
+            should_continue = self._apply_header_actions(dcm, audit, source_path)
             if not should_continue:
                 audit.success = False
-                audit.errors.append("Skipped: PatientID not found in lookup table")
                 audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
                 return audit
 
@@ -485,6 +485,8 @@ class DICOMProcessor:
         data: bytes,
         file_label: str,
         output_path: Optional[str] = None,
+        *,
+        source_path: Optional[str] = None,
     ) -> Tuple[FileAuditLog, Optional[bytes]]:
         """Process a DICOM file from raw bytes without requiring disk I/O.
 
@@ -499,12 +501,17 @@ class DICOMProcessor:
                 S3 key or original filename).
             output_path: Optional filesystem path.  When provided the
                 processed DICOM is saved here **and** returned as bytes.
+            source_path: Path used for patient-ID resolution, defaulting to
+                *file_label*.  For an S3 key the label is usually the whole
+                key; pass the prefix-relative path when the caller knows the
+                input prefix.  See :meth:`process_file`.
 
         Returns:
             A 2-tuple ``(audit, output_bytes)`` where *output_bytes* is the
             serialised DICOM (or ``None`` when processing fails).
         """
         start_time = datetime.now()
+        source_path = source_path if source_path is not None else file_label
 
         input_hash = hashlib.sha256(data).hexdigest()
         audit = FileAuditLog(
@@ -527,10 +534,9 @@ class DICOMProcessor:
             )
 
             # Apply header de-identification
-            should_continue = self._apply_header_actions(dcm, audit)
+            should_continue = self._apply_header_actions(dcm, audit, source_path)
             if not should_continue:
                 audit.success = False
-                audit.errors.append("Skipped: PatientID not found in lookup table")
                 audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
                 return audit, output_bytes
 
@@ -575,63 +581,122 @@ class DICOMProcessor:
         audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
         return audit, output_bytes
 
-    def _apply_header_actions(self, dcm: Dataset, audit: FileAuditLog) -> bool:
+    def _apply_id_resolution(
+        self,
+        dcm: Dataset,
+        audit: FileAuditLog,
+        source_path: Optional[str] = None,
+    ) -> IdResolution:
+        """Resolve this file's patient ID and rewrite the header accordingly.
+
+        The decision itself lives in :mod:`deid_lab.ids`, which is pure and
+        carries the whole table of rules; this method only applies it.  The
+        skip reason is appended to ``audit.errors`` here rather than by each
+        caller, because the message belongs to the decision -- the two entry
+        points used to spell out the same string separately, which is how
+        three distinct reasons would have become six call sites.
+
+        ``replace_path_ids`` is deliberately not passed: this method rewrites
+        no paths, and the resolver guarantees that neither replacement flag
+        can change which rule fires or whether the file is skipped.  So the
+        header decision made here and the output-path decision made by the
+        caller that owns the input root are the same decision.
+
+        Args:
+            source_path: The file's path, used to resolve an ID from the
+                folder structure when the header carries none, and to detect
+                a header/path disagreement.  Surfaces that know an input root
+                should pass the path *relative* to it.
+        """
+        # Truthiness of the raw value decides present vs absent, exactly as
+        # before: a whitespace-only PatientID is present and then fails to
+        # match, rather than being treated as anonymous.
+        raw_patient_id = getattr(dcm, "PatientID", None)
+        resolution = resolve_ids(
+            str(raw_patient_id) if raw_patient_id else None,
+            source_path,
+            self.lookup_table_dict,
+            fuzzy=self.fuzzy_lookup,
+            replace_header_ids=self.replace_header_ids,
+            skip_unmatched=self.skip_unmatched,
+        )
+
+        if resolution.error:
+            audit.errors.append(resolution.error)
+
+        if resolution.skip:
+            logger.warning("Skipping %s -- %s", audit.file_path, resolution.error)
+            return resolution
+
+        if resolution.conflict:
+            # Proceeds, but the file carries the header's blinded ID while
+            # its folder named someone else: worth seeing in the log, not
+            # only in the audit.
+            logger.warning(
+                "ID conflict on %s: path '%s' vs header '%s' -- the header "
+                "wins, so the output ID is '%s'",
+                audit.file_path, resolution.path_id, resolution.header_id,
+                resolution.replacement,
+            )
+
+        if resolution.rewrite_header and resolution.replacement:
+            try:
+                dcm.PatientID = resolution.replacement
+                dcm.PatientName = resolution.replacement
+                audit.tags_replaced["PatientID"] = resolution.replacement
+                audit.tags_replaced["PatientName"] = resolution.replacement
+                if resolution.matched_key == resolution.header_id:
+                    logger.info(
+                        "Replaced PatientID '%s' with '%s'",
+                        resolution.header_id, resolution.replacement,
+                    )
+                else:
+                    logger.info(
+                        "Fuzzy lookup: PatientID '%s' partially matched key "
+                        "'%s' -> '%s'",
+                        resolution.header_id, resolution.matched_key,
+                        resolution.replacement,
+                    )
+            except Exception as e:
+                # The ID did not get blinded, so record it in the audit as
+                # well as the log; the old code logged and moved on.
+                logger.warning("Error replacing PatientID/PatientName: %s", e)
+                audit.errors.append(f"PatientID replacement failed: {e}")
+        elif resolution.rule is Rule.PATH_ONLY:
+            logger.info(
+                "No PatientID in the header; resolved '%s' from the path, "
+                "and the header stays empty", resolution.path_id,
+            )
+        elif resolution.rule is Rule.UNMATCHED:
+            logger.warning(
+                "PatientID '%s' not found in lookup table; it passes through "
+                "unchanged", resolution.header_id,
+            )
+        elif resolution.rule is Rule.UNIDENTIFIABLE:
+            logger.warning(
+                "No PatientID in the header and no path component matched "
+                "the lookup table; no ID was blinded"
+            )
+
+        return resolution
+
+    def _apply_header_actions(
+        self,
+        dcm: Dataset,
+        audit: FileAuditLog,
+        source_path: Optional[str] = None,
+    ) -> bool:
         """Apply header de-identification actions.
 
+        Args:
+            source_path: Passed through to :meth:`_apply_id_resolution`.
+
         Returns:
-            True if processing should continue, False if the file
-            should be skipped (only when skip_unmatched is enabled
-            and no lookup table match was found).
+            True if processing should continue, False if the file should be
+            skipped.  On False the reason is already in ``audit.errors``.
         """
-        # Apply lookup table replacement for PatientID and PatientName
-        if self.lookup_table_dict:
-            try:
-                # Get current PatientID
-                current_patient_id = getattr(dcm, 'PatientID', None)
-                
-                if current_patient_id:
-                    # Convert to string and strip whitespace
-                    current_patient_id_str = str(current_patient_id).strip()
-                    
-                    # Look up the replacement ID (exact match first)
-                    if current_patient_id_str in self.lookup_table_dict:
-                        lookup_id = self.lookup_table_dict[current_patient_id_str]
-                        
-                        # Replace both PatientID and PatientName with the lookup ID
-                        dcm.PatientID = lookup_id
-                        dcm.PatientName = lookup_id
-                        
-                        audit.tags_replaced['PatientID'] = lookup_id
-                        audit.tags_replaced['PatientName'] = lookup_id
-                        
-                        logger.info(f"Replaced PatientID '{current_patient_id_str}' with '{lookup_id}'")
-                    elif self.fuzzy_lookup:
-                        matched_key, lookup_id = self._fuzzy_lookup_match(current_patient_id_str)
-                        if matched_key is not None:
-                            dcm.PatientID = lookup_id
-                            dcm.PatientName = lookup_id
-                            
-                            audit.tags_replaced['PatientID'] = lookup_id
-                            audit.tags_replaced['PatientName'] = lookup_id
-                            
-                            logger.info(
-                                f"Fuzzy lookup: PatientID '{current_patient_id_str}' "
-                                f"partially matched key '{matched_key}' -> '{lookup_id}'"
-                            )
-                        else:
-                            logger.warning(f"PatientID '{current_patient_id_str}' not found in lookup table (exact or fuzzy)")
-                            if self.skip_unmatched:
-                                return False
-                    else:
-                        logger.warning(f"PatientID '{current_patient_id_str}' not found in lookup table")
-                        if self.skip_unmatched:
-                            return False
-                else:
-                    logger.warning("No PatientID found in DICOM file")
-                    
-            except Exception as e:
-                logger.warning(f"Error applying lookup table replacement: {e}")
-        
+        if self._apply_id_resolution(dcm, audit, source_path).skip:
+            return False
         # Apply BLANK and REPLACE actions
         for action in self.recipe.header_actions:
             try:

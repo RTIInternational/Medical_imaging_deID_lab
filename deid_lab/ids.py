@@ -268,6 +268,11 @@ class IdResolution:
     path_id: Optional[str] = None        # None when none was detected
     replacement: Optional[str] = None    # the value to write
     source: str = ""                     # "header" | "path" | ""
+    # The table key the authoritative ID resolved through.  Equal to the ID
+    # itself on an exact match; under fuzzy matching it is the substring that
+    # matched, which is the only way a log line can say *why* a substitution
+    # happened.
+    matched_key: Optional[str] = None
     rewrite_header: bool = False
     rewrite_path: bool = False
     override_key: Optional[str] = None
@@ -335,6 +340,7 @@ def resolve_ids(
             path_id=path_id.text if path_id else None,
             replacement=header_value,
             source="header",
+            matched_key=header_key,
             rewrite_header=replace_header_ids,
             # Rule 1 has no path ID to rewrite, so asking for one is a no-op
             # rather than a special case.
@@ -370,6 +376,7 @@ def resolve_ids(
             path_id=path_id.text,
             replacement=path_id.replacement,
             source="path",
+            matched_key=path_id.matched_key,
             # The header stays absent; there is nothing there to rewrite.
             rewrite_header=False,
             rewrite_path=replace_path_ids,

@@ -1,10 +1,16 @@
-"""Characterisation: PatientID lookup replacement and skip_unmatched (Phase 0a).
+"""PatientID lookup replacement and skip_unmatched.
 
-The ``skip_unmatched`` early return lives at the *top* of
-``_apply_header_actions``, before the BLANK / REPLACE / REMOVE loops and long
-before pixel redaction.  A skipped file therefore gets nothing done to it at
-all and produces no output -- which is what makes a mis-set lookup table look
-like a successful run that redacted nothing.
+Characterisation from Phase 0a, re-specified in Phase 3b where the decision
+moved into :mod:`deid_lab.ids`.  The rules themselves are specified there,
+against the pure resolver; what these tests cover is the processor *applying*
+them -- the header actually rewritten, the file actually not written, OCR
+actually not run.
+
+The skip still happens at the *top* of ``_apply_header_actions``, before the
+BLANK / REPLACE / REMOVE loops and long before pixel redaction.  A skipped
+file therefore gets nothing done to it at all and produces no output -- which
+is what makes a mis-set lookup table look like a successful run that redacted
+nothing.
 """
 from __future__ import annotations
 
@@ -15,6 +21,12 @@ from conftest import (
     dataset_bytes,
     make_dataset,
     recipe_with,
+)
+
+from deid_lab.ids import (
+    SKIP_UNMATCHED_ERROR,
+    UNIDENTIFIABLE_ERROR,
+    conflict_error,
 )
 
 
@@ -123,13 +135,14 @@ class TestSkipUnmatched:
         result = pydicom.dcmread(io.BytesIO(out_bytes), force=True)
         assert result.PatientID == "PT001234"
 
-    def test_missing_patient_id_is_not_skipped(self):
-        """A file with no PatientID at all passes through even with the flag on.
+    def test_missing_patient_id_is_skipped_as_unidentifiable(self):
+        """Phase 3, rule 7. This reverses the behaviour Phase 0a pinned.
 
-        ``skip_unmatched`` only fires on the *unmatched* branch.  A dataset
-        carrying no PatientID falls into a separate branch that logs a warning
-        and continues, so it is processed and written normally.  Pinned because
-        it is the opposite of what the flag name suggests.
+        A file with no PatientID used to pass through with a warning, because
+        ``skip_unmatched`` fired only on the *unmatched* branch and a missing
+        ID fell into a different one.  It is now skipped, with its own
+        message: a file nothing can identify cannot be checked against the
+        cohort, and processing it anyway was the quiet option.
         """
         ocr = StubOCR()
         processor = build_processor(
@@ -143,7 +156,30 @@ class TestSkipUnmatched:
 
         audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
 
-        assert audit.success is True, "not skipped despite skip_unmatched=True"
+        assert audit.success is False
+        assert audit.errors == [UNIDENTIFIABLE_ERROR]
+        assert audit.errors != [SKIP_UNMATCHED_ERROR], (
+            "distinct from an unmatched ID, so a report can separate them"
+        )
+        assert out_bytes is None
+        assert ocr.call_count == 0
+
+    def test_missing_patient_id_passes_through_without_the_flag(self):
+        """Rule 7 with ``skip_unmatched=False``: processed, nothing recorded."""
+        ocr = StubOCR()
+        processor = build_processor(
+            ocr=ocr,
+            pii=StubPII(),
+            enable_ocr=True,
+            lookup_table_dict={"PT999999": "BLIND_0001"},
+            skip_unmatched=False,
+        )
+        ds = make_dataset(patient_id=None, patient_name=None)
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.success is True
+        assert audit.errors == []
         assert out_bytes is not None
         assert ocr.call_count == 1
 
@@ -159,6 +195,28 @@ class TestSkipUnmatched:
 
         assert audit.success is True
         assert audit.tags_replaced == {}
+        assert ocr.call_count == 1
+
+    def test_no_lookup_table_never_skips_even_with_no_patient_id(self):
+        """Rule 0, and the reason rule 7 is not allowed to fire without a table.
+
+        This is the pixel-complete notebook's own configuration:
+        ``SKIP_UNMATCHED_IDS = True`` with ``USE_LOOKUP_TABLE = False``.  If
+        a missing ID counted as unidentifiable here, every file in such a run
+        would be skipped and the run would report success having redacted
+        nothing -- the exact failure this module's docstring warns about.
+        """
+        ocr = StubOCR()
+        processor = build_processor(
+            ocr=ocr, pii=StubPII(), enable_ocr=True, skip_unmatched=True,
+        )
+        ds = make_dataset(patient_id=None, patient_name=None)
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.success is True, "nothing to match against, so nothing is unmatched"
+        assert audit.errors == []
+        assert out_bytes is not None
         assert ocr.call_count == 1
 
 
@@ -231,3 +289,157 @@ class TestFuzzyLookup:
         audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
 
         assert audit.tags_replaced["PatientID"] == "EXACT"
+
+
+class TestCohortFilterMode:
+    """``replace_header_ids=False``: the table filters, the IDs stay put.
+
+    Impossible before Phase 3 -- supplying a table forced header replacement,
+    because the only gate was ``if self.lookup_table_dict:``.
+    """
+
+    def test_a_match_is_not_rewritten(self):
+        processor = build_processor(
+            enable_ocr=False,
+            lookup_table_dict={"PT001234": "BLIND_0001"},
+            replace_header_ids=False,
+        )
+        ds = make_dataset(patient_id="PT001234", patient_name="DOE^JANE")
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.success is True
+        assert audit.tags_replaced == {}, "matched, but nothing rewritten"
+
+        import io
+
+        import pydicom
+
+        result = pydicom.dcmread(io.BytesIO(out_bytes), force=True)
+        assert result.PatientID == "PT001234"
+        assert str(result.PatientName) == "DOE^JANE"
+
+    def test_the_unmatched_are_still_skipped(self):
+        """Filtering is the point: the flag governs rewriting, not matching."""
+        ocr = StubOCR()
+        processor = build_processor(
+            ocr=ocr, pii=StubPII(), enable_ocr=True,
+            lookup_table_dict={"PT999999": "BLIND_0001"},
+            replace_header_ids=False,
+            skip_unmatched=True,
+        )
+        ds = make_dataset(patient_id="PT001234")
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.success is False
+        assert audit.errors == [SKIP_UNMATCHED_ERROR]
+        assert out_bytes is None
+        assert ocr.call_count == 0
+
+    def test_default_still_replaces(self):
+        """The flag defaults to today's behaviour, so nothing migrates."""
+        processor = build_processor(
+            enable_ocr=False, lookup_table_dict={"PT001234": "BLIND_0001"},
+        )
+        ds = make_dataset(patient_id="PT001234")
+
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        assert audit.tags_replaced["PatientID"] == "BLIND_0001"
+
+
+class TestPathIsPartOfTheDecision:
+    """The processor resolves against the path as well as the header.
+
+    Before Phase 3 these two facts lived in different modules that never
+    spoke: ``_apply_header_actions`` saw the header and not the path,
+    ``_replace_ids_in_path`` the path and not the header.  So a header/path
+    disagreement could not be detected at all.
+    """
+
+    TABLE = {"PT001234": "BLIND_0001", "PT009999": "BLIND_0002"}
+
+    def test_the_path_supplies_the_id_when_the_header_has_none(self):
+        """Rule 6. The path resolves, and the header is left empty."""
+        processor = build_processor(
+            enable_ocr=False, lookup_table_dict=self.TABLE, skip_unmatched=True,
+        )
+        ds = make_dataset(patient_id=None, patient_name=None)
+
+        audit, out_bytes = processor.process_bytes(
+            dataset_bytes(ds), "unit.dcm",
+            source_path="PT001234/Visit_1/unit.dcm",
+        )
+
+        assert audit.success is True, "identified via the path, so not skipped"
+        assert audit.tags_replaced == {}, "the header stays absent"
+        assert out_bytes is not None
+
+    def test_an_unmatched_header_over_a_matched_path_always_skips(self):
+        """Rule 5, the linkage-corruption guard.
+
+        Processing it would write the file into the path ID's folder while
+        its header names someone else.
+        """
+        ocr = StubOCR()
+        processor = build_processor(
+            ocr=ocr, pii=StubPII(), enable_ocr=True,
+            lookup_table_dict=self.TABLE,
+            skip_unmatched=False,          # deliberately off
+        )
+        ds = make_dataset(patient_id="PT777777")
+
+        audit, out_bytes = processor.process_bytes(
+            dataset_bytes(ds), "unit.dcm",
+            source_path="PT001234/Visit_1/unit.dcm",
+        )
+
+        assert audit.success is False, "skips whatever skip_unmatched says"
+        assert audit.errors == [conflict_error("PT001234", "PT777777")]
+        assert out_bytes is None
+        assert ocr.call_count == 0
+
+    def test_a_conflict_is_recorded_and_the_header_wins(self):
+        """Rule 3. Processed, with the discrepancy in the audit."""
+        processor = build_processor(
+            enable_ocr=False, lookup_table_dict=self.TABLE,
+        )
+        ds = make_dataset(patient_id="PT001234")
+
+        audit, out_bytes = processor.process_bytes(
+            dataset_bytes(ds), "unit.dcm",
+            source_path="PT009999/Visit_1/unit.dcm",
+        )
+
+        assert audit.success is True, "recorded, not skipped"
+        assert audit.errors == [conflict_error("PT009999", "PT001234")]
+        assert audit.tags_replaced["PatientID"] == "BLIND_0001", (
+            "the header's value, not the path's BLIND_0002"
+        )
+
+    def test_source_path_defaults_to_the_label(self):
+        """No caller has to opt in for the path to be consulted."""
+        processor = build_processor(
+            enable_ocr=False, lookup_table_dict=self.TABLE,
+        )
+        ds = make_dataset(patient_id=None, patient_name=None)
+
+        audit, out_bytes = processor.process_bytes(
+            dataset_bytes(ds), "PT001234/Visit_1/unit.dcm",
+        )
+
+        assert audit.success is True
+        assert out_bytes is not None
+
+    def test_a_bare_label_resolves_nothing_from_the_path(self):
+        """A filename is not a patient folder, so this stays rule 7."""
+        processor = build_processor(
+            enable_ocr=False, lookup_table_dict=self.TABLE, skip_unmatched=True,
+        )
+        ds = make_dataset(patient_id=None, patient_name=None)
+
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "PT001234")
+
+        assert audit.success is False
+        assert audit.errors == [UNIDENTIFIABLE_ERROR]
