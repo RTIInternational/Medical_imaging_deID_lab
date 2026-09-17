@@ -642,6 +642,8 @@ class DICOMProcessor:
             skip_unmatched=self.skip_unmatched,
         )
 
+        audit.id_resolution = resolution.as_audit_dict()
+
         if resolution.error:
             audit.errors.append(resolution.error)
 

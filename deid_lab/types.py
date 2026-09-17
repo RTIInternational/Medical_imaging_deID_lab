@@ -141,6 +141,13 @@ class FileAuditLog:
     # Non-empty means some frames were never OCR'd and carry an earlier
     # layout's boxes -- a coverage gap that would otherwise be invisible.
     transitions_dropped: List[Dict[str, int]] = field(default_factory=list)
+    # Which rule of deid_lab.ids decided this file's patient ID, and what it
+    # saw. errors already carries the skip messages, but counting them would
+    # mean matching on their text, and a header/path disagreement has two IDs
+    # that no message format can be relied on to carry. See
+    # IdResolution.as_audit_dict. Empty when resolution did not run, i.e. for
+    # a non-DICOM file.
+    id_resolution: Dict[str, Any] = field(default_factory=dict)
     processing_time_sec: float = 0.0
     errors: List[str] = field(default_factory=list)
     success: bool = True

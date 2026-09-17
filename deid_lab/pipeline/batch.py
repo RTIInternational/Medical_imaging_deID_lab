@@ -690,7 +690,35 @@ class BatchPipeline:
                 success=False,
             )
 
+        self._warn_on_resolution_divergence(resolution, audit, output_path)
         return audit
+
+    @staticmethod
+    def _warn_on_resolution_divergence(
+        resolution, audit: FileAuditLog, output_path: str
+    ) -> None:
+        """Check that the peek and the processor reached the same decision.
+
+        They resolve the same pure function over the same table and the same
+        source path, so they agree unless the peek could not read the header
+        the processor then read -- a file whose PatientID sits past whatever
+        made the peek give up.  When that happens the output was *placed* by
+        one decision and the header *blinded* by another, which is worth a
+        line in the log because nothing else would show it.
+
+        Not an error: the file is de-identified either way, and the processor's
+        decision is the authoritative one for the header.  What can be wrong is
+        the folder it landed in.
+        """
+        recorded = (audit.id_resolution or {}).get("rule")
+        if not recorded or recorded == resolution.rule.name:
+            return
+        logger.warning(
+            "ID resolution disagreed for %s: the output path was chosen by "
+            "rule %s but the header was decided by rule %s. The file is at "
+            "%s; its folder may not match its blinded ID.",
+            audit.file_path, resolution.rule.name, recorded, output_path,
+        )
 
     def process_dicom_bytes(
         self,

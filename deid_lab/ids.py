@@ -333,6 +333,28 @@ class IdResolution:
         """True when an ID resolved against the table, whatever was rewritten."""
         return self.replacement is not None
 
+    def as_audit_dict(self) -> dict:
+        """The JSON-safe record for ``FileAuditLog.id_resolution``.
+
+        ``audit.errors`` already carries the three skip messages, but a report
+        that wants to *count* them would have to match on their text.  This
+        gives it the rule by name, and the two disagreeing IDs when they
+        disagree, which no message format can be relied on to carry.
+
+        The shape lives here rather than in the audit logger so that adding a
+        rule cannot quietly stop being reported.
+        """
+        return {
+            "rule": self.rule.name,
+            "source": self.source,
+            "header_id": self.header_id,
+            "path_id": self.path_id,
+            "matched_key": self.matched_key,
+            "replacement": self.replacement,
+            "conflict": self.conflict,
+            "skipped": self.skip,
+        }
+
 
 def resolve_ids(
     header_id: Optional[str],

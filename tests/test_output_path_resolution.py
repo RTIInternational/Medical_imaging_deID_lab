@@ -463,3 +463,59 @@ class TestTheArchiveFlowRewritesOnce:
         assert "replace_path_ids" not in params
         assert "lookup_table_dict" not in params
         assert not hasattr(ArchiveHandler, "_replace_ids_in_directory")
+
+
+class TestResolutionIsRecordedAndChecked:
+    """Phase 3e: the decision reaches the audit, and the two agree."""
+
+    def test_the_rule_is_recorded_for_a_processed_file(self, workspace):
+        pipeline = build_pipeline(workspace, replace_path_ids=True)
+        path = put(workspace, "PT009999/img.dcm", patient_id="PT001234")
+
+        audit = run(pipeline, workspace, path)
+
+        assert audit.id_resolution["rule"] == "CONFLICT_HEADER_WINS"
+        assert audit.id_resolution["header_id"] == "PT001234"
+        assert audit.id_resolution["path_id"] == "PT009999"
+        assert audit.id_resolution["replacement"] == "BLIND_0001"
+        assert audit.id_resolution["conflict"] is True
+
+    def test_the_rule_is_recorded_for_a_skipped_file(self, workspace):
+        pipeline = build_pipeline(workspace, skip_unmatched=True)
+        path = put(workspace, "Visit_1/img.dcm", patient_id=None,
+                   patient_name=None)
+
+        audit = run(pipeline, workspace, path)
+
+        assert audit.success is False
+        assert audit.id_resolution["rule"] == "UNIDENTIFIABLE"
+        assert audit.id_resolution["skipped"] is True
+
+    def test_the_peek_and_the_processor_normally_agree(self, workspace, caplog):
+        pipeline = build_pipeline(workspace, replace_path_ids=True)
+        path = put(workspace, "PT001234/img.dcm", patient_id="PT001234")
+
+        with caplog.at_level("WARNING", logger="deid_lab"):
+            run(pipeline, workspace, path)
+
+        assert "ID resolution disagreed" not in caplog.text
+
+    def test_a_disagreement_is_reported(self, workspace, caplog, monkeypatch):
+        """Only reachable when the peek fails on a header the processor reads.
+
+        Forced here, because a file that defeats the peek and not the full read
+        is hard to construct -- but the branch is the one thing standing
+        between a silent mismatch and a log line, so it is worth exercising.
+        """
+        pipeline = build_pipeline(workspace, replace_path_ids=True)
+        path = put(workspace, "PT001234/img.dcm", patient_id="PT001234")
+        monkeypatch.setattr(BatchPipeline, "_peek_patient_id",
+                            staticmethod(lambda _p: None))
+
+        with caplog.at_level("WARNING", logger="deid_lab"):
+            audit = run(pipeline, workspace, path)
+
+        assert "ID resolution disagreed" in caplog.text
+        assert "PATH_ONLY" in caplog.text, "what placed the output"
+        assert "HEADER_AND_PATH" in caplog.text, "what blinded the header"
+        assert audit.success is True, "reported, not failed"

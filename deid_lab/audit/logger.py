@@ -72,6 +72,7 @@ class AuditLogger:
             "detected_pii": audit.detected_pii,
             "detected_text": audit.detected_text,
             "transitions_dropped": audit.transitions_dropped,
+            "id_resolution": audit.id_resolution,
             "processing_time_sec": audit.processing_time_sec,
             "errors": audit.errors,
             "success": audit.success,
@@ -146,6 +147,12 @@ class ReportGenerator:
                     # transition, so some frames were never OCR'd and carry an
                     # earlier layout's boxes.  A coverage gap, not a statistic.
                     "transitions_dropped_count",
+                    # Which ids.Rule decided this file, and whether its header
+                    # and folder named different patients. Counting the three
+                    # skip reasons from the errors column would otherwise mean
+                    # matching on message text.
+                    "id_rule",
+                    "id_conflict",
                     "errors",
                 ]
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -162,6 +169,9 @@ class ReportGenerator:
                         "tags_removed_count": len(row.get("tags_removed", [])),
                         "pixel_regions_redacted_count": len(row.get("pixel_regions_redacted", [])),
                         "transitions_dropped_count": len(row.get("transitions_dropped", [])),
+                        "id_rule": row.get("id_resolution", {}).get("rule", ""),
+                        "id_conflict": row.get("id_resolution", {}).get(
+                            "conflict", ""),
                         "errors": "; ".join(row.get("errors", [])),
                     })
 
@@ -186,6 +196,11 @@ class ReportGenerator:
             "total_pixel_regions_redacted": 0,
             "total_transitions_dropped": 0,
             "files_with_transitions_dropped": 0,
+            # How the run's patient IDs resolved, by ids.Rule name. This is
+            # what turns "12 files failed" into "12 skipped as unidentifiable",
+            # without a report having to parse error strings.
+            "id_rules": {},
+            "files_with_id_conflict": 0,
             "file_types": {},
         }
 
@@ -220,6 +235,15 @@ class ReportGenerator:
                         if dropped:
                             summary["total_transitions_dropped"] += len(dropped)
                             summary["files_with_transitions_dropped"] += 1
+
+                        resolution = data.get("id_resolution") or {}
+                        rule = resolution.get("rule")
+                        if rule:
+                            summary["id_rules"][rule] = (
+                                summary["id_rules"].get(rule, 0) + 1
+                            )
+                        if resolution.get("conflict"):
+                            summary["files_with_id_conflict"] += 1
 
                         file_type = data.get("file_type", "unknown")
                         summary["file_types"][file_type] = (

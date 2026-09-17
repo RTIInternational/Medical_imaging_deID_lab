@@ -150,3 +150,83 @@ class TestAuditDictCoversEveryField:
             "FileAuditLog fields missing from AuditLogger._audit_to_dict -- "
             "they will not reach the audit file"
         )
+
+
+class TestIdResolutionSurvivesToDisk:
+    """Phase 3e. ``errors`` carries the skip messages; this carries the facts.
+
+    A report can already separate the three skip reasons by matching on their
+    text, which is brittle, and no message format carries *both* IDs of a
+    header/path disagreement. So the rule, the two IDs and the conflict flag
+    are recorded structurally.
+    """
+
+    RESOLUTION = {
+        "rule": "CONFLICT_HEADER_WINS",
+        "source": "header",
+        "header_id": "PT001234",
+        "path_id": "PT009999",
+        "matched_key": "PT001234",
+        "replacement": "BLIND_0001",
+        "conflict": True,
+        "skipped": False,
+    }
+
+    def test_it_is_serialised(self):
+        payload = AuditLogger._audit_to_dict(
+            audit_with(id_resolution=self.RESOLUTION)
+        )
+        assert payload["id_resolution"] == self.RESOLUTION
+
+    def test_it_round_trips_through_the_jsonl(self, tmp_path):
+        AuditLogger(str(tmp_path)).log_file(
+            audit_with(id_resolution=self.RESOLUTION)
+        )
+        line = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").strip()
+        assert json.loads(line)["id_resolution"] == self.RESOLUTION
+
+    def test_the_report_carries_the_rule_and_the_conflict_flag(self, tmp_path):
+        AuditLogger(str(tmp_path)).log_file(
+            audit_with(id_resolution=self.RESOLUTION)
+        )
+        out = tmp_path / "report.csv"
+        ReportGenerator(str(tmp_path)).generate_csv_report(str(out))
+
+        rows = list(csv.DictReader(out.open(encoding="utf-8")))
+        assert rows[0]["id_rule"] == "CONFLICT_HEADER_WINS"
+        assert rows[0]["id_conflict"] == "True"
+
+    def test_a_non_dicom_file_leaves_the_columns_empty(self, tmp_path):
+        """Resolution does not run for one, and an empty dict must not break."""
+        AuditLogger(str(tmp_path)).log_file(audit_with())
+        out = tmp_path / "report.csv"
+        ReportGenerator(str(tmp_path)).generate_csv_report(str(out))
+
+        rows = list(csv.DictReader(out.open(encoding="utf-8")))
+        assert rows[0]["id_rule"] == ""
+        assert rows[0]["id_conflict"] == ""
+
+    def test_the_summary_counts_by_rule(self, tmp_path):
+        """Turns "12 files failed" into "12 skipped as unidentifiable"."""
+        log = AuditLogger(str(tmp_path))
+        for rule in ("UNIDENTIFIABLE", "UNIDENTIFIABLE", "HEADER_ONLY"):
+            log.log_file(audit_with(id_resolution={"rule": rule}))
+        log.log_file(audit_with(id_resolution=self.RESOLUTION))
+
+        summary = ReportGenerator(str(tmp_path)).generate_summary()
+
+        assert summary["id_rules"] == {
+            "UNIDENTIFIABLE": 2, "HEADER_ONLY": 1, "CONFLICT_HEADER_WINS": 1,
+        }
+        assert summary["files_with_id_conflict"] == 1
+
+    def test_the_shape_comes_from_the_resolver_not_the_logger(self):
+        """So adding a rule cannot quietly stop being reported."""
+        from deid_lab.ids import resolve_ids
+
+        resolution = resolve_ids(
+            "PT001234", "PT009999/img.dcm", {"PT001234": "BLIND_0001",
+                                             "PT009999": "BLIND_0002"},
+        )
+        assert set(resolution.as_audit_dict()) == set(self.RESOLUTION)
+        assert resolution.as_audit_dict()["rule"] == "CONFLICT_HEADER_WINS"
