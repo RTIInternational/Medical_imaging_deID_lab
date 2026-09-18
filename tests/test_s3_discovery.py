@@ -11,17 +11,26 @@ them strict is deliberate: when the functionality lands they stop failing, the
 strict marker turns that into a suite failure, and the marker has to be removed.
 A self-enforcing TODO rather than a comment nobody reads.
 
-The notebook-only functionality being preserved here:
+Five were written. **Two remain**, both Phase 4b's:
 
   * S3 magic-byte probing of extension-less keys via range requests.  The
     backend has no S3-aware detection at all -- ``is_dicom_file`` needs a
     local path.
-  * Prefix-relative output keys.  The notebook computes
-    ``key[len(input_prefix):]`` and rebuilds the tree under the output prefix;
-    the CLI uses ``basename`` and flattens everything into one folder.
-  * Lookup-table ID substitution in the output path.
   * ``unknown_keys`` accounting, so files skipped as non-DICOM are reported
     rather than silently dropped.
+
+Phase 4a cleared the other three, and two lessons came out of doing so.
+
+``_discover_local_files`` passing a basename (bug #1) turned out to be three
+instances of one defect, not the one the spec named.
+
+And a strict xfail is an *untested* assertion, so it can be wrong and stay
+wrong for as long as it keeps failing. Two of these five had been failing on a
+``TypeError`` rather than on the assertion in their body, and one --
+``test_output_path_should_substitute_lookup_ids`` -- specified behaviour
+Phase 3's rule 5 forbids, because it was written against the notebook's blind
+``str.replace`` using a file whose header named one patient and whose folder
+named another. Check *what* an xfail fails on before trusting it as a contract.
 """
 from __future__ import annotations
 
@@ -49,14 +58,33 @@ def dicom_bytes() -> bytes:
     return dataset_bytes(make_dataset(rows=8, cols=8))
 
 
+# The resolution flags ``cli._output_relative_key`` reads off the pipeline,
+# with the same defaults ``BatchPipeline`` gives them.  Kept as a dict so the
+# guard below can check both the names and the defaults in one place.
+RESOLUTION_FLAGS = {
+    "lookup_table_dict": None,
+    "fuzzy_lookup": False,
+    "replace_header_ids": True,
+    "replace_path_ids": False,
+    "skip_unmatched": False,
+}
+
+
 class StubPipeline:
     """Stands in for BatchPipeline: records calls, returns canned output."""
 
-    def __init__(self, lookup_table_dict=None, replace_path_ids=False):
+    def __init__(self, *, skips=False, **flags):
+        unknown = set(flags) - set(RESOLUTION_FLAGS)
+        assert not unknown, f"not a pipeline resolution flag: {sorted(unknown)}"
         self.calls: list[tuple[str, int]] = []
         self.source_paths: list[str | None] = []
-        self.lookup_table_dict = lookup_table_dict or {}
-        self.replace_path_ids = replace_path_ids
+        # A skipped file comes back as ``(audit, None)`` -- see
+        # ``DICOMProcessor.process_bytes``, which returns early with
+        # ``output_bytes`` still None when header actions say stop.
+        self.skips = skips
+        for name, default in RESOLUTION_FLAGS.items():
+            setattr(self, name, flags.get(name, default))
+        self.lookup_table_dict = self.lookup_table_dict or {}
 
     def process_dicom_bytes(self, data, file_label, output_path=None, *,
                             source_path=None):
@@ -64,7 +92,10 @@ class StubPipeline:
         self.source_paths.append(source_path)
         audit = FileAuditLog(
             file_path=file_label, file_type="dicom", input_hash="stub",
+            success=not self.skips,
         )
+        if self.skips:
+            return audit, None
         return audit, b"REDACTED-" + file_label.encode()
 
 
@@ -83,6 +114,30 @@ def test_stub_pipeline_matches_the_real_signature():
     real = inspect.signature(BatchPipeline.process_dicom_bytes).parameters
     stub = inspect.signature(StubPipeline.process_dicom_bytes).parameters
     assert set(real) - {"self"} == set(stub) - {"self"}
+
+
+def test_stub_resolution_flags_match_the_real_defaults():
+    """Phase 4a. The stub decides where output lands, so its defaults matter.
+
+    ``_output_relative_key`` reads five flags off the pipeline.  A stub
+    defaulting any of them differently from ``BatchPipeline`` would make these
+    tests agree with each other and disagree with production -- and the flag
+    that matters most, ``replace_path_ids``, defaults to ``False``, so the
+    failure mode is a test suite that never exercises substitution at all.
+    """
+    import inspect
+
+    from deid_lab.pipeline.batch import BatchPipeline
+
+    real = inspect.signature(BatchPipeline.__init__).parameters
+    for name, default in RESOLUTION_FLAGS.items():
+        if name == "lookup_table_dict":
+            continue  # BatchPipeline takes a path, and loads the dict from it
+        assert name in real, f"{name} is no longer a BatchPipeline parameter"
+        assert real[name].default == default, (
+            f"{name} defaults to {real[name].default} on BatchPipeline but "
+            f"{default} on the stub"
+        )
 
 
 @pytest.fixture(scope="module")
@@ -257,6 +312,20 @@ class TestLocalDiscovery:
 
         audits = cli._process_local_archive(
             str(archive), pipeline, str(tmp_path / "out"), "scan")
+
+        processed = {os.path.basename(a.file_path) for a in audits}
+        assert processed == {"scan.dcm", "IMG00412123"}
+        assert "notes.txt" not in processed
+
+    def test_s3_archive_processes_extensionless_members(self, s3, tmp_path):
+        """Bug #1's third instance -- inside an archive pulled from S3."""
+        archive = self._zip(tmp_path / "study.zip")
+        key = "deID/in/study.zip"
+        put(s3, key, archive.read_bytes())
+        pipeline = StubPipeline()
+
+        audits = cli._process_s3_archive(
+            BUCKET, key, pipeline, s3, f"s3://{BUCKET}/deID/out/", "scan")
 
         processed = {os.path.basename(a.file_path) for a in audits}
         assert processed == {"scan.dcm", "IMG00412123"}
@@ -457,11 +526,14 @@ class TestOutputKeyMapping:
         written = s3.list_objects_v2(Bucket=BUCKET, Prefix="deID/redacted/")
         assert written.get("KeyCount", 0) == 0
 
-    def test_redact_mode_flattens_the_tree(self, s3):
-        """Characterisation of bug #4 -- retained until Phase 2 fixes it.
+    def test_no_input_prefix_nests_rather_than_flattening(self, s3):
+        """With no prefix to strip, the whole key is the relative path.
 
-        The output key is built from ``os.path.basename(key)`` alone, so every
-        patient's files land in one folder.
+        This is the degenerate case, not the intended one -- the real caller
+        always passes ``input_prefix=prefix``.  It is pinned because the
+        alternative reading of "no prefix" is ``basename(key)``, which is what
+        bug #4 did: nesting is ugly but lossless, flattening silently drops a
+        patient.
         """
         key = self.IN_PREFIX + "21/Visit_1/img.dcm"
         put(s3, key, dicom_bytes())
@@ -471,40 +543,39 @@ class TestOutputKeyMapping:
 
         written = [o["Key"] for o in s3.list_objects_v2(
             Bucket=BUCKET, Prefix="deID/redacted/")["Contents"]]
-        assert written == ["deID/redacted/img.dcm"], "tree structure lost"
+        assert written == [f"deID/redacted/{key}"], "the whole key is relative"
 
-    def test_flattening_causes_cross_patient_overwrite(self, s3):
-        """Two patients, one filename, one surviving object.
+    def test_two_patients_sharing_a_filename_both_survive(self, s3):
+        """Regression for bug #4 -- the most severe of the fourteen.
 
-        This is why bug #4 is the most severe of the fourteen: it is silent
-        data loss, and the run reports success for both files.
+        Before Phase 4a the output key was ``basename(key)`` alone, so these
+        two objects collided: one survived, the other was overwritten, and the
+        run reported success for both.  Silent data loss.
         """
         for patient in ("21", "22"):
             key = f"{self.IN_PREFIX}{patient}/Visit_1/IMG001.dcm"
             put(s3, key, dicom_bytes())
             cli._process_s3_loose(
-                BUCKET, key, StubPipeline(), s3, self.OUT_PREFIX, "redact")
+                BUCKET, key, StubPipeline(), s3, self.OUT_PREFIX, "redact",
+                input_prefix=self.IN_PREFIX,
+            )
 
-        written = [o["Key"] for o in s3.list_objects_v2(
-            Bucket=BUCKET, Prefix="deID/redacted/")["Contents"]]
-        assert written == ["deID/redacted/IMG001.dcm"], "one object, not two"
+        written = sorted(o["Key"] for o in s3.list_objects_v2(
+            Bucket=BUCKET, Prefix="deID/redacted/")["Contents"])
+        assert written == [
+            "deID/redacted/21/Visit_1/IMG001.dcm",
+            "deID/redacted/22/Visit_1/IMG001.dcm",
+        ], "two inputs, two outputs"
 
-        body = s3.get_object(
-            Bucket=BUCKET, Key="deID/redacted/IMG001.dcm")["Body"].read()
-        assert b"/22/" in body, "patient 21's output was overwritten by 22's"
+    def test_output_key_is_prefix_relative(self, s3):
+        """Bug #4's fix -- tree-preserving output keys.
 
-    @pytest.mark.xfail(strict=True, reason="bug #4 -- CLI takes no input_prefix "
-                                           "and cannot preserve the tree")
-    def test_output_key_should_be_prefix_relative(self, s3):
-        """SPEC: notebook-only functionality -- tree-preserving output keys.
-
-            relative_path = key[len(input_prefix):]
-            out_key       = f"{out_base.rstrip('/')}/{relative_path}"
+            relative_key = key[len(input_prefix):]
+            out_key      = f"{out_base.rstrip('/')}/{relative_key}"
 
         This is the mechanism the in-place overwrite runs depend on: with
         output prefix equal to input prefix, every file is rewritten to the
-        key it was read from.  ``_process_s3_loose`` has no ``input_prefix``
-        parameter, so it cannot express this at all.
+        key it was read from.
         """
         key = self.IN_PREFIX + "21/Visit_1/img.dcm"
         put(s3, key, dicom_bytes())
@@ -518,29 +589,136 @@ class TestOutputKeyMapping:
             Bucket=BUCKET, Prefix="deID/redacted/")["Contents"]]
         assert written == ["deID/redacted/21/Visit_1/img.dcm"]
 
-    @pytest.mark.xfail(strict=True, reason="path ID substitution is notebook-only")
-    def test_output_path_should_substitute_lookup_ids(self, s3):
-        """SPEC: notebook-only functionality -- ID replacement in the key.
+    def test_in_place_overwrite_rewrites_the_key_it_read(self, s3):
+        """Output prefix equal to input prefix must be a true round trip.
 
-        When a lookup table is loaded and path replacement is enabled, the
-        notebook rewrites matching components of the relative path before
-        building the output key, so the blinded ID appears in the folder
-        structure as well as the header.  Phase 3 binds this to
-        ``replace_ids``.
+        The production runs this protects overwrite in place, so a key that
+        shifts by even one component leaves the original PHI-bearing object
+        sitting next to the redacted one.
+        """
+        key = self.IN_PREFIX + "21/Visit_1/img.dcm"
+        put(s3, key, dicom_bytes())
+
+        cli._process_s3_loose(
+            BUCKET, key, StubPipeline(), s3, f"s3://{BUCKET}/{self.IN_PREFIX}",
+            "redact", input_prefix=self.IN_PREFIX,
+        )
+
+        written = [o["Key"] for o in s3.list_objects_v2(
+            Bucket=BUCKET, Prefix=self.IN_PREFIX)["Contents"]]
+        assert written == [key], "one object, at the key it came from"
+        body = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
+        assert body.startswith(b"REDACTED-"), "and it is the redacted bytes"
+
+    def _substitution_key(self, s3, *, patient_id, **flags):
+        """Redact one key under ``0575/`` and return where the output landed."""
+        key = self.IN_PREFIX + "0575/Visit_1/img.dcm"
+        put(s3, key, dataset_bytes(make_dataset(
+            rows=8, cols=8, patient_id=patient_id)))
+
+        cli._process_s3_loose(
+            BUCKET, key, StubPipeline(**flags), s3, self.OUT_PREFIX, "redact",
+            input_prefix=self.IN_PREFIX,
+        )
+
+        return [o["Key"] for o in s3.list_objects_v2(
+            Bucket=BUCKET, Prefix="deID/redacted/").get("Contents", [])]
+
+    def test_output_path_substitutes_lookup_ids(self, s3):
+        """The blinded ID reaches the folder structure, not just the header.
+
+        Rewritten from an ``xfail`` spec in Phase 4a.  The spec asserted this
+        for a file whose header said ``PT001234`` while its folder said
+        ``0575`` -- it was written against the notebook, which rewrote the
+        path with a blind ``str.replace`` and never consulted the header.
+        Phase 3's rule 5 skips that file instead, so the spec as written
+        demanded behaviour the decision table forbids.  The case it *meant* to
+        describe is a header that agrees with its folder, which is what a real
+        cohort run looks like; the disagreement is covered below.
+        """
+        written = self._substitution_key(
+            s3, patient_id="0575",
+            lookup_table_dict={"0575": "BLIND_0001"}, replace_path_ids=True)
+
+        assert written == ["deID/redacted/BLIND_0001/Visit_1/img.dcm"]
+
+    def test_a_headerless_file_is_placed_by_its_path_id(self, s3):
+        """Rule 6 -- no header to disagree, so the folder decides."""
+        written = self._substitution_key(
+            s3, patient_id=None,
+            lookup_table_dict={"0575": "BLIND_0001"}, replace_path_ids=True)
+
+        assert written == ["deID/redacted/BLIND_0001/Visit_1/img.dcm"]
+
+    def test_a_header_disagreeing_with_the_folder_is_never_filed_under_it(self, s3):
+        """Rule 5 at the S3 surface: no blinded folder is invented.
+
+        Filing this file under ``BLIND_0001`` would put patient PT001234's
+        images in patient 0575's folder -- the worst outcome available, since
+        it is de-identified *and* misattributed, so nothing downstream can
+        tell.  Whether the file is processed at all is the processor's
+        decision and is tested in Phase 3; what this surface owes is that it
+        never names the output after an ID the resolver rejected.
+        """
+        written = self._substitution_key(
+            s3, patient_id="PT001234",
+            lookup_table_dict={"0575": "BLIND_0001"}, replace_path_ids=True)
+
+        assert written == ["deID/redacted/0575/Visit_1/img.dcm"]
+
+    def test_a_skipped_file_writes_no_object(self, s3):
+        """No bytes back means no ``put_object``.
+
+        ``process_bytes`` returns ``(audit, None)`` when header actions stop
+        the file, so the skip rules reach S3 by this route rather than by
+        ``_process_s3_loose`` re-deciding anything.
         """
         key = self.IN_PREFIX + "0575/Visit_1/img.dcm"
         put(s3, key, dicom_bytes())
-        pipeline = StubPipeline(
-            lookup_table_dict={"0575": "BLIND_0001"}, replace_path_ids=True)
+
+        audit = cli._process_s3_loose(
+            BUCKET, key, StubPipeline(skips=True), s3, self.OUT_PREFIX,
+            "redact", input_prefix=self.IN_PREFIX,
+        )
+
+        assert audit.success is False
+        assert s3.list_objects_v2(
+            Bucket=BUCKET, Prefix="deID/redacted/").get("KeyCount", 0) == 0
+
+    def test_replace_path_ids_false_leaves_a_matching_key_alone(self, s3):
+        """The flag is honoured even when the ID matches and is in the table.
+
+        This is the default, and it is what every production run to date has
+        used.  ``replace_path_ids=False`` must mean *no* path is rewritten --
+        not "no path is rewritten unless we happen to know the answer".
+        """
+        written = self._substitution_key(
+            s3, patient_id="0575",
+            lookup_table_dict={"0575": "BLIND_0001"}, replace_path_ids=False)
+
+        assert written == ["deID/redacted/0575/Visit_1/img.dcm"]
+
+    def test_substitution_rewrites_components_not_substrings(self, s3):
+        """``Visit_0575`` and ``IM0575.dcm`` are not patient 0575.
+
+        The three surfaces Phase 3 deleted used a whole-string
+        ``str.replace``, which turned this key into
+        ``BLIND_0001/Visit_BLIND_0001/IMBLIND_0001.dcm``.
+        """
+        key = self.IN_PREFIX + "0575/Visit_0575/IM0575.dcm"
+        put(s3, key, dataset_bytes(make_dataset(
+            rows=8, cols=8, patient_id="0575")))
 
         cli._process_s3_loose(
-            BUCKET, key, pipeline, s3, self.OUT_PREFIX, "redact",
-            input_prefix=self.IN_PREFIX,
+            BUCKET, key, StubPipeline(
+                lookup_table_dict={"0575": "BLIND_0001"},
+                replace_path_ids=True,
+            ), s3, self.OUT_PREFIX, "redact", input_prefix=self.IN_PREFIX,
         )
 
         written = [o["Key"] for o in s3.list_objects_v2(
             Bucket=BUCKET, Prefix="deID/redacted/")["Contents"]]
-        assert written == ["deID/redacted/BLIND_0001/Visit_1/img.dcm"]
+        assert written == ["deID/redacted/BLIND_0001/Visit_0575/IM0575.dcm"]
 
     def test_a_read_failure_returns_a_failed_audit_not_an_exception(self, s3):
         """A missing key is absorbed into the audit so a batch run continues."""

@@ -47,8 +47,8 @@ def _is_dicom_file(filepath: str) -> bool:
     Takes a **path**, not a bare filename.  The magic-byte probe has to open
     the file, so a basename is only correct when it happens to sit in the
     working directory -- which is bug #1: every extension-less DICOM was
-    dropped because the probe opened the wrong path and the resulting
-    ``OSError`` reads as "not DICOM".
+    dropped from discovery because the probe opened the wrong path and the
+    resulting ``OSError`` reads as "not DICOM".
     """
     return _is_dicom_file_util(filepath, probe_content=True)
 
@@ -104,6 +104,40 @@ def _list_s3_objects(
 # ────────────────────────────────────────────────────────────
 # Helpers — streaming processors
 # ────────────────────────────────────────────────────────────
+def _output_relative_key(pipeline, data: bytes, relative_key: str) -> str:
+    """Where *relative_key* should land, after any ID substitution.
+
+    The local surface resolves before processing because it must hand
+    ``process_file`` an output path.  Here the bytes are already in memory and
+    the key is only needed afterwards, so the peek happens on a ``BytesIO``
+    over the same bytes -- one GET, one resolver, no second download.
+
+    Resolution is deliberately repeated rather than read back off the audit:
+    ``FileAuditLog.id_resolution`` is a plain dict for reporting, and
+    rebuilding an :class:`~deid_lab.ids.IdResolution` from it to call
+    ``rewrite_for`` would be a second decoding of the decision -- exactly the
+    duplication ``ids.py`` exists to prevent.  ``resolve_ids`` is pure, so
+    calling it twice on the same inputs cannot disagree with itself.
+    """
+    from io import BytesIO
+
+    from deid_lab.ids import resolve_ids, rewrite_for
+    from deid_lab.pipeline.batch import BatchPipeline
+
+    table = pipeline.lookup_table_dict
+    fuzzy = pipeline.fuzzy_lookup
+    resolution = resolve_ids(
+        BatchPipeline._peek_patient_id(BytesIO(data)),
+        relative_key,
+        table,
+        fuzzy=fuzzy,
+        replace_header_ids=pipeline.replace_header_ids,
+        replace_path_ids=pipeline.replace_path_ids,
+        skip_unmatched=pipeline.skip_unmatched,
+    )
+    return rewrite_for(resolution, relative_key, table, fuzzy=fuzzy)
+
+
 def _process_s3_loose(bucket, key, pipeline, s3_client, output_prefix, mode,
                       input_prefix=""):
     """De-identify one loose S3 object.
@@ -117,10 +151,16 @@ def _process_s3_loose(bucket, key, pipeline, s3_client, output_prefix, mode,
     ``imaging-001234-prod`` resolves as patient ``001234``, disagrees with the
     header, and skips the file as an ID conflict -- never de-identifying it.
 
-    Note the output key is still ``basename(key)``, which flattens the tree
-    and is bug #4, tracked for the runner in Phase 4.  So the blinded ID does
-    not yet reach the key; resolution being right is the half that protects
-    the data.
+    The **same** relative key is what the output key is built from, so the
+    tree below *input_prefix* is reproduced below the output prefix.  Using
+    ``basename(key)`` instead was bug #4: every patient's files landed in one
+    folder, and two patients sharing a filename silently left one object.  A
+    key that does not start with *input_prefix* falls back to the whole key,
+    which nests rather than collides.
+
+    Output placement goes through the same resolver as the header, so a
+    blinded ID reaching the folder structure obeys ``replace_path_ids`` and
+    nothing else -- see :func:`deid_lab.ids.rewrite_for`.
     """
     from deid_lab.types import FileAuditLog
     from deid_lab.pipeline.s3_archive_handler import S3ArchiveHandler
@@ -136,7 +176,7 @@ def _process_s3_loose(bucket, key, pipeline, s3_client, output_prefix, mode,
         )
         if mode == "redact" and out_bytes and output_prefix:
             ob, op = S3ArchiveHandler.parse_s3_uri(output_prefix)
-            ok = f"{op.rstrip('/')}/{os.path.basename(key)}"
+            ok = f"{op.rstrip('/')}/{_output_relative_key(pipeline, data, relative_key)}"
             s3_client.put_object(Bucket=ob, Key=ok, Body=out_bytes)
         return audit
     except Exception as exc:

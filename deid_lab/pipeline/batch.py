@@ -10,7 +10,7 @@ import shutil
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed, Future
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import BinaryIO, Dict, List, Optional, Union
 from datetime import datetime
 from pathlib import Path
 from tqdm import tqdm
@@ -592,7 +592,7 @@ class BatchPipeline:
         return files
     
     @staticmethod
-    def _peek_patient_id(path: str) -> Optional[str]:
+    def _peek_patient_id(source: Union[str, BinaryIO]) -> Optional[str]:
         """Read just the PatientID, without decoding pixels.
 
         The output location depends on the ID, and the ID is only knowable by
@@ -602,19 +602,24 @@ class BatchPipeline:
         both arrive at the same decision without either being plumbed into the
         other.
 
+        *source* is a local path or an already-open binary stream.  The stream
+        form is what lets the S3 surface reuse this: there the bytes are
+        already in memory, so ``BytesIO(data)`` peeks without a second GET and
+        without either surface growing its own copy of the reasoning above.
+
         Returns None when the file cannot be read at all, leaving resolution
         to fall back on the path.  The processor reads the file properly a
         moment later and reports the real failure.
         """
         try:
             dcm = pydicom.dcmread(
-                path,
+                source,
                 force=True,
                 stop_before_pixels=True,
                 specific_tags=["PatientID"],
             )
         except Exception as e:
-            logger.debug("Could not peek PatientID in %s: %s", path, e)
+            logger.debug("Could not peek PatientID in %s: %s", source, e)
             return None
         value = getattr(dcm, "PatientID", None)
         return str(value) if value else None
