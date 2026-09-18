@@ -159,7 +159,12 @@ class TestDicomDetectionContract:
 
 # ───────────────────────────────────────────────────────────────────────────
 class TestLocalDiscovery:
-    """BatchPipeline finds extension-less DICOMs; the CLI does not."""
+    """Both surfaces find extension-less DICOMs.
+
+    Before Phase 4a only ``BatchPipeline`` did: the CLI handed a basename to a
+    path-based probe at three sites -- directory discovery and both archive
+    extraction loops -- and each one built the correct path on the line above.
+    """
 
     @staticmethod
     def _tree(root):
@@ -188,20 +193,74 @@ class TestLocalDiscovery:
         assert [os.path.basename(a) for a in archives] == ["archive.zip"]
         assert "scan.dcm" in {os.path.basename(d) for d in dicoms}
 
-    @pytest.mark.xfail(strict=True, reason="bug #1 -- CLI passes basename, so "
-                                          "the magic probe opens the wrong path")
-    def test_cli_discovery_should_find_extensionless_dicoms(self, tmp_path):
-        """SPEC: extension-less DICOMs must be discovered.
+    def test_cli_discovery_finds_extensionless_dicoms(self, tmp_path):
+        """Regression for bug #1 -- extension-less DICOMs are discovered.
 
-        ``_discover_local_files`` passes ``fname`` where ``_is_dicom_file``
-        expects a path, so the probe tries to open the bare filename relative
-        to the working directory and always fails.  ``BatchPipeline`` passes
-        the full path and gets this right.
+        ``_discover_local_files`` passed ``fname`` where ``_is_dicom_file``
+        expects a path, so the magic probe tried to open the bare filename
+        relative to the working directory, and the resulting ``OSError`` read
+        as "not DICOM".  Every extension-less file was dropped, silently, on
+        the one surface that had no other way to find them.
+        ``BatchPipeline`` always passed the full path and got this right.
         """
         self._tree(tmp_path)
         dicoms, _ = cli._discover_local_files(str(tmp_path))
 
         assert "IMG00412123" in {os.path.basename(d) for d in dicoms}
+
+    def test_discovery_does_not_depend_on_the_working_directory(self, tmp_path,
+                                                                monkeypatch):
+        """The probe must open the file, not a same-named one next to us.
+
+        The bug was invisible in any test that happened to run from the tree
+        being scanned.  Scanning from an unrelated directory is what makes the
+        path the only thing that can resolve the file -- and a decoy of the
+        same name sitting in the working directory is what makes a basename
+        probe look like it works.
+        """
+        self._tree(tmp_path)
+        elsewhere = tmp_path.parent / "cwd"
+        elsewhere.mkdir()
+        (elsewhere / "IMG00412123").write_bytes(b"not dicom at all")
+        monkeypatch.chdir(elsewhere)
+
+        dicoms, _ = cli._discover_local_files(str(tmp_path))
+
+        found = {os.path.basename(d) for d in dicoms}
+        assert "IMG00412123" in found
+        assert all(str(tmp_path) in d for d in dicoms), (
+            "every hit is under the scanned tree, not the decoy"
+        )
+
+    @staticmethod
+    def _zip(path):
+        """An archive holding one named and one extension-less DICOM."""
+        import zipfile
+
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("study/scan.dcm", dicom_bytes())
+            zf.writestr("study/IMG00412123", dicom_bytes())
+            zf.writestr("study/notes.txt", "not dicom")
+        return path
+
+    def test_local_archive_processes_extensionless_members(self, tmp_path):
+        """Bug #1's second instance -- inside a local archive.
+
+        Extraction puts every member on disk under a temp directory, so the
+        probe can work here; it was handed the basename instead, and every
+        extension-less member of every archive was skipped.  Silently, and
+        without appearing in the audit at all -- the loop ``continue``s, so
+        there is no failed record to count.
+        """
+        archive = self._zip(tmp_path / "study.zip")
+        pipeline = StubPipeline()
+
+        audits = cli._process_local_archive(
+            str(archive), pipeline, str(tmp_path / "out"), "scan")
+
+        processed = {os.path.basename(a.file_path) for a in audits}
+        assert processed == {"scan.dcm", "IMG00412123"}
+        assert "notes.txt" not in processed
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -262,6 +321,31 @@ class TestS3Listing:
         loose, archives = cli._list_s3_objects(BUCKET, self.PREFIX, "deID", s3)
 
         assert loose == [] and archives == []
+
+    def test_s3_classification_never_reads_the_local_disk(self, s3, tmp_path,
+                                                          monkeypatch):
+        """Phase 4a. An S3 key must not be classified by a local file.
+
+        Bug #1's mirror image.  ``_is_dicom_file`` probes content by opening
+        the path it is given, and an S3 key is not a path -- so a local file
+        that happens to share a basename with an unrecognised key decides that
+        key's classification.  The object here is plain text while the decoy
+        on disk is valid DICOM, so a disk probe calls it DICOM on the strength
+        of a file that has nothing to do with it.
+
+        Deliberately framed as "the object's own bytes decide", not "no
+        probing happens", so that Phase 4b's range probe satisfies this test
+        rather than having to delete it.
+        """
+        put(s3, self.PREFIX + "21/NOTES00412123", b"just some text, not DICOM")
+        (tmp_path / "NOTES00412123").write_bytes(dicom_bytes())
+        monkeypatch.chdir(tmp_path)
+
+        loose, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+
+        assert not any(k.endswith("NOTES00412123") for k in loose), (
+            "classified from the decoy on disk, not from the object"
+        )
 
     @pytest.mark.slow
     def test_pagination_past_the_1000_key_boundary(self, s3):

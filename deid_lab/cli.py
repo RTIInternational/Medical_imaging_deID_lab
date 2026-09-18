@@ -38,13 +38,19 @@ ARCHIVE_EXTENSIONS = {".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".t
 # ────────────────────────────────────────────────────────────
 from deid_lab.utils.dicom_detection import is_dicom_file as _is_dicom_file_util
 
-def _is_dicom_file(filename: str) -> bool:
-    """Check if a filename looks like a DICOM file.
+def _is_dicom_file(filepath: str) -> bool:
+    """Check whether *filepath* is a DICOM file.
 
     Uses the shared detection utility which checks extensions, UID-style
     names, and DICM magic bytes.
+
+    Takes a **path**, not a bare filename.  The magic-byte probe has to open
+    the file, so a basename is only correct when it happens to sit in the
+    working directory -- which is bug #1: every extension-less DICOM was
+    dropped because the probe opened the wrong path and the resulting
+    ``OSError`` reads as "not DICOM".
     """
-    return _is_dicom_file_util(filename, probe_content=True)
+    return _is_dicom_file_util(filepath, probe_content=True)
 
 
 def _is_archive_file(filename: str) -> bool:
@@ -61,7 +67,7 @@ def _discover_local_files(root_dir: str) -> Tuple[List[str], List[str]]:
             fpath = os.path.join(root, fname)
             if _is_archive_file(fname):
                 archive_files.append(fpath)
-            elif _is_dicom_file(fname):
+            elif _is_dicom_file(fpath):
                 dicom_files.append(fpath)
     return dicom_files, archive_files
 
@@ -86,7 +92,11 @@ def _list_s3_objects(
             fname = os.path.basename(key)
             if _is_archive_file(fname):
                 archives.append(key)
-            elif _is_dicom_file(fname):
+            elif _is_dicom_file_util(fname, probe_content=False):
+                # Name-based only: the object is not on disk, so the magic
+                # probe would open a path that does not exist and every
+                # extension-less key would be classified by an OSError.
+                # Probing these needs a range request -- Phase 4b.
                 loose.append(key)
     return loose, archives
 
@@ -154,7 +164,7 @@ def _process_s3_archive(bucket, key, pipeline, s3_client, output_prefix, mode):
         for root, _d, files in os.walk(extract_dir):
             for fname in files:
                 fpath = os.path.join(root, fname)
-                if not _is_dicom_file(fname):
+                if not _is_dicom_file(fpath):
                     continue
                 rel = os.path.relpath(fpath, extract_dir)
                 label = f"s3://{bucket}/{key}!{rel}"
@@ -190,7 +200,7 @@ def _process_local_archive(archive_path, pipeline, output_dir, mode):
         for root, _d, files in os.walk(extract_dir):
             for fname in files:
                 fpath = os.path.join(root, fname)
-                if not _is_dicom_file(fname):
+                if not _is_dicom_file(fpath):
                     continue
                 rel = os.path.relpath(fpath, extract_dir)
                 label = f"{archive_path}!{rel}"
