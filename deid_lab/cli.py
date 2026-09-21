@@ -23,7 +23,7 @@ from deid_lab import __version__
 from deid_lab.logging_config import configure_logging
 from deid_lab.pipeline.batch import BatchPipeline
 from deid_lab.pipeline.archive_handler import ArchiveHandler
-from deid_lab.recipe.conformance import check_recipe
+from deid_lab.runner import RunConfig
 from deid_lab.audit.logger import ReportGenerator
 
 logger = logging.getLogger(__name__)
@@ -480,9 +480,12 @@ def _shared_options(fn):
         click.option("--probe-magic/--no-probe-magic", default=True,
                       help="Range-request unrecognised S3 keys for DICM magic bytes "
                            "(default: on; one 132-byte request per unrecognised key)"),
-        click.option("--strict-recipe/--no-strict-recipe", default=False,
-                      help="Refuse to run when the recipe has conformance errors "
+        click.option("--strict/--no-strict", "strict", default=False,
+                      help="Refuse to run when preflight reports any error "
                            "(default: report them and continue)"),
+        click.option("--allow-overwrite/--no-allow-overwrite", default=False,
+                      help="Acknowledge that output replaces input in place "
+                           "(required when --output equals --input)"),
     ]
     for dec in reversed(decorators):
         fn = dec(fn)
@@ -500,7 +503,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   aws_access_key_id, aws_secret_access_key, aws_region,
                   exclude_dir, bounding_box_rules, ocr_all_frames,
                   match_patient_tags, fuzzy_lookup, skip_unmatched,
-                  probe_magic=True, strict_recipe=False):
+                  probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
     click.echo(f"DEID Lab v{__version__}  —  mode: {mode}")
@@ -523,35 +526,31 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         # noise, just without a file handler.
         configure_logging()
 
-    # ── Recipe conformance ──────────────────────────────────
-    # Before the pipeline, so before OCR and GLiNER load: finding out a recipe
-    # is a no-op should not cost two model loads first. Reports by default --
-    # the production recipe has fourteen latent warnings and must stay usable.
-    conformance = check_recipe(recipe)
-    conformance.log()
-    if not conformance.ok:
-        click.echo(conformance.summary())
-        click.echo()
-    if strict_recipe and conformance.errors:
-        # ClickException rather than letting RecipeConformanceError escape:
-        # a config mistake should print a message and exit non-zero, not a
-        # traceback that looks like the tool crashed.
-        raise click.ClickException(
-            f"{len(conformance.errors)} recipe conformance error(s); "
-            f"re-run with --no-strict-recipe to proceed anyway"
-        )
-
-    # ── Build pipeline ──────────────────────────────────────
-    is_s3 = input_path.startswith("s3://")
-
-    pipeline = BatchPipeline(
+    # ── One config, validated once ──────────────────────────
+    # Every setting the run has, in one object. Built here rather than passed
+    # around as 30 parameters so preflight can see the whole configuration at
+    # once -- several checks are about *combinations*, and no single parameter
+    # is wrong in "skip_unmatched with no lookup table".
+    cfg = RunConfig(
         recipe_path=recipe,
+        input_path=input_path,
+        mode=mode,
+        output=output,
+        audit=audit,
+        log_dir=log_dir,
+        pii_output_file=pii_output,
+        exclude_dir=exclude_dir,
+        probe_magic=probe_magic,
+        path_filter=path_filter,
+        require_all_filters=require_all_filters,
+        start_index=start_index,
+        max_files=max_files,
+        file_indices=file_indices,
+        allow_overwrite=allow_overwrite,
         enable_ocr=enable_ocr,
         use_gpu=use_gpu,
         compression=compression,
         lookup_table=lookup_table,
-        mark_pii_mode=(mode == "scan"),
-        pii_output_file=pii_output,
         custom_pii_patterns=custom_pii_patterns,
         detect_all_text=detect_all_text,
         preserve_archive_format=preserve_archive_format,
@@ -563,7 +562,33 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         match_patient_tags=match_patient_tags,
         fuzzy_lookup=fuzzy_lookup,
         skip_unmatched=skip_unmatched,
+        strict_recipe=strict,
     )
+
+    # ── Preflight ───────────────────────────────────────────
+    # Before the pipeline, so before OCR and GLiNER load: finding out a run is
+    # misconfigured should not cost two model loads first. Reports by default,
+    # because several findings are legitimate in context -- built-in patterns
+    # are right for most modalities and wrong for ultrasound, and only the
+    # operator knows which.
+    report = cfg.validate()
+    report.log()
+    if not report.ok:
+        click.echo(report.summary())
+        click.echo()
+    if strict and report.errors:
+        # ClickException rather than a raised error escaping: a config mistake
+        # should print a message and exit non-zero, not a traceback that looks
+        # like the tool crashed.
+        raise click.ClickException(
+            f"{len(report.errors)} preflight error(s); re-run with --no-strict "
+            f"to proceed anyway"
+        )
+
+    # ── Build pipeline ──────────────────────────────────────
+    is_s3 = cfg.is_s3_input
+
+    pipeline = BatchPipeline(**cfg.to_pipeline_kwargs())
 
     # ── Discover files ──────────────────────────────────────
     if is_s3:

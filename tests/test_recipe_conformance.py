@@ -142,7 +142,7 @@ class TestTheChecksThemselves:
 
         found = checks_named(report, "unimplemented-replace")
         assert len(found) == 1 and found[0].level == ERROR
-        assert "func:set_year" in found[0].message, "says what *is* implemented"
+        assert "func:set_year" in found[0].remedy, "says what *is* implemented"
 
     def test_a_literal_replace_value_is_an_error(self, tmp_path):
         """Literals stay unimplemented by design -- they merge patients."""
@@ -333,10 +333,11 @@ class TestTheChecksThemselves:
 
     def test_an_empty_report_is_not_falsy(self, tmp_path):
         """``if report:`` must not read as "there are findings"."""
-        report = ConformanceReport(recipe_path="x.dicom", findings=())
+        report = ConformanceReport(source="x.dicom", findings=())
 
         assert report, "a report is always truthy; ask .ok or .errors"
         assert report.ok
+        assert report.recipe_path == "x.dicom", "reads as a recipe path too"
 
     def test_every_check_is_registered(self):
         """A check function defined but left out of CHECKS never runs."""
@@ -408,7 +409,12 @@ class TestReplacementRegistry:
 
 # ───────────────────────────────────────────────────────────────────────────
 class TestCliPreflight:
-    """The check runs before the pipeline, so before any model loads."""
+    """Recipe findings reach the CLI through ``RunConfig.validate``.
+
+    Phase 4d folded the conformance check into ``validate()``, so there is one
+    report over the whole configuration and one ``--strict`` gate over it.
+    These tests are about the recipe half of that report arriving.
+    """
 
     def _run(self, tmp_path, recipe_body, *extra):
         from click.testing import CliRunner
@@ -422,8 +428,11 @@ class TestCliPreflight:
             "--recipe", str(recipe), "--no-ocr", *extra,
         ])
 
-    BAD = "FORMAT dicom\n\n%header\n\nBLANK IssuerofPatientID\n"
-    GOOD = "FORMAT dicom\n\n%header\n\nBLANK IssuerOfPatientID\n"
+    # Both name PatientID and PatientName, so validate()'s row 5 stays quiet
+    # and the only difference between them is the misspelled keyword.
+    _PATIENT = "BLANK PatientID\nBLANK PatientName\n"
+    BAD = f"FORMAT dicom\n\n%header\n\n{_PATIENT}BLANK IssuerofPatientID\n"
+    GOOD = f"FORMAT dicom\n\n%header\n\n{_PATIENT}BLANK IssuerOfPatientID\n"
 
     def test_findings_are_reported_and_the_run_continues(self, tmp_path):
         result = self._run(tmp_path, self.BAD)
@@ -432,22 +441,22 @@ class TestCliPreflight:
         assert "1 error(s)" in result.output
         assert "IssuerofPatientID" in result.output
 
-    def test_strict_recipe_refuses_to_run(self, tmp_path):
-        result = self._run(tmp_path, self.BAD, "--strict-recipe")
+    def test_strict_refuses_to_run(self, tmp_path):
+        result = self._run(tmp_path, self.BAD, "--strict")
 
         assert result.exit_code != 0
-        assert "--no-strict-recipe" in result.output, "says how to proceed"
-        assert not isinstance(result.exception, SystemExit) or True
+        assert "--no-strict" in result.output, "says how to proceed"
         assert "Traceback" not in result.output, "a message, not a crash"
 
-    def test_a_clean_recipe_says_nothing(self, tmp_path):
+    def test_a_clean_recipe_reports_no_errors(self, tmp_path):
         result = self._run(tmp_path, self.GOOD)
 
         assert result.exit_code == 0
-        assert "error(s)" not in result.output
+        assert "1 error(s)" not in result.output
+        assert "IssuerofPatientID" not in result.output
 
-    def test_strict_recipe_accepts_a_clean_recipe(self, tmp_path):
-        result = self._run(tmp_path, self.GOOD, "--strict-recipe")
+    def test_strict_accepts_a_clean_recipe(self, tmp_path):
+        result = self._run(tmp_path, self.GOOD, "--strict")
 
         assert result.exit_code == 0
 
@@ -457,7 +466,7 @@ class TestCliPreflight:
 
         ``BatchPipeline.__init__`` is where OCR and GLiNER are constructed, so
         it stands in for "the expensive part" -- if it is reached before the
-        conformance error is raised, the ordering is wrong.
+        error is raised, the ordering is wrong.
         """
         import deid_lab.cli as cli_mod
 
@@ -469,7 +478,7 @@ class TestCliPreflight:
             return real(*args, **kwargs)
 
         monkeypatch.setattr(cli_mod, "BatchPipeline", spy)
-        result = self._run(tmp_path, self.BAD, "--strict-recipe")
+        result = self._run(tmp_path, self.BAD, "--strict")
 
         assert result.exit_code != 0
         assert built == [], "the pipeline was constructed anyway"

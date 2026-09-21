@@ -1,0 +1,591 @@
+"""``RunConfig`` -- one validated schema for the CLI, the notebook and the API.
+
+The same run is currently expressed three times: 27 ``BatchPipeline`` keyword
+arguments, 31 click options, and 45 module-level globals in one 188-line
+notebook cell. Every setting that exists in one and not the others is a
+capability some operator cannot reach -- nine of the 27 kwargs have no CLI
+option at all, which is why "every notebook run is expressible as one terminal
+command" has never been true.
+
+**This is a carrier, not a redesign.** Every field's default is the default
+the corresponding ``BatchPipeline`` parameter already has, so constructing a
+pipeline through ``RunConfig`` cannot change behaviour. The two fields that
+are genuinely new -- ``allow_overwrite`` and ``mode`` -- affect validation and
+dispatch only, never de-identification. Phase 4f moves execution here; this
+module moves nothing.
+
+``validate()`` is the other half. **Sixteen** ways a run can be misconfigured
+such that it completes, reports success, and protects less than it looks like
+it did. It reports rather than raises, runs before any model loads, and folds
+in :mod:`deid_lab.recipe.conformance`'s findings so one report covers the
+whole configuration.
+
+Fifteen come from the plan's table. The sixteenth --
+``in-place-blinding-not-repeatable`` -- came from running the in-place
+workflow twice while testing this module, and discovering that the second pass
+skips every file.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional, Tuple
+
+from deid_lab.findings import ERROR, INFO, WARN, Finding, Report
+from deid_lab.recipe.conformance import check_recipe
+from deid_lab.types import FillColor
+
+logger = logging.getLogger(__name__)
+
+#: What a run does. ``scan`` marks and reports PII; ``redact`` removes it.
+MODES = ("scan", "redact")
+
+#: ``BatchPipeline.__init__``'s parameter names, in its own order. Asserted
+#: against the real signature by test, so a new pipeline parameter that
+#: ``RunConfig`` cannot express fails the suite rather than going unnoticed.
+PIPELINE_FIELDS: Tuple[str, ...] = (
+    "recipe_path", "enable_ocr", "use_gpu", "compression", "lookup_table",
+    "mark_pii_mode", "pii_output_file", "custom_pii_patterns",
+    "replace_path_ids", "preserve_archive_format", "aws_access_key_id",
+    "aws_secret_access_key", "aws_region", "detect_all_text",
+    "bounding_box_rules", "ocr_all_frames", "smart_frame_sampling",
+    "smart_sampling_config", "match_patient_tags", "fuzzy_lookup",
+    "skip_unmatched", "replace_header_ids", "enhanced_small_text",
+    "ocr_enhanced_config", "use_gliner", "use_builtin_patterns", "fill_color",
+)
+
+#: Keys ``_detect_layout_transitions`` accepts. ``smart_sampling_config`` is
+#: splatted into it at two call sites, so an unknown key is a ``TypeError``
+#: mid-run -- after the models have loaded and some files are already written.
+SMART_SAMPLING_KEYS = frozenset({
+    "grid", "threshold", "min_segment_length", "min_changed_fraction",
+    "anchor_to_transition", "lookback", "pre_transition_frames",
+})
+
+
+@dataclass
+class RunConfig:
+    """Everything one de-identification run needs to know.
+
+    Grouped by what it answers: what to read, what to do, where to put it.
+    """
+
+    # ── what to read ──────────────────────────────────────────────────────
+    recipe_path: str
+    input_path: str = ""
+    mode: str = "redact"
+    exclude_dir: Optional[str] = None
+    probe_magic: bool = True
+
+    # selection, applied after discovery and in this order
+    path_filter: Tuple[str, ...] = ()
+    require_all_filters: bool = True
+    start_index: int = 0
+    max_files: Optional[int] = None
+    file_indices: Optional[str] = None
+
+    # ── credentials ───────────────────────────────────────────────────────
+    # The secret is kept out of ``repr`` so printing a config -- which a
+    # notebook does constantly, and which lands in the saved .ipynb -- cannot
+    # put it in a file. It was a plain parameter in a 27-argument signature.
+    aws_access_key_id: Optional[str] = None
+    aws_secret_access_key: Optional[str] = field(default=None, repr=False)
+    aws_region: str = "us-east-1"
+
+    # ── where to put it ───────────────────────────────────────────────────
+    output: Optional[str] = None
+    audit: Optional[str] = None
+    log_dir: Optional[str] = None
+    pii_output_file: Optional[str] = None
+    preserve_archive_format: bool = True
+
+    #: Acknowledge that output will land on top of input. Not a pipeline
+    #: setting -- nothing reads it but ``validate()``. In-place overwrite is a
+    #: legitimate and used workflow (it is what prefix-relative output keys
+    #: exist for), but it is irreversible without bucket versioning, so it
+    #: should be asked for rather than arrived at.
+    allow_overwrite: bool = False
+
+    # ── header de-identification ──────────────────────────────────────────
+    lookup_table: Optional[str] = None
+    fuzzy_lookup: bool = False
+    skip_unmatched: bool = False
+    replace_header_ids: bool = True
+    replace_path_ids: bool = False
+    match_patient_tags: bool = False
+
+    # ── pixel de-identification ───────────────────────────────────────────
+    enable_ocr: bool = True
+    use_gpu: bool = False
+    detect_all_text: bool = False
+    ocr_all_frames: bool = False
+    smart_frame_sampling: bool = False
+    smart_sampling_config: Optional[Dict[str, Any]] = None
+    enhanced_small_text: bool = False
+    ocr_enhanced_config: Optional[Dict[str, Any]] = None
+    use_gliner: bool = True
+    use_builtin_patterns: bool = True
+    custom_pii_patterns: Optional[str] = None
+    bounding_box_rules: Optional[str] = None
+    fill_color: FillColor = FillColor.WHITE
+
+    # ── output encoding ───────────────────────────────────────────────────
+    compression: Optional[str] = None
+
+    # ── preflight ─────────────────────────────────────────────────────────
+    strict_recipe: bool = False
+
+    def __post_init__(self):
+        if self.mode not in MODES:
+            raise ValueError(
+                f"mode must be one of {MODES}, not {self.mode!r}")
+        # click gives a tuple, a notebook gives a list, a caller gives a str.
+        if isinstance(self.path_filter, str):
+            self.path_filter = (self.path_filter,)
+        else:
+            self.path_filter = tuple(self.path_filter)
+
+    # ── derived ───────────────────────────────────────────────────────────
+    @property
+    def mark_pii_mode(self) -> bool:
+        """``scan`` marks PII rather than removing it.
+
+        A property, not a field: it was a separate boolean the CLI derived
+        from the subcommand and the notebook derived from ``PIPELINE_MODE``,
+        and two sources for one fact is how they came to disagree.
+        """
+        return self.mode == "scan"
+
+    @property
+    def is_s3_input(self) -> bool:
+        return self.input_path.startswith("s3://")
+
+    @property
+    def is_s3_output(self) -> bool:
+        return bool(self.output) and self.output.startswith("s3://")
+
+    def to_pipeline_kwargs(self) -> Dict[str, Any]:
+        """The 27 arguments ``BatchPipeline`` takes, and nothing else.
+
+        Built by name from :data:`PIPELINE_FIELDS` rather than written out, so
+        a field this config gains is forwarded automatically and a pipeline
+        parameter it lacks is a test failure rather than a silent default.
+        """
+        return {name: getattr(self, name) for name in PIPELINE_FIELDS}
+
+    # ── validation ────────────────────────────────────────────────────────
+    def validate(self, *, check_recipe_conformance: bool = True) -> Report:
+        """Report every way this configuration is likely to disappoint.
+
+        Never raises on a finding. The caller decides: the CLI prints the
+        report and, with ``--strict``, refuses to start. That split exists
+        because several findings are legitimate in context -- built-in
+        patterns are right for most modalities and wrong for ultrasound, and
+        only the operator knows which.
+
+        Cheap by construction: no model loads, no S3 calls, no pixel decode.
+        The recipe is parsed, which is the most expensive thing here.
+
+        Args:
+            check_recipe_conformance: Fold in
+                :func:`deid_lab.recipe.conformance.check_recipe`'s findings.
+                Off when the caller has already run it and does not want the
+                findings twice.
+
+        Returns:
+            A :class:`~deid_lab.findings.Report` sourced on the input path.
+        """
+        findings: list = []
+        for check in _CHECKS:
+            findings.extend(check(self))
+
+        if check_recipe_conformance and os.path.exists(self.recipe_path):
+            findings.extend(check_recipe(self.recipe_path).findings)
+
+        return Report(source=self.input_path or self.recipe_path,
+                      findings=tuple(findings))
+
+
+# ─────────────────────────────────────────────────────── the fifteen checks
+# Each takes a RunConfig and returns findings. Ordered as the plan's table is,
+# so a row can be traced to the function that implements it.
+
+def _lookup_table_is_loadable(cfg: RunConfig):
+    """Row 1. A table that loads but yields nothing used to pass every ID.
+
+    ``require_usable_table`` raises at construction now, so this is reported
+    at preflight to say so *before* the models load rather than after.
+    """
+    if not cfg.lookup_table:
+        return []
+    if not os.path.exists(cfg.lookup_table):
+        return [Finding(
+            "missing-lookup-table", ERROR,
+            f"lookup_table {cfg.lookup_table!r} does not exist, so the "
+            f"loader will raise FileNotFoundError",
+            remedy="Correct the path, or clear lookup_table.",
+        )]
+    try:
+        from deid_lab.ids import require_usable_table
+        from deid_lab.pipeline.batch import BatchPipeline
+
+        probe = BatchPipeline.__new__(BatchPipeline)
+        probe.lookup_table_dict = {}
+        BatchPipeline._load_lookup_table(probe, cfg.lookup_table)
+        require_usable_table(probe.lookup_table_dict, cfg.lookup_table)
+    except ValueError as exc:
+        return [Finding(
+            "empty-lookup-table", ERROR, str(exc),
+            remedy="Check the file has two columns and one or more data rows.",
+        )]
+    except Exception as exc:                            # pragma: no cover
+        return [Finding(
+            "unreadable-lookup-table", ERROR,
+            f"lookup_table {cfg.lookup_table!r} could not be read: {exc}",
+            remedy="Check the file is readable CSV or TSV.",
+        )]
+    return []
+
+
+def _path_rewriting_does_not_overwrite_in_place(cfg: RunConfig):
+    """Row 2. Rule 3 relocates files, so in-place would strand the originals.
+
+    ``replace_path_ids`` moves a file from ``0575/`` to ``BLIND_0001/``. With
+    output equal to input the blinded copy appears at the new key and the
+    original stays where it was -- still carrying PHI, now beside a
+    de-identified twin, and nothing reports it.
+    """
+    if cfg.replace_path_ids and _same_location(cfg):
+        return [Finding(
+            "in-place-path-rewrite", ERROR,
+            "replace_path_ids=True writes to a different key than it read, "
+            "so with output equal to input the originals are left in place, "
+            "un-redacted and unreported",
+            remedy="Send output to a different prefix, or set "
+                   "replace_path_ids=False.",
+        )]
+    return []
+
+
+def _pii_detection_can_detect_something(cfg: RunConfig):
+    """Row 4. Every detector off means a redaction run that redacts nothing."""
+    if not cfg.enable_ocr:
+        return []
+    if cfg.use_gliner or cfg.use_builtin_patterns or cfg.custom_pii_patterns:
+        return []
+    return [Finding(
+        "no-pii-detectors", ERROR,
+        "use_gliner=False, use_builtin_patterns=False and no "
+        "custom_pii_patterns: OCR will run and find text, nothing will "
+        "classify any of it as PII, and the run will report success having "
+        "redacted nothing",
+        remedy="Supply custom_pii_patterns, or re-enable a detector.",
+    )]
+
+
+def _patient_identifiers_are_handled(cfg: RunConfig):
+    """Row 5. Neither the recipe nor a table touches PatientID or PatientName.
+
+    The production recipe omits both **deliberately** so the lookup table can
+    rewrite them -- that is what keeps a re-processing run's blinded IDs
+    stable. Without a table the same recipe passes them straight through.
+    """
+    if cfg.lookup_table or not os.path.exists(cfg.recipe_path):
+        return []
+    try:
+        from deid_lab.recipe.parser import RecipeParser
+
+        recipe = RecipeParser().parse(cfg.recipe_path)
+    except Exception:                                    # pragma: no cover
+        return []
+    named = {a.tag_name for a in recipe.header_actions}
+    if named & {"PatientID", "PatientName"}:
+        return []
+    return [Finding(
+        "patient-identifiers-untouched", ERROR,
+        f"{os.path.basename(cfg.recipe_path)} has no action on PatientID or "
+        f"PatientName and no lookup_table is set, so both pass through "
+        f"unchanged",
+        remedy="Supply a lookup table, or add the tags to the recipe.",
+    )]
+
+
+def _exclude_dir_does_not_exclude_everything(cfg: RunConfig):
+    """Row 6. ``exclude_dir`` is a substring test against the whole key.
+
+    A value that also appears in the prefix rejects every object, and the run
+    reports "0 candidate DICOM objects" -- which reads as an empty bucket.
+    """
+    if not cfg.exclude_dir or not cfg.input_path:
+        return []
+    if cfg.exclude_dir in cfg.input_path:
+        return [Finding(
+            "self-excluding-prefix", ERROR,
+            f"exclude_dir {cfg.exclude_dir!r} appears in the input path "
+            f"{cfg.input_path!r} and is matched against the whole key, so "
+            f"every file is excluded and the run finds nothing",
+            remedy="Narrow it to a segment below the prefix, or clear it.",
+        )]
+    return []
+
+
+def _smart_sampling_config_keys_are_known(cfg: RunConfig):
+    """Row 7. The dict is splatted, so an unknown key is a mid-run TypeError.
+
+    Mid-run is the problem: it surfaces after both models have loaded and
+    after earlier files have already been written.
+    """
+    if not cfg.smart_sampling_config:
+        return []
+    unknown = sorted(set(cfg.smart_sampling_config) - SMART_SAMPLING_KEYS)
+    if not unknown:
+        return []
+    return [Finding(
+        "unknown-sampling-key", ERROR,
+        f"smart_sampling_config has key(s) {unknown} that "
+        f"_detect_layout_transitions does not accept, which raises "
+        f"TypeError mid-run",
+        remedy=f"Use only: {', '.join(sorted(SMART_SAMPLING_KEYS))}.",
+    )]
+
+
+def _in_place_overwrite_was_asked_for(cfg: RunConfig):
+    """Row 8. Irreversible without bucket versioning, so acknowledge it."""
+    if _same_location(cfg) and not cfg.allow_overwrite:
+        return [Finding(
+            "unacknowledged-overwrite", ERROR,
+            f"output {cfg.output!r} is the input location, so every "
+            f"original is replaced by its redacted version -- irreversible "
+            f"without bucket versioning",
+            remedy="Set allow_overwrite=True if that is intended, or send "
+                   "output elsewhere.",
+        )]
+    return []
+
+
+def _enhanced_small_text_has_a_config(cfg: RunConfig):
+    """Row 9. Either argument alone leaves the standard path in place."""
+    findings = []
+    if cfg.enhanced_small_text and not cfg.ocr_enhanced_config:
+        findings.append(Finding(
+            "enhanced-without-config", WARN,
+            "enhanced_small_text=True without ocr_enhanced_config, so the "
+            "standard OCR path runs",
+            remedy="Pass redaction.ocr_pii.TESTED_SMALL_TEXT_CONFIG for a "
+                   "calibrated set.",
+        ))
+    if cfg.ocr_enhanced_config and not cfg.enhanced_small_text:
+        findings.append(Finding(
+            "config-without-enhanced", WARN,
+            "ocr_enhanced_config is set but enhanced_small_text=False, so "
+            "the config is ignored",
+            remedy="Set enhanced_small_text=True as well; both are required.",
+        ))
+    return findings
+
+
+def _compression_has_an_encoder(cfg: RunConfig):
+    """Rows 10 and 14. Two different failures, both ending in silent fallback.
+
+    Row 14 is the one that matters: pydicom 3.0.2 has **no**
+    ``JPEGBaseline8Bit`` encoder at all, so ``compression="jpeg"`` can never
+    work in any install. Row 10 is the weaker case -- an encoder exists but
+    its plugin is not installed here -- which is per-environment and fixable.
+    Both end with ``compress()`` raising, the exception being caught, and
+    uncompressed output written with only a warning.
+    """
+    if not cfg.compression or cfg.compression == "none":
+        return []
+    try:
+        from pydicom.pixels.encoders.base import get_encoder
+        from pydicom.uid import (
+            JPEG2000Lossless, JPEGBaseline8Bit, RLELossless,
+        )
+    except ImportError:                                  # pragma: no cover
+        return []
+
+    uids = {"jpeg": JPEGBaseline8Bit, "jpeg2000": JPEG2000Lossless,
+            "rle": RLELossless}
+    uid = uids.get(cfg.compression)
+    if uid is None:
+        return [Finding(
+            "unknown-compression", ERROR,
+            f"compression={cfg.compression!r} is not a recognised method",
+            remedy=f"Use one of {', '.join(sorted(uids))} or 'none'.",
+        )]
+    try:
+        encoder = get_encoder(uid)
+    except NotImplementedError:
+        return [Finding(
+            "impossible-compression", ERROR,
+            f"compression={cfg.compression!r} cannot work: pydicom has no "
+            f"encoder for {uid.name}, so output silently falls back to "
+            f"uncompressed",
+            remedy="Use 'rle' or 'jpeg2000' instead, or 'none'.",
+        )]
+    if not encoder.is_available:
+        return [Finding(
+            "unavailable-encoder", WARN,
+            f"compression={cfg.compression!r} has no encoder plugin "
+            f"installed, so output will fall back to uncompressed",
+            remedy=f"Install one of: "
+                   f"{', '.join(encoder.missing_dependencies)}.",
+        )]
+    return []
+
+
+def _skip_unmatched_has_a_table(cfg: RunConfig):
+    """Row 11. Not "no effect" -- it skips **every** file.
+
+    "Not in the lookup table" is true of everything when there is no table, so
+    the run completes having de-identified nothing. Deliberate at the
+    processor (a cohort-restricted run must not quietly process everything
+    when its table fails to load) and therefore worth catching here, where it
+    costs nothing.
+    """
+    if cfg.skip_unmatched and not cfg.lookup_table:
+        return [Finding(
+            "skip-unmatched-without-table", ERROR,
+            "skip_unmatched=True with no lookup_table skips every file: "
+            "nothing can match, so the run completes having processed "
+            "nothing",
+            remedy="Supply a lookup_table, or set skip_unmatched=False to "
+                   "process without one.",
+        )]
+    return []
+
+
+def _min_segment_length_is_not_dropping_transitions(cfg: RunConfig):
+    """Row 12. A dropped transition means a layout that never gets OCR'd."""
+    config = cfg.smart_sampling_config or {}
+    value = config.get("min_segment_length", 1)
+    if cfg.smart_frame_sampling and isinstance(value, int) and value > 1:
+        return [Finding(
+            "min-segment-length-drops-transitions", WARN,
+            f"min_segment_length={value} discards genuine layout changes "
+            f"closer than {value} frames, and their frames inherit the "
+            f"previous layout's boxes",
+            remedy="Leave it at 1 and use threshold and min_changed_fraction "
+                   "to suppress noise instead.",
+        )]
+    return []
+
+
+def _builtin_patterns_note(cfg: RunConfig):
+    """Row 13. Legitimate, and worth saying once.
+
+    Never an error: the built-ins are right for most modalities. On
+    measurement-dense ultrasound the ZIP and MRN regexes classify numbers
+    like ``12.5 cm`` and four-digit measurements as identifiers.
+    """
+    if cfg.enable_ocr and cfg.use_builtin_patterns:
+        return [Finding(
+            "builtin-patterns-enabled", INFO,
+            "Built-in PII patterns are on. ZIP matches any 5 digits and MRN "
+            "any 6-10, which flags ultrasound measurements as PII. "
+            "use_builtin_patterns=False is the supported setting for "
+            "measurement-dense imagery.",
+        )]
+    return []
+
+
+def _in_place_blinding_is_repeatable(cfg: RunConfig):
+    """Not from the plan's table -- found by running the workflow twice.
+
+    An in-place blinding pass is **not idempotent** unless the table maps its
+    own blinded values to themselves. First pass: header ``0575``, folder
+    ``0575``, both match, file written back with header ``BLIND_0001``. Second
+    pass over the same tree: the header is now ``BLIND_0001``, which is not a
+    key, while the folder still says ``0575``, which is -- so rule 5 fires, an
+    unmatched header over a matched path, and **every file is skipped**.
+
+    Adding ``BLIND_0001,BLIND_0001`` rows makes the second pass rule 3
+    instead, which proceeds. ``warn`` rather than ``error`` because the first
+    run is entirely correct and the failure is loud when it comes: every file
+    reports an ID conflict and the summary says nothing succeeded. It is here
+    because "re-run the blinding pass" is a documented workflow and nothing
+    said this about it.
+    """
+    if not cfg.lookup_table or not _same_location(cfg):
+        return []
+    if cfg.replace_path_ids:
+        return []  # row 2 already refuses this combination
+    try:
+        from deid_lab.pipeline.batch import BatchPipeline
+
+        probe = BatchPipeline.__new__(BatchPipeline)
+        probe.lookup_table_dict = {}
+        BatchPipeline._load_lookup_table(probe, cfg.lookup_table)
+        table = probe.lookup_table_dict
+    except Exception:
+        return []  # row 1 already reported whatever went wrong
+    if not table:
+        return []
+    unmapped = sorted({v for v in table.values() if v not in table})
+    if not unmapped:
+        return []
+    shown = ", ".join(unmapped[:3]) + ("..." if len(unmapped) > 3 else "")
+    return [Finding(
+        "in-place-blinding-not-repeatable", WARN,
+        f"output is the input location and {len(unmapped)} blinded value(s) "
+        f"are not themselves keys ({shown}), so a second pass over this tree "
+        f"sees a blinded header against an original folder name, reads it as "
+        f"an ID conflict, and skips every file",
+        remedy="Add identity rows mapping each blinded value to itself, or "
+               "run once only.",
+    )]
+
+
+def _compression_breaks_reproducibility_note(cfg: RunConfig):
+    """Row 15. ``compress()`` assigns a fresh SOPInstanceUID per call.
+
+    So the same input compressed twice gives different bytes and a different
+    ``audit.output_hash``. Only matters to a verify-by-rerun workflow, hence
+    a note.
+    """
+    if cfg.compression and cfg.compression != "none":
+        return [Finding(
+            "compression-is-not-reproducible", INFO,
+            f"compression={cfg.compression!r} assigns a fresh "
+            f"SOPInstanceUID per call, so output bytes and audit.output_hash "
+            f"differ between runs of the same input. Compare decoded pixels, "
+            f"not hashes. Uncompressed output is reproducible.",
+        )]
+    return []
+
+
+def _same_location(cfg: RunConfig) -> bool:
+    """Would output land on top of input?
+
+    Compared after normalising a trailing slash and, for local paths, case and
+    separators -- ``out/`` and ``out`` are the same directory, and on Windows
+    so are ``C:\\Out`` and ``c:/out``.
+    """
+    if not cfg.output or not cfg.input_path:
+        return False
+    if cfg.is_s3_input != cfg.is_s3_output:
+        return False
+    if cfg.is_s3_input:
+        return cfg.output.rstrip("/") == cfg.input_path.rstrip("/")
+    return (os.path.normcase(os.path.abspath(cfg.output))
+            == os.path.normcase(os.path.abspath(cfg.input_path)))
+
+
+_CHECKS = (
+    _lookup_table_is_loadable,                      # 1
+    _path_rewriting_does_not_overwrite_in_place,    # 2
+    # 3 -- every REMOVE pattern compiles -- is the conformance check's
+    _pii_detection_can_detect_something,            # 4
+    _patient_identifiers_are_handled,               # 5
+    _exclude_dir_does_not_exclude_everything,       # 6
+    _smart_sampling_config_keys_are_known,          # 7
+    _in_place_overwrite_was_asked_for,              # 8
+    _enhanced_small_text_has_a_config,              # 9
+    _compression_has_an_encoder,                    # 10 and 14
+    _skip_unmatched_has_a_table,                    # 11
+    _min_segment_length_is_not_dropping_transitions,  # 12
+    _builtin_patterns_note,                         # 13
+    _compression_breaks_reproducibility_note,       # 15
+    _in_place_blinding_is_repeatable,               # 16 -- not in the table
+)

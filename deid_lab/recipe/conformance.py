@@ -7,7 +7,7 @@ instance: twenty-nine header actions in the production recipe named keywords
 pydicom does not recognise, thirteen of them carrying real identifiers, and
 nothing anywhere said so.
 
-Nine checks, run against **any** recipe a user supplies::
+Ten checks, run against **any** recipe a user supplies::
 
     from deid_lab.recipe.conformance import check_recipe
 
@@ -34,19 +34,17 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, List, Sequence, Set, Tuple, Union
 
 from pydicom.datadict import RepeatersDictionary, tag_for_keyword
 
+from deid_lab.findings import ERROR, WARN, Finding, Report
 from deid_lab.recipe.parser import RecipeParser
 from deid_lab.recipe.replacements import implemented_values
 from deid_lab.recipe.tag_patterns import compile_tag_pattern
 from deid_lab.types import ActionType, FilterType, Recipe
 
 logger = logging.getLogger(__name__)
-
-ERROR = "error"
-WARN = "warn"
 
 #: Keywords that legitimately cannot be resolved by ``hasattr``, with the
 #: reason each is tolerated. Guarded by its own check, so an entry that stops
@@ -70,65 +68,28 @@ _PROBE_TAGS: Tuple[str, ...] = tuple(
 
 
 @dataclass(frozen=True)
-class Finding:
-    """One thing wrong with a recipe."""
-
-    check: str
-    level: str
-    message: str
-    line: Optional[int] = None
-
-    def __str__(self) -> str:
-        where = f" (line {self.line})" if self.line else ""
-        return f"[{self.level}] {self.check}{where}: {self.message}"
-
-
-@dataclass(frozen=True)
-class ConformanceReport:
+class ConformanceReport(Report):
     """What :func:`check_recipe` found.
 
-    Deliberately not falsy-when-clean: ``if report:`` reads as "there is a
-    report", which there always is. Ask ``report.errors`` or ``report.ok``.
+    A :class:`~deid_lab.findings.Report` whose source is a recipe path, so
+    ``RunConfig.validate`` can fold these findings in beside its own.
     """
 
-    recipe_path: str
-    findings: Tuple[Finding, ...] = ()
-
     @property
-    def errors(self) -> Tuple[Finding, ...]:
-        return tuple(f for f in self.findings if f.level == ERROR)
-
-    @property
-    def warnings(self) -> Tuple[Finding, ...]:
-        return tuple(f for f in self.findings if f.level == WARN)
-
-    @property
-    def ok(self) -> bool:
-        """True when nothing at all was found -- warnings included."""
-        return not self.findings
+    def recipe_path(self) -> str:
+        return self.source
 
     def summary(self) -> str:
-        name = Path(self.recipe_path).name
+        name = Path(self.source).name
         if self.ok:
             return f"{name}: conformance checks passed"
         head = (f"{name}: {len(self.errors)} error(s), "
                 f"{len(self.warnings)} warning(s)")
-        return "\n".join([head] + [f"  {f}" for f in self.findings])
+        return "\n".join([head] + [f"  {f}" for f in self.ordered()])
 
     def raise_if_errors(self) -> None:
         if self.errors:
             raise RecipeConformanceError(self)
-
-    def log(self) -> None:
-        """Send findings to the logger at their own severity.
-
-        WARNING means "the run protected less than you asked", which is
-        exactly what every finding here means -- so errors and warnings both
-        go out at WARNING rather than one at ERROR, per the logging contract
-        in ``logging_config``.
-        """
-        for finding in self.findings:
-            logger.warning("Recipe conformance: %s", finding)
 
 
 class RecipeConformanceError(ValueError):
@@ -151,6 +112,7 @@ def _check_header_actions_name_real_tags(recipe: Recipe, lines) -> List[Finding]
             "unresolvable-tag", ERROR,
             f"{a.action_type.value.upper()} {a.tag_name} names a keyword "
             f"pydicom cannot resolve, so it does nothing",
+            remedy="Correct the spelling against pydicom's data dictionary.",
         )
         for a in recipe.header_actions
         if tag_for_keyword(a.tag_name) is None
@@ -166,13 +128,15 @@ def _check_tolerated_keywords_are_still_unresolvable(recipe, lines) -> List[Find
         if tag_for_keyword(tolerated) is not None:
             findings.append(Finding(
                 "stale-allowlist", WARN,
-                f"{tolerated} now resolves; drop it from KNOWN_UNRESOLVABLE",
+                f"{tolerated} now resolves, so tolerating it may hide a typo",
+                remedy="Drop it from KNOWN_UNRESOLVABLE.",
             ))
         elif not any(e[4] == tolerated for e in RepeatersDictionary.values()):
             findings.append(Finding(
                 "stale-allowlist", ERROR,
-                f"{tolerated} is tolerated but is not a repeating-group tag "
-                f"-- most likely a typo being masked",
+                f"{tolerated} is tolerated but is not a repeating-group tag",
+                remedy="Check it for a typo; if real, remove the "
+                       "KNOWN_UNRESOLVABLE entry.",
             ))
     return findings
 
@@ -187,6 +151,7 @@ def _check_remove_patterns_compile(recipe: Recipe, lines) -> List[Finding]:
             findings.append(Finding(
                 "bad-remove-pattern", ERROR,
                 f"REMOVE {removal.pattern!r} does not compile: {exc}",
+                remedy="Fix the regex, or write it as a gggg,eeee tag spec.",
             ))
     return findings
 
@@ -206,8 +171,9 @@ def _check_remove_patterns_can_match(recipe: Recipe, lines) -> List[Finding]:
         if not any(matcher.fullmatch(t) for t in _PROBE_TAGS):
             findings.append(Finding(
                 "dead-remove-pattern", ERROR,
-                f"REMOVE {removal.pattern!r} matches no tag under fullmatch "
-                f"-- rewrite it as a gggg,eeee tag spec",
+                f"REMOVE {removal.pattern!r} matches no tag under fullmatch",
+                remedy="Rewrite it as a gggg,eeee tag spec, or anchor it to "
+                       "the full 8-character id.",
             ))
     return findings
 
@@ -219,7 +185,9 @@ def _check_replace_values_are_implemented(recipe: Recipe, lines) -> List[Finding
         Finding(
             "unimplemented-replace", ERROR,
             f"REPLACE {a.tag_name} {a.value} has no implementation, so the "
-            f"tag keeps its value. Implemented: {', '.join(sorted(known))}",
+            f"tag keeps its value",
+            remedy=f"Use one of {', '.join(sorted(known))}, or register a new "
+                   f"function in recipe/replacements.py.",
         )
         for a in recipe.header_actions
         if a.action_type == ActionType.REPLACE and a.value not in known
@@ -238,8 +206,9 @@ def _check_filter_markers_name_a_valid_list(recipe: Recipe, lines) -> List[Findi
         if len(parts) < 2 or parts[1].lower() not in valid:
             findings.append(Finding(
                 "bad-filter-marker", ERROR,
-                f"{stripped!r} names no valid list "
-                f"({', '.join(sorted(valid))}); this section is ignored",
+                f"{stripped!r} names no valid list, so this section's "
+                f"rules are ignored",
+                remedy=f"Use one of {', '.join(sorted(valid))}.",
                 line=lineno,
             ))
     return findings
@@ -255,6 +224,7 @@ def _check_rules_have_predicates(recipe: Recipe, lines) -> List[Finding]:
         Finding(
             "universal-rule", ERROR,
             f"LABEL {r.label!r} has no predicates and would match every file",
+            remedy="Give it at least one predicate, or delete it.",
         )
         for r in recipe.rules if not r.predicates
     ]
@@ -289,16 +259,19 @@ def _check_no_discarded_continuations(recipe: Recipe, lines) -> List[Finding]:
         elif stripped.startswith("||"):
             findings.append(Finding(
                 "discarded-continuation", WARN,
-                f"{stripped!r} is silently discarded -- the parser has no OR "
+                f"{stripped!r} is silently discarded: the parser has no OR "
                 f"support, so this alternative never applies",
+                remedy="Split it into its own LABEL, since each rule is "
+                       "evaluated independently.",
                 line=lineno,
             ))
         elif stripped.startswith("+"):
             if not seen_predicate_in_rule:
                 findings.append(Finding(
                     "orphan-continuation", WARN,
-                    f"{stripped!r} continues a predicate that does not exist, "
-                    f"so it is discarded",
+                    f"{stripped!r} continues a predicate that does not "
+                    f"exist, so it is discarded",
+                    remedy="Drop the leading '+', or put a predicate above it.",
                     line=lineno,
                 ))
         elif any(stripped.startswith(op) for op in
@@ -321,7 +294,8 @@ def _check_no_predicate_swallowed_an_or(recipe: Recipe, lines) -> List[Finding]:
             "or-swallowed-into-value", WARN,
             f"LABEL {rule.label!r}: {p.operator} {p.tag_name} value "
             f"{p.value!r} contains '||', so it is one literal string and "
-            f"cannot match; split it into separate predicates",
+            f"cannot match",
+            remedy="Split it into separate predicates, one per LABEL.",
         )
         for rule in recipe.rules
         for group in rule.predicates
@@ -346,6 +320,7 @@ def _check_no_dropped_or_alternative(recipe: Recipe, lines) -> List[Finding]:
                 "dropped-or-alternative", WARN,
                 f"{stripped!r}: only the 'missing' half is kept, so a tag "
                 f"that is present but empty no longer matches",
+                remedy="Write the 'empty' alternative as its own LABEL.",
                 line=lineno,
             ))
     return findings
@@ -396,7 +371,7 @@ def check_recipe(
     for check in CHECKS:
         findings.extend(check(recipe, lines))
 
-    report = ConformanceReport(recipe_path=recipe_path,
+    report = ConformanceReport(source=recipe_path,
                                findings=tuple(findings))
     if strict:
         report.raise_if_errors()
