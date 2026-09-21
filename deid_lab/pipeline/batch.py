@@ -13,13 +13,13 @@ from dataclasses import dataclass
 from typing import BinaryIO, Dict, List, Optional, Union
 from datetime import datetime
 from pathlib import Path
-from tqdm import tqdm
 
 import pydicom
 
 from deid_lab.recipe.parser import RecipeParser
 from deid_lab.types import FillColor, JobMetadata, FileAuditLog
 from deid_lab.ids import require_usable_table, resolve_ids, rewrite_for
+from deid_lab.observer import RunProgress, resolve as resolve_observer
 from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.processors.nifti import NIfTIProcessor
 from deid_lab.audit.logger import AuditLogger, ReportGenerator
@@ -262,6 +262,7 @@ class BatchPipeline:
         input_dir: str,
         output_dir: str,
         audit_dir: Optional[str] = None,
+        observer: Optional[object] = None,
     ) -> JobMetadata:
         """
         Run a batch de-identification job.
@@ -270,26 +271,40 @@ class BatchPipeline:
             input_dir: Directory containing input files, path to archive file, or S3 URI (s3://bucket/key)
             output_dir: Directory to write de-identified files, archive output path, or S3 URI
             audit_dir: Directory to write audit logs (default: {output_dir}/audit)
+            observer: Anything implementing
+                :class:`deid_lab.observer.RunObserver`, told as the run
+                proceeds.  ``None`` keeps the terminal progress bar this
+                method has always shown; pass
+                :class:`~deid_lab.observer.NullObserver` for silence.
+                Whatever is passed is wrapped so that a renderer which
+                raises cannot fail the job.
 
         Returns:
             JobMetadata with results
         """
+        # Not normalised here: each job method does it, because they are also
+        # reachable directly and one resolution per path is easier to reason
+        # about than two that happen to be idempotent.
         # Check if input is an S3 URI
         if HAS_S3 and S3ArchiveHandler.is_s3_uri(input_dir):
             if not self.s3_handler:
                 raise RuntimeError("S3 handler not initialized. Check boto3 installation and AWS credentials.")
-            return self._run_s3_archive_job(input_dir, output_dir, audit_dir)
+            return self._run_s3_archive_job(input_dir, output_dir, audit_dir,
+                                            observer)
         # Check if input is a local archive file
         elif ArchiveHandler.is_archive(input_dir):
-            return self._run_archive_job(input_dir, output_dir, audit_dir)
+            return self._run_archive_job(input_dir, output_dir, audit_dir,
+                                         observer)
         else:
-            return self._run_directory_job(input_dir, output_dir, audit_dir)
+            return self._run_directory_job(input_dir, output_dir, audit_dir,
+                                           observer)
 
     def _run_archive_job(
         self,
         archive_path: str,
         output_path: str,
         audit_dir: Optional[str] = None,
+        observer: Optional[object] = None,
     ) -> JobMetadata:
         """
         Run job on files within an archive.
@@ -305,6 +320,10 @@ class BatchPipeline:
         from deid_lab.pipeline.archive_handler import ArchiveHandler
         
         job_id = str(uuid.uuid4())[:8]
+        # Normalised here rather than trusting run_job:
+        # the archive handlers call back into these and
+        # tests drive them directly. resolve() is idempotent.
+        watcher = resolve_observer(observer)
         
         # Create job metadata
         job = JobMetadata(
@@ -336,23 +355,31 @@ class BatchPipeline:
                 audit_logger = AuditLogger(audit_dir or output_dir)
                 
                 # Process each file
-                for input_file_path in tqdm(input_files, desc=f"Job {job_id}"):
-                    try:
-                        audit = self._process_single_file(
-                            input_file_path, input_dir, output_dir
-                        )
-                        if audit_dir:
-                            audit_logger.log_file(audit)
-                        
-                        if audit.success:
-                            job.processed_files += 1
-                        else:
+                progress = RunProgress(watcher, input_files,
+                                       label=f"Job {job_id}")
+                try:
+                    for _i, input_file_path in progress:
+                        try:
+                            audit = self._process_single_file(
+                                input_file_path, input_dir, output_dir
+                            )
+                            if audit_dir:
+                                audit_logger.log_file(audit)
+
+                            if audit.success:
+                                job.processed_files += 1
+                            else:
+                                job.failed_files += 1
+                                job.errors.extend(audit.errors)
+                            progress.done(success=audit.success)
+                        except Exception as e:
+                            logger.error(
+                                f"Error processing {input_file_path}: {e}")
                             job.failed_files += 1
-                            job.errors.extend(audit.errors)
-                    except Exception as e:
-                        logger.error(f"Error processing {input_file_path}: {e}")
-                        job.failed_files += 1
-                        job.errors.append(str(e))
+                            job.errors.append(str(e))
+                            progress.done(success=False)
+                finally:
+                    progress.finish()
             
             # Process archive
             archive_handler = ArchiveHandler()
@@ -378,6 +405,7 @@ class BatchPipeline:
         input_s3_uri: str,
         output_s3_uri: str,
         audit_dir: Optional[str] = None,
+        observer: Optional[object] = None,
     ) -> JobMetadata:
         """
         Run job on archive stored in S3.
@@ -391,6 +419,10 @@ class BatchPipeline:
             JobMetadata with results
         """
         job_id = str(uuid.uuid4())[:8]
+        # Normalised here rather than trusting run_job:
+        # the archive handlers call back into these and
+        # tests drive them directly. resolve() is idempotent.
+        watcher = resolve_observer(observer)
         
         # Create job metadata
         job = JobMetadata(
@@ -422,23 +454,31 @@ class BatchPipeline:
                 audit_logger = AuditLogger(audit_dir) if audit_dir else None
                 
                 # Process each file
-                for input_file_path in tqdm(input_files, desc=f"Job {job_id}"):
-                    try:
-                        audit = self._process_single_file(
-                            input_file_path, input_dir, output_dir
-                        )
-                        if audit_logger:
-                            audit_logger.log_file(audit)
-                        
-                        if audit.success:
-                            job.processed_files += 1
-                        else:
+                progress = RunProgress(watcher, input_files,
+                                       label=f"Job {job_id}")
+                try:
+                    for _i, input_file_path in progress:
+                        try:
+                            audit = self._process_single_file(
+                                input_file_path, input_dir, output_dir
+                            )
+                            if audit_logger:
+                                audit_logger.log_file(audit)
+
+                            if audit.success:
+                                job.processed_files += 1
+                            else:
+                                job.failed_files += 1
+                                job.errors.extend(audit.errors)
+                            progress.done(success=audit.success)
+                        except Exception as e:
+                            logger.error(
+                                f"Error processing {input_file_path}: {e}")
                             job.failed_files += 1
-                            job.errors.extend(audit.errors)
-                    except Exception as e:
-                        logger.error(f"Error processing {input_file_path}: {e}")
-                        job.failed_files += 1
-                        job.errors.append(str(e))
+                            job.errors.append(str(e))
+                            progress.done(success=False)
+                finally:
+                    progress.finish()
                 
                 # Log job if audit directory exists
                 if audit_logger:
@@ -473,6 +513,7 @@ class BatchPipeline:
         input_dir: str,
         output_dir: str,
         audit_dir: Optional[str] = None,
+        observer: Optional[object] = None,
     ) -> JobMetadata:
         """
         Run a batch de-identification job on a directory.
@@ -487,6 +528,10 @@ class BatchPipeline:
         """
         # Setup
         job_id = str(uuid.uuid4())[:8]
+        # Normalised here rather than trusting run_job:
+        # the archive handlers call back into these and
+        # tests drive them directly. resolve() is idempotent.
+        watcher = resolve_observer(observer)
         if audit_dir is None:
             audit_dir = os.path.join(output_dir, "audit")
 
@@ -518,23 +563,30 @@ class BatchPipeline:
             logger.info(f"Job {job_id}: Processing {job.total_files} files")
 
             # Process each file
-            for input_path in tqdm(input_files, desc=f"Job {job_id}"):
-                try:
-                    audit = self._process_single_file(
-                        input_path, input_dir, output_dir
-                    )
-                    audit_logger.log_file(audit)
+            progress = RunProgress(watcher, input_files,
+                                   label=f"Job {job_id}")
+            try:
+                for _i, input_path in progress:
+                    try:
+                        audit = self._process_single_file(
+                            input_path, input_dir, output_dir
+                        )
+                        audit_logger.log_file(audit)
 
-                    if audit.success:
-                        job.processed_files += 1
-                    else:
+                        if audit.success:
+                            job.processed_files += 1
+                        else:
+                            job.failed_files += 1
+                            job.errors.extend(audit.errors)
+                        progress.done(success=audit.success)
+
+                    except Exception as e:
+                        logger.error(f"Error processing {input_path}: {e}")
                         job.failed_files += 1
-                        job.errors.extend(audit.errors)
-
-                except Exception as e:
-                    logger.error(f"Error processing {input_path}: {e}")
-                    job.failed_files += 1
-                    job.errors.append(str(e))
+                        job.errors.append(str(e))
+                        progress.done(success=False)
+            finally:
+                progress.finish()
 
             job.status = "completed"
             audit_logger.log_job(job)
@@ -1008,6 +1060,7 @@ class ParallelS3Pipeline:
         archive_pairs: list[tuple[str, str]],
         upload_individual_files: bool = True,
         progress: bool = True,
+        observer: Optional[object] = None,
     ) -> list[ArchiveResult]:
         """Process multiple S3 archives with overlapping I/O.
 
@@ -1025,7 +1078,12 @@ class ParallelS3Pipeline:
                 If False, re-archive the output and upload as a single
                 archive file.
             progress:
-                Show a tqdm progress bar (default True).
+                Show the default terminal progress bar (default True).
+                Ignored when *observer* is given.
+            observer:
+                Anything implementing
+                :class:`deid_lab.observer.RunObserver`.  Units here are
+                *archives*, not files.
 
         Returns:
             List of ``ArchiveResult``, one per input archive.
@@ -1082,9 +1140,11 @@ class ParallelS3Pipeline:
         upload_futures: list[Future] = []
 
         # ── Process loop (main thread — sequential inference) ───────────
-        bar = tqdm(
-            total=len(archive_pairs), desc="Archives", disable=not progress
-        )
+        watcher = resolve_observer(observer, label="Archives",
+                                   progress=progress)
+        watcher.on_run_start(total=len(archive_pairs), label="Archives")
+        started = datetime.now()
+        finished = failed_count = 0
         try:
             while True:
                 item = ready_q.get()
@@ -1098,7 +1158,11 @@ class ParallelS3Pipeline:
                     result.status = "failed"
                     result.error = item.error
                     results.append(result)
-                    bar.update(1)
+                    finished += 1
+                    failed_count += 1
+                    watcher.on_file_done(
+                        index=finished, total=len(archive_pairs),
+                        path=item.input_uri, success=False)
                     continue
 
                 try:
@@ -1150,10 +1214,17 @@ class ParallelS3Pipeline:
                 result.processing_time_sec = (
                     datetime.now() - t0
                 ).total_seconds()
-                bar.update(1)
+                finished += 1
+                if result.status == "failed":
+                    failed_count += 1
+                watcher.on_file_done(
+                    index=finished, total=len(archive_pairs),
+                    path=item.input_uri, success=result.status != "failed")
 
         finally:
-            bar.close()
+            watcher.on_finish(
+                succeeded=finished - failed_count, failed=failed_count,
+                elapsed=(datetime.now() - started).total_seconds())
 
         # ── Wait for uploads to finish ──────────────────────────────────
         for fut, result in upload_futures:

@@ -17,12 +17,12 @@ from datetime import datetime
 from typing import List, Optional, Tuple
 
 import click
-from tqdm import tqdm
 
 from deid_lab import __version__
 from deid_lab.logging_config import configure_logging
 from deid_lab.pipeline.batch import BatchPipeline
 from deid_lab.pipeline.archive_handler import ArchiveHandler
+from deid_lab.observer import RunProgress, TqdmObserver
 from deid_lab.runner import RunConfig
 from deid_lab.audit.logger import ReportGenerator
 
@@ -640,46 +640,52 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
     if mode == "redact" and output and output.startswith("s3://"):
         s3_out = output
 
-    bar = tqdm(total=total, desc=mode.title(), unit="file")
+    # One renderer for the run, driven by the same events the library emits.
+    # The CLI used to build its own bar here *and* get one from inside
+    # BatchPipeline, so an archive run showed two of them.
+    #
+    # One loop over tagged units, rather than the four near-identical
+    # try/except/update blocks this replaced. The tag says which processor to
+    # call and which error key to record; everything else was duplicated.
+    units = ([("dicom", p) for p in selected_loose]
+             + [("archive", p) for p in selected_archives])
+    progress = RunProgress(TqdmObserver(label=mode.title()), units,
+                           label=mode.title())
     try:
-        if is_s3:
-            for key in selected_loose:
-                audit = _process_s3_loose(
-                    bucket, key, pipeline, s3_client, s3_out, mode,
-                    input_prefix=prefix,
-                )
-                all_audits.append(audit)
-                bar.update(1)
-            for key in selected_archives:
-                try:
-                    archive_audits = _process_s3_archive(bucket, key, pipeline, s3_client, s3_out, mode)
-                    all_audits.extend(archive_audits)
-                except Exception as exc:
-                    logger.exception("Failed on archive %s", key)
-                    if error_tracker:
-                        error_tracker.log("ARCHIVE_ERROR", str(exc), {"key": key})
-                bar.update(1)
-        else:
-            for fpath in selected_loose:
-                try:
-                    audit = _process_local_dicom(fpath, pipeline, output, input_path, mode)
+        for _index, (kind, item) in progress:
+            ok = True
+            try:
+                if kind == "archive":
+                    if is_s3:
+                        all_audits.extend(_process_s3_archive(
+                            bucket, item, pipeline, s3_client, s3_out, mode))
+                    else:
+                        all_audits.extend(_process_local_archive(
+                            item, pipeline, output, mode))
+                elif is_s3:
+                    audit = _process_s3_loose(
+                        bucket, item, pipeline, s3_client, s3_out, mode,
+                        input_prefix=prefix,
+                    )
                     all_audits.append(audit)
-                except Exception as exc:
-                    logger.exception("Failed on %s", fpath)
-                    if error_tracker:
-                        error_tracker.log("DICOM_ERROR", str(exc), {"file": fpath})
-                bar.update(1)
-            for apath in selected_archives:
-                try:
-                    archive_audits = _process_local_archive(apath, pipeline, output, mode)
-                    all_audits.extend(archive_audits)
-                except Exception as exc:
-                    logger.exception("Failed on archive %s", apath)
-                    if error_tracker:
-                        error_tracker.log("ARCHIVE_ERROR", str(exc), {"file": apath})
-                bar.update(1)
+                    ok = audit.success
+                else:
+                    audit = _process_local_dicom(
+                        item, pipeline, output, input_path, mode)
+                    all_audits.append(audit)
+                    ok = audit.success
+            except Exception as exc:
+                ok = False
+                logger.exception("Failed on %s", item)
+                if error_tracker:
+                    error_tracker.log(
+                        "ARCHIVE_ERROR" if kind == "archive" else "DICOM_ERROR",
+                        str(exc),
+                        {"key" if is_s3 else "file": item},
+                    )
+            progress.done(success=ok)
     finally:
-        bar.close()
+        progress.finish()
 
     # ── CSV export ─────────────────────────────────────────
     csv_path = pii_output
