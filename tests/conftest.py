@@ -12,6 +12,8 @@ model loads entirely) and the stubs are injected afterwards.
 """
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import pydicom
 import pytest
@@ -246,6 +248,34 @@ def recipe_with(blank=(), set_year=(), remove=()) -> Recipe:
 # ───────────────────────────────────────────────────────────────────────────
 # Fixtures
 # ───────────────────────────────────────────────────────────────────────────
+@pytest.fixture(autouse=True)
+def _restore_library_logging():
+    """Undo whatever a test did to the ``deid_lab`` logger.
+
+    ``configure_logging`` is idempotent but **not reversible**: it replaces the
+    logger's handlers and sets ``propagate = False`` so a host application's
+    handlers do not double-print. Any test that invokes the CLI calls it, and
+    from then on ``caplog`` sees nothing from ``deid_lab.*`` -- because caplog
+    captures at the root and propagation is what gets records there.
+
+    That produced two failures in ``test_recipe_filter_typing.py`` when
+    Phase 4c added a CLI preflight test: both passed alone, both failed in the
+    full suite, and the assertion was ``assert 'names no list' in ''``. Nothing
+    about that message points at logging configuration three files away.
+
+    Autouse and unconditional, because the hazard belongs to the logger rather
+    than to any one test, and the cost is copying a short list.
+    """
+    library = logging.getLogger("deid_lab")
+    saved = (library.level, library.propagate, list(library.handlers))
+    try:
+        yield
+    finally:
+        library.setLevel(saved[0])
+        library.propagate = saved[1]
+        library.handlers[:] = saved[2]
+
+
 @pytest.fixture
 def stub_ocr():
     return StubOCR()

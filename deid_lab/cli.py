@@ -23,6 +23,7 @@ from deid_lab import __version__
 from deid_lab.logging_config import configure_logging
 from deid_lab.pipeline.batch import BatchPipeline
 from deid_lab.pipeline.archive_handler import ArchiveHandler
+from deid_lab.recipe.conformance import check_recipe
 from deid_lab.audit.logger import ReportGenerator
 
 logger = logging.getLogger(__name__)
@@ -479,6 +480,9 @@ def _shared_options(fn):
         click.option("--probe-magic/--no-probe-magic", default=True,
                       help="Range-request unrecognised S3 keys for DICM magic bytes "
                            "(default: on; one 132-byte request per unrecognised key)"),
+        click.option("--strict-recipe/--no-strict-recipe", default=False,
+                      help="Refuse to run when the recipe has conformance errors "
+                           "(default: report them and continue)"),
     ]
     for dec in reversed(decorators):
         fn = dec(fn)
@@ -496,7 +500,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   aws_access_key_id, aws_secret_access_key, aws_region,
                   exclude_dir, bounding_box_rules, ocr_all_frames,
                   match_patient_tags, fuzzy_lookup, skip_unmatched,
-                  probe_magic=True):
+                  probe_magic=True, strict_recipe=False):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
     click.echo(f"DEID Lab v{__version__}  —  mode: {mode}")
@@ -518,6 +522,24 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         # No log directory: still take ownership of levels and third-party
         # noise, just without a file handler.
         configure_logging()
+
+    # ── Recipe conformance ──────────────────────────────────
+    # Before the pipeline, so before OCR and GLiNER load: finding out a recipe
+    # is a no-op should not cost two model loads first. Reports by default --
+    # the production recipe has fourteen latent warnings and must stay usable.
+    conformance = check_recipe(recipe)
+    conformance.log()
+    if not conformance.ok:
+        click.echo(conformance.summary())
+        click.echo()
+    if strict_recipe and conformance.errors:
+        # ClickException rather than letting RecipeConformanceError escape:
+        # a config mistake should print a message and exit non-zero, not a
+        # traceback that looks like the tool crashed.
+        raise click.ClickException(
+            f"{len(conformance.errors)} recipe conformance error(s); "
+            f"re-run with --no-strict-recipe to proceed anyway"
+        )
 
     # ── Build pipeline ──────────────────────────────────────
     is_s3 = input_path.startswith("s3://")

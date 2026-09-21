@@ -6,6 +6,8 @@ Phase 3/4 refactor can be shown not to change it.
 """
 from __future__ import annotations
 
+import pytest
+
 from conftest import build_processor, dataset_bytes, make_dataset, recipe_with
 
 
@@ -203,43 +205,73 @@ class TestReplaceSetYear:
         result = pydicom.dcmread(io.BytesIO(out_bytes), force=True)
         assert result["StudyDate"].value in (None, "")
 
-    def test_replace_with_any_other_value_is_silently_ignored(self):
-        """Only ``func:set_year`` is implemented; every other REPLACE no-ops.
+    UNSUPPORTED_REPLACE_VALUES = [
+        "20200101",     # a literal date
+        "ANON",         # a literal string
+        "func:nope",    # func: naming nothing registered
+        "set_year",     # the right name, missing the func: prefix
+    ]
 
-        ``_apply_header_actions`` has no ``else`` branch under REPLACE, so a
-        recipe line such as ``REPLACE PatientIdentityRemoved YES`` parses
-        successfully, is carried in ``Recipe.header_actions``, and then does
-        nothing at all -- with no warning.  Pinned here because it is a trap,
-        not a feature: if Phase 4 starts honouring literal REPLACE values,
-        this test fails and the change is a deliberate one.
+    @pytest.mark.parametrize("value", UNSUPPORTED_REPLACE_VALUES)
+    def test_an_unsupported_replace_value_leaves_the_tag_alone(self, value):
+        """Only registered ``func:`` values apply; the rest are no-ops.
+
+        Literals stay unimplemented **by design**: ``REPLACE PatientID
+        ANON001`` would write one identifier into every file in a cohort,
+        merging patients. Per-patient values are the lookup table's job.
+
+        ``set_year`` without the prefix is here because the registry looks up
+        by exact value: accepting a bare name would make ``func:`` decorative,
+        and then a typo'd prefix would work by accident.
         """
         from deid_lab.types import ActionType, HeaderAction, Recipe
 
-        recipe = Recipe(
-            header_actions=[
-                HeaderAction(tag_name="StudyDate", action_type=ActionType.REPLACE,
-                             value="20200101"),
-                HeaderAction(tag_name="InstitutionName",
-                             action_type=ActionType.REPLACE, value="ANON"),
-            ]
-        )
-        ds = make_dataset(
-            dates={"StudyDate": "20231115"},
-            extra={"InstitutionName": "General Hospital"},
-        )
+        recipe = Recipe(header_actions=[
+            HeaderAction(tag_name="StudyDate",
+                         action_type=ActionType.REPLACE, value=value),
+        ])
+        ds = make_dataset(dates={"StudyDate": "20231115"})
         processor = build_processor(recipe, enable_ocr=False)
 
         audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
 
         assert audit.success is True
-        assert audit.tags_replaced == {}, "no REPLACE other than func:set_year applies"
+        assert audit.tags_replaced == {}, "nothing was replaced"
 
         import io
         import pydicom
 
         result = pydicom.dcmread(io.BytesIO(out_bytes), force=True)
         assert result.StudyDate == "20231115", "value survives untouched"
-        assert result.InstitutionName == "General Hospital"
+
+    @pytest.mark.parametrize("value", UNSUPPORTED_REPLACE_VALUES)
+    def test_an_unsupported_replace_value_is_not_silent(self, value, caplog):
+        """Phase 4c. It used to do nothing *and say nothing*.
+
+        ``_apply_header_actions`` had no ``else`` branch under REPLACE, so the
+        line parsed, was carried in the ``Recipe``, and vanished. A recipe
+        that protected nothing was indistinguishable from one that worked.
+        The warning names what *is* implemented, so the message is actionable
+        without reading the source.
+        """
+        import logging
+
+        from deid_lab.types import ActionType, HeaderAction, Recipe
+
+        recipe = Recipe(header_actions=[
+            HeaderAction(tag_name="StudyDate",
+                         action_type=ActionType.REPLACE, value=value),
+        ])
+        processor = build_processor(recipe, enable_ocr=False)
+
+        with caplog.at_level(logging.WARNING, logger="deid_lab.processors.dicom"):
+            processor.process_bytes(
+                dataset_bytes(make_dataset(dates={"StudyDate": "20231115"})),
+                "unit.dcm",
+            )
+
+        assert value in caplog.text
+        assert "func:set_year" in caplog.text, "says what is implemented"
 
 
 class TestRegexRemove:

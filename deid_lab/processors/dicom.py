@@ -5,7 +5,6 @@ import hashlib
 import io
 import logging
 import os
-import re
 import threading
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -29,6 +28,11 @@ from deid_lab.ids import (
     resolve_ids,
 )
 from deid_lab.recipe.tag_patterns import compile_tag_pattern
+from deid_lab.recipe.replacements import (
+    implemented_values,
+    resolve as resolve_replacement,
+    set_year,
+)
 from deid_lab.redaction.fill import image_fill_context, resolve_fill
 from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
 from deid_lab.redaction.tag_based_boxes import (
@@ -731,13 +735,25 @@ class DICOMProcessor:
                     audit.tags_blanked.append(action.tag_name)
 
                 elif action.action_type == ActionType.REPLACE:
-                    if action.value == "func:set_year":
-                        # Scrub date to year only
-                        current_value = getattr(dcm, action.tag_name, None)
-                        if current_value:
-                            scrubbed = self._scrub_date_to_year(current_value)
-                            setattr(dcm, action.tag_name, scrubbed)
-                            audit.tags_replaced[action.tag_name] = scrubbed
+                    # One dispatch table, in recipe/replacements.py, so the
+                    # conformance check and the processor cannot disagree
+                    # about what is implemented.
+                    replacement = resolve_replacement(action.value)
+                    if replacement is None:
+                        # No else branch here used to mean silence: the value
+                        # parsed, was carried in the Recipe, and did nothing.
+                        logger.warning(
+                            "REPLACE %s %s: no such replacement function, so "
+                            "the tag keeps its original value. Implemented: %s",
+                            action.tag_name, action.value,
+                            ", ".join(sorted(implemented_values())),
+                        )
+                        continue
+                    current_value = getattr(dcm, action.tag_name, None)
+                    if current_value:
+                        scrubbed = replacement(current_value)
+                        setattr(dcm, action.tag_name, scrubbed)
+                        audit.tags_replaced[action.tag_name] = scrubbed
 
             except Exception as e:
                 logger.warning(f"Error applying action to {action.tag_name}: {e}")
@@ -1872,32 +1888,13 @@ class DICOMProcessor:
 
     @staticmethod
     def _scrub_date_to_year(value) -> str:
-        """Scrub a date field to first of the year (YYYYMMDD format).
-        
-        Converts dates to January 1st of the original year to comply with
-        DICOM VR DA format (YYYYMMDD) while maintaining year-level privacy.
+        """Deprecated alias for :func:`deid_lab.recipe.replacements.set_year`.
 
-        **Any** four-digit year is preserved, not only ``19xx`` and ``20xx``.
-        DICOM DA legitimately carries dates outside that window -- a birth
-        date of ``18991231`` scrubs to ``18990101``.  Restricting the match
-        to the modern window did not merely fail to scrub such a value, it
-        replaced it with ``00000101``, discarding the real year while
-        reporting the tag as successfully replaced.
-
-        Args:
-            value: Date value (string or any type)
-
-        Returns:
-            Date in YYYYMMDD format (first of year), or '00000101' when the
-            value contains no four-digit run at all.
+        Kept so nothing that reached for it by name breaks; the implementation
+        moved to the ``func:`` registry in Phase 4c, where the conformance
+        check can see it.
         """
-        value_str = str(value)
-        # First run of four digits: the year in YYYYMMDD, and also in the
-        # separated forms OCR and sidecars produce (e.g. '1976-06-16').
-        match = re.search(r"\d{4}", value_str)
-        if match:
-            return f"{match.group(0)}0101"  # First of the year, YYYYMMDD
-        return "00000101"  # No year found at all
+        return set_year(value)
 
     @staticmethod
     def _compute_file_hash(file_path: str) -> str:
