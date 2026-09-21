@@ -34,6 +34,7 @@ named another. Check *what* an xfail fails on before trusting it as a contract.
 """
 from __future__ import annotations
 
+import io
 import os
 
 import boto3
@@ -44,7 +45,12 @@ from conftest import dataset_bytes, make_dataset
 from deid_lab import cli
 from deid_lab.pipeline.batch import BatchPipeline
 from deid_lab.types import FileAuditLog
-from deid_lab.utils.dicom_detection import DICOM_EXTENSIONS, has_dicom_magic, is_dicom_file
+from deid_lab.utils.dicom_detection import (
+    DICOM_EXTENSIONS,
+    has_dicom_magic,
+    is_dicom_file,
+    probe_s3_keys,
+)
 
 BUCKET = "test-bucket"
 REGION = "us-east-1"
@@ -213,6 +219,102 @@ class TestDicomDetectionContract:
 
 
 # ───────────────────────────────────────────────────────────────────────────
+class FakeS3:
+    """The smallest thing ``probe_s3_keys`` will accept: ``get_object``.
+
+    The client is a parameter, not something the function builds, so these
+    tests need neither moto nor credentials -- the same reason
+    ``utils/date_text.py`` was lifted out of the 0c harness. ``moto``'s module
+    setup alone is 2.3 s of this suite; none of it is paid here.
+    """
+
+    def __init__(self, bodies, fail=()):
+        self.bodies = bodies          # key -> bytes
+        self.fail = set(fail)         # keys that raise
+        self.requests: list[tuple] = []
+
+    def get_object(self, *, Bucket, Key, Range=None):
+        self.requests.append((Bucket, Key, Range))
+        if Key in self.fail:
+            raise RuntimeError(f"boom: {Key}")
+        if Key not in self.bodies:
+            raise KeyError(Key)
+        body = self.bodies[Key]
+        if Range == "bytes=0-131":
+            body = body[:132]
+        return {"Body": io.BytesIO(body)}
+
+
+class TestProbeS3Keys:
+    """The range-request probe, in isolation."""
+
+    def test_keeps_only_keys_carrying_the_magic_bytes(self):
+        fake = FakeS3({
+            "a": dicom_bytes(),
+            "b": b"plain text",
+            "c": dicom_bytes(),
+        })
+
+        found = probe_s3_keys(fake, "bucket", ["a", "b", "c"])
+
+        assert found == {"a", "c"}
+
+    def test_returns_a_set_so_the_caller_owns_the_ordering(self):
+        """Not a list: completion order is network timing, and order matters.
+
+        ``_apply_filters_and_selection`` slices the pool by index, so leaking
+        ``as_completed`` order into the result would make ``--start-index``
+        select different files run to run.  Returning a set makes that
+        mistake impossible to make by accident downstream.
+        """
+        fake = FakeS3({str(i): dicom_bytes() for i in range(5)})
+
+        found = probe_s3_keys(fake, "bucket", [str(i) for i in range(5)])
+
+        assert isinstance(found, set)
+
+    def test_every_request_is_ranged_to_132_bytes(self):
+        fake = FakeS3({"a": dicom_bytes() + b"x" * 10_000})
+
+        probe_s3_keys(fake, "bucket", ["a"])
+
+        assert fake.requests == [("bucket", "a", "bytes=0-131")]
+
+    def test_no_keys_means_no_requests(self):
+        fake = FakeS3({})
+
+        assert probe_s3_keys(fake, "bucket", []) == set()
+        assert fake.requests == []
+
+    def test_a_failing_key_is_not_dicom_and_does_not_propagate(self):
+        fake = FakeS3({"a": dicom_bytes(), "b": dicom_bytes()}, fail=["b"])
+
+        found = probe_s3_keys(fake, "bucket", ["a", "b"])
+
+        assert found == {"a"}
+
+    def test_a_truncated_object_is_not_dicom(self):
+        """An object shorter than 132 bytes cannot carry the signature."""
+        fake = FakeS3({"a": dicom_bytes()[:100]})
+
+        assert probe_s3_keys(fake, "bucket", ["a"]) == set()
+
+    def test_probes_only_the_keys_it_was_given(self):
+        """Callers pass the unclassified keys; probing a .dcm is a wasted GET."""
+        fake = FakeS3({"a": dicom_bytes(), "skip.dcm": dicom_bytes()})
+
+        probe_s3_keys(fake, "bucket", ["a"])
+
+        assert [r[1] for r in fake.requests] == ["a"]
+
+    def test_worker_count_never_exceeds_the_key_count(self):
+        """``ThreadPoolExecutor(max_workers=0)`` raises, so one key is the floor."""
+        fake = FakeS3({"a": dicom_bytes()})
+
+        assert probe_s3_keys(fake, "bucket", ["a"], max_workers=64) == {"a"}
+
+
+# ───────────────────────────────────────────────────────────────────────────
 class TestLocalDiscovery:
     """Both surfaces find extension-less DICOMs.
 
@@ -349,7 +451,7 @@ class TestS3Listing:
 
     def test_splits_loose_dicom_from_archives(self, s3):
         self._populate(s3)
-        loose, archives = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, archives, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
 
         assert sorted(os.path.basename(k) for k in loose) == [
             "0575_138_106.dcm", "0575_138_28.dcm", "1.2.840.113619.2.55",
@@ -358,7 +460,7 @@ class TestS3Listing:
 
     def test_non_dicom_and_folder_markers_are_skipped(self, s3):
         self._populate(s3)
-        loose, archives = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, archives, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
         every = loose + archives
 
         assert not any(k.endswith("/") for k in every)
@@ -366,14 +468,14 @@ class TestS3Listing:
 
     def test_prefix_scopes_the_listing(self, s3):
         self._populate(s3)
-        loose, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
 
         assert all(k.startswith(self.PREFIX) for k in loose)
         assert not any("other/" in k for k in loose)
 
     def test_exclude_dir_removes_a_subtree(self, s3):
         self._populate(s3)
-        loose, _ = cli._list_s3_objects(BUCKET, self.PREFIX, "Visit_1", s3)
+        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, "Visit_1", s3)
 
         assert not any("Visit_1" in k for k in loose)
         assert any("1.2.840" in k for k in loose), "sibling subtree survives"
@@ -387,7 +489,7 @@ class TestS3Listing:
         RunConfig.validate() must catch in Phase 4.
         """
         self._populate(s3)
-        loose, archives = cli._list_s3_objects(BUCKET, self.PREFIX, "deID", s3)
+        loose, archives, _ = cli._list_s3_objects(BUCKET, self.PREFIX, "deID", s3)
 
         assert loose == [] and archives == []
 
@@ -410,7 +512,7 @@ class TestS3Listing:
         (tmp_path / "NOTES00412123").write_bytes(dicom_bytes())
         monkeypatch.chdir(tmp_path)
 
-        loose, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
 
         assert not any(k.endswith("NOTES00412123") for k in loose), (
             "classified from the decoy on disk, not from the object"
@@ -427,39 +529,140 @@ class TestS3Listing:
         """
         for i in range(1001):
             put(s3, f"{self.PREFIX}bulk/img{i:05d}.dcm", b"x")
-        loose, _ = cli._list_s3_objects(BUCKET, self.PREFIX + "bulk/", None, s3)
+        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX + "bulk/", None, s3)
 
         assert len(loose) == 1001, "paginator must follow continuation tokens"
 
-    @pytest.mark.xfail(strict=True, reason="no S3-aware detection in the backend; "
-                                           "the notebook range-probes for DICM")
-    def test_extensionless_s3_keys_should_be_discovered(self, s3):
-        """SPEC: notebook-only functionality -- magic-byte probing over S3.
+    def test_extensionless_s3_keys_are_discovered(self, s3):
+        """Magic-byte probing over S3, the last notebook-only discovery gap.
 
-        ``IMG00412123`` has no extension and is not UID-style, so name-based
-        detection cannot classify it.  The notebook collects these as
-        ``unknown_keys`` and issues a concurrent ``Range: bytes=0-131`` request
-        per key, keeping those with DICM at offset 128.  The CLI hands a
-        basename to a path-based probe and drops them all.
+        ``IMG00412123`` has no extension and is not UID-style, so nothing
+        about the name can classify it -- and it is the dominant filename form
+        in this data.  The probe issues one ``Range: bytes=0-131`` request per
+        unrecognised key and keeps those carrying DICM at offset 128.
         """
         put(s3, self.PREFIX + "21/IMG00412123", dicom_bytes())
-        loose, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
 
         assert any(k.endswith("IMG00412123") for k in loose)
 
-    @pytest.mark.xfail(strict=True, reason="unknown_keys accounting is "
-                                           "notebook-only")
-    def test_skipped_key_count_should_be_reported(self, s3):
-        """SPEC: files dropped as non-DICOM must be counted, not discarded.
+    def test_the_probe_reads_only_132_bytes(self, s3):
+        """One range request per key, not a download.
 
-        The notebook reports 'Skipped N non-DICOM files'.  The CLI returns two
-        lists and no accounting, so a prefix full of unrecognised names is
-        indistinguishable from an empty one.
+        This is what makes probing a whole prefix affordable, so it is pinned
+        rather than left as a comment: a ``get_object`` without ``Range`` would
+        pull every unrecognised object in full and still pass every other test
+        in this class.
+        """
+        put(s3, self.PREFIX + "21/IMG00412123", dicom_bytes() + b"x" * 500_000)
+        ranges = []
+
+        real_get = s3.get_object
+
+        def recording_get(**kwargs):
+            if "Range" in kwargs:
+                ranges.append(kwargs["Range"])
+            return real_get(**kwargs)
+
+        s3.get_object = recording_get
+        try:
+            loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        finally:
+            s3.get_object = real_get
+
+        assert any(k.endswith("IMG00412123") for k in loose)
+        assert ranges == ["bytes=0-131"], "one ranged request, 132 bytes"
+
+    def test_a_non_dicom_key_survives_the_probe_as_skipped(self, s3):
+        put(s3, self.PREFIX + "21/README", b"plain text, no preamble")
+        loose, _, skipped = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+
+        assert not any(k.endswith("README") for k in loose)
+        assert skipped == 1
+
+    def test_an_unreadable_key_is_not_dicom_rather_than_fatal(self, s3):
+        """One bad object must not abort a listing over thousands of keys.
+
+        A restored-from-Glacier object, a permissions edge, a deletion racing
+        the listing -- all reach the probe as an exception, and all mean the
+        same thing for classification.
+        """
+        put(s3, self.PREFIX + "21/IMG00412123", dicom_bytes())
+        put(s3, self.PREFIX + "21/IMG00999999", dicom_bytes())
+        real_get = s3.get_object
+
+        def failing_get(**kwargs):
+            if kwargs["Key"].endswith("IMG00999999"):
+                raise RuntimeError("InvalidObjectState: object is in Glacier")
+            return real_get(**kwargs)
+
+        s3.get_object = failing_get
+        try:
+            loose, _, skipped = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        finally:
+            s3.get_object = real_get
+
+        assert any(k.endswith("IMG00412123") for k in loose), "the good one survives"
+        assert not any(k.endswith("IMG00999999") for k in loose)
+        assert skipped == 1
+
+    def test_probe_magic_off_skips_the_requests_entirely(self, s3):
+        """Each probe is a request, so a prefix full of text files can opt out."""
+        put(s3, self.PREFIX + "21/IMG00412123", dicom_bytes())
+        calls = []
+        real_get = s3.get_object
+        s3.get_object = lambda **kw: (calls.append(kw), real_get(**kw))[1]
+        try:
+            loose, _, skipped = cli._list_s3_objects(
+                BUCKET, self.PREFIX, None, s3, probe_magic=False)
+        finally:
+            s3.get_object = real_get
+
+        assert calls == [], "no object was fetched"
+        assert not any(k.endswith("IMG00412123") for k in loose)
+        assert skipped == 1, "still counted, just not probed"
+
+    def test_skipped_key_count_is_reported(self, s3):
+        """Files dropped as non-DICOM are counted, not discarded.
+
+        Without this, a prefix holding four thousand unrecognised names is
+        indistinguishable from an empty one, and "0 candidate DICOM objects"
+        could equally mean a wrong prefix, a wrong filter or a disabled probe.
         """
         self._populate(s3)
-        result = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, archives, skipped = cli._list_s3_objects(
+            BUCKET, self.PREFIX, None, s3)
 
-        assert len(result) == 3, "expected (loose, archives, skipped_count)"
+        # _populate's only unrecognised key under the prefix is notes.txt;
+        # the folder marker is dropped before classification, and
+        # other/elsewhere.dcm is outside the prefix.
+        assert skipped == 1
+        assert len(loose) == 3 and len(archives) == 1
+
+    def test_probe_hits_do_not_disturb_the_listing_order(self, s3):
+        """Order is load-bearing: ``_apply_filters_and_selection`` slices by index.
+
+        The notebook appends probe hits in ``as_completed`` order, so its key
+        list depends on which range request returns first. ``--start-index``,
+        ``--max-files`` and ``--file-indices`` then select different files on
+        every run over the same prefix -- and a resumable "process 200-400
+        today" workflow silently processes a different 200 files.
+
+        Ten interleaved probe hits make a completion-ordered result almost
+        certainly wrong, and the result must equal the sorted list exactly.
+        """
+        expected = []
+        for i in range(10):
+            named = f"{self.PREFIX}p{i:02d}/a.dcm"
+            probed = f"{self.PREFIX}p{i:02d}/IMG{i:05d}"
+            put(s3, named, dicom_bytes())
+            put(s3, probed, dicom_bytes())
+            expected += [named, probed]
+
+        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+
+        assert loose == sorted(expected)
+        assert loose == sorted(loose), "sorted, so selection by index is stable"
 
 
 # ───────────────────────────────────────────────────────────────────────────

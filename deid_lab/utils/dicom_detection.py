@@ -4,11 +4,21 @@ from __future__ import annotations
 import logging
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Iterable, Set
 
 logger = logging.getLogger(__name__)
 
 # Extensions recognised as DICOM (lowercase, including dot)
 DICOM_EXTENSIONS = {".dcm", ".dicom", ".ima"}
+
+# Bytes needed to see the DICM prefix: a 128-byte preamble plus 4 bytes.
+MAGIC_BYTE_COUNT = 132
+MAGIC_RANGE_HEADER = f"bytes=0-{MAGIC_BYTE_COUNT - 1}"
+
+# Concurrent range requests when probing S3 keys. Eight is the notebook's
+# long-standing value; the work is entirely network-bound.
+S3_PROBE_WORKERS = 8
 
 
 def has_dicom_magic(data: bytes) -> bool:
@@ -71,9 +81,77 @@ def is_dicom_file(filepath: str, probe_content: bool = True) -> bool:
     if probe_content:
         try:
             with open(filepath, "rb") as f:
-                header = f.read(132)
+                header = f.read(MAGIC_BYTE_COUNT)
             return has_dicom_magic(header)
         except (OSError, PermissionError):
             pass
 
     return False
+
+
+def probe_s3_keys(
+    s3_client,
+    bucket: str,
+    keys: Iterable[str],
+    *,
+    max_workers: int = S3_PROBE_WORKERS,
+) -> Set[str]:
+    """Return the subset of *keys* whose objects carry the DICM signature.
+
+    The S3 counterpart of :func:`is_dicom_file`'s step 3, and the only way to
+    classify an extension-less key: ``IMG00412123`` is the dominant filename
+    form in this data, matches no extension and is not UID-style, so nothing
+    about the name can decide it.  Each key costs one ``Range: bytes=0-131``
+    request -- 132 bytes, not the whole object, which is what makes probing a
+    whole prefix affordable.
+
+    *s3_client* is injected rather than constructed here, so this module stays
+    free of ``boto3`` and the tests need no credentials.
+
+    Returns a **set**, deliberately.  The notebook appends probe hits to its
+    key list in ``as_completed`` order, which makes the listing order depend
+    on network timing; index-based selection (``--start-index``,
+    ``--max-files``, ``--file-indices``) then picks different files on every
+    run over the same prefix.  Handing back an unordered collection puts the
+    ordering decision on the caller, where it can be made deterministic.
+
+    A key that cannot be read is not DICOM.  An unreadable object is
+    indistinguishable from a non-DICOM one for classification purposes, and
+    raising here would abort a listing over thousands of keys because one of
+    them was restored from Glacier.  Each failure is logged at DEBUG.
+
+    Args:
+        s3_client: A boto3 S3 client (or anything with ``get_object``).
+        bucket: Bucket holding the keys.
+        keys: Keys to probe.  Pass only those name-based detection could not
+            classify -- probing a ``.dcm`` key is a wasted request.
+        max_workers: Concurrent range requests.  The work is network-bound.
+
+    Returns:
+        The keys that carry DICM at offset 128.
+    """
+    keys = list(keys)
+    if not keys:
+        return set()
+
+    def probe(key: str):
+        try:
+            resp = s3_client.get_object(
+                Bucket=bucket, Key=key, Range=MAGIC_RANGE_HEADER)
+            return key, has_dicom_magic(resp["Body"].read())
+        except Exception as e:
+            logger.debug("Could not probe s3://%s/%s: %s", bucket, key, e)
+            return key, False
+
+    found: Set[str] = set()
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(keys))) as pool:
+        for future in as_completed(pool.submit(probe, k) for k in keys):
+            key, is_dicom = future.result()
+            if is_dicom:
+                found.add(key)
+
+    logger.info(
+        "Magic-byte probe: %d of %d unrecognised keys are DICOM",
+        len(found), len(keys),
+    )
+    return found

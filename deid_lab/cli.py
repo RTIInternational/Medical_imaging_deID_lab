@@ -36,7 +36,10 @@ ARCHIVE_EXTENSIONS = {".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".t
 # ────────────────────────────────────────────────────────────
 # Helpers — file classification & discovery
 # ────────────────────────────────────────────────────────────
-from deid_lab.utils.dicom_detection import is_dicom_file as _is_dicom_file_util
+from deid_lab.utils.dicom_detection import (
+    is_dicom_file as _is_dicom_file_util,
+    probe_s3_keys,
+)
 
 def _is_dicom_file(filepath: str) -> bool:
     """Check whether *filepath* is a DICOM file.
@@ -77,11 +80,32 @@ def _list_s3_objects(
     prefix: str,
     exclude_dir: Optional[str],
     s3_client,
-) -> Tuple[List[str], List[str]]:
-    """List S3 objects under *prefix*, split into loose DICOM and archives."""
+    probe_magic: bool = True,
+) -> Tuple[List[str], List[str], int]:
+    """List S3 objects under *prefix* as ``(loose_dicom, archives, skipped)``.
+
+    Name-based detection runs first because it is free.  Whatever it cannot
+    classify is then probed with a 132-byte range request per key, which is
+    the only way to recognise the extension-less keys that dominate this data.
+    Set *probe_magic* to ``False`` to skip that -- worth doing on a prefix
+    known to hold many non-DICOM files, since each one costs a request.
+
+    *skipped* is the count of keys that survived both checks and were
+    discarded.  Returning it is the point: a listing that hands back two lists
+    and no accounting makes a prefix full of unrecognised names look exactly
+    like an empty one, so "0 candidate DICOM objects" can mean the prefix is
+    wrong, the filter is wrong, or the probe is off, and nothing distinguishes
+    them.
+
+    The returned ``loose`` list is **sorted**.  ``_apply_filters_and_selection``
+    slices it by index, so a nondeterministic order would make
+    ``--start-index`` and ``--file-indices`` select different files on every
+    run -- see :func:`deid_lab.utils.dicom_detection.probe_s3_keys`.
+    """
     paginator = s3_client.get_paginator("list_objects_v2")
     loose: list[str] = []
     archives: list[str] = []
+    unknown: list[str] = []
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             key = obj["Key"]
@@ -93,12 +117,25 @@ def _list_s3_objects(
             if _is_archive_file(fname):
                 archives.append(key)
             elif _is_dicom_file_util(fname, probe_content=False):
-                # Name-based only: the object is not on disk, so the magic
-                # probe would open a path that does not exist and every
-                # extension-less key would be classified by an OSError.
-                # Probing these needs a range request -- Phase 4b.
+                # Name-based only here: the object is not on disk, so an
+                # on-disk probe would read whatever local file shares the
+                # basename. The real probe is the range request below.
                 loose.append(key)
-    return loose, archives
+            else:
+                unknown.append(key)
+
+    probed: set = set()
+    if probe_magic and unknown:
+        logger.info("Probing %d unrecognised keys for DICOM magic bytes",
+                    len(unknown))
+        probed = probe_s3_keys(s3_client, bucket, unknown)
+        loose.extend(probed)
+
+    skipped = len(unknown) - len(probed)
+    if skipped:
+        logger.info("Skipped %d non-DICOM keys under %s", skipped, prefix)
+
+    return sorted(loose), archives, skipped
 
 
 # ────────────────────────────────────────────────────────────
@@ -439,6 +476,9 @@ def _shared_options(fn):
                       help="Enable partial/substring matching for lookup table PatientID replacement (default: off)"),
         click.option("--skip-unmatched/--no-skip-unmatched", default=False,
                       help="Skip files whose PatientID is not found in the lookup table (default: off)"),
+        click.option("--probe-magic/--no-probe-magic", default=True,
+                      help="Range-request unrecognised S3 keys for DICM magic bytes "
+                           "(default: on; one 132-byte request per unrecognised key)"),
     ]
     for dec in reversed(decorators):
         fn = dec(fn)
@@ -455,7 +495,8 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   require_all_filters, preserve_archive_format, log_dir,
                   aws_access_key_id, aws_secret_access_key, aws_region,
                   exclude_dir, bounding_box_rules, ocr_all_frames,
-                  match_patient_tags, fuzzy_lookup, skip_unmatched):
+                  match_patient_tags, fuzzy_lookup, skip_unmatched,
+                  probe_magic=True):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
     click.echo(f"DEID Lab v{__version__}  —  mode: {mode}")
@@ -516,14 +557,20 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         bucket = parts[0]
         prefix = parts[1] if len(parts) > 1 else ""
         click.echo(f"Listing s3://{bucket}/{prefix} …")
-        loose_pool, archive_pool = _list_s3_objects(bucket, prefix, exclude_dir, s3_client)
+        loose_pool, archive_pool, skipped_keys = _list_s3_objects(
+            bucket, prefix, exclude_dir, s3_client, probe_magic=probe_magic)
     else:
         if not os.path.isdir(input_path):
             raise click.BadParameter(f"Local input is not a directory: {input_path}")
         click.echo(f"Scanning {input_path} …")
         loose_pool, archive_pool = _discover_local_files(input_path)
+        skipped_keys = 0
 
     click.echo(f"  Found {len(loose_pool)} loose DICOM, {len(archive_pool)} archives")
+    if skipped_keys:
+        # Reported, never silent: this is the difference between "the prefix
+        # holds nothing" and "the prefix holds 4000 files I did not recognise".
+        click.echo(f"  Skipped {skipped_keys} non-DICOM files")
 
     # ── Apply filters / selection ───────────────────────────
     selected_loose = _apply_filters_and_selection(
