@@ -149,6 +149,37 @@ class TestFrameSelection:
         assert ocr.frame_means == [10.0, 10.0, 100.0], "frames 0, 5, 6"
         assert [e["frame"] for e in audit.detected_pii] == [0, 5, 6]
 
+    def test_ocr_all_frames_takes_precedence_over_smart_sampling(self):
+        """Both flags set: ``ocr_all_frames`` wins, as it does in redact mode.
+
+        The redact branch has had this test since Phase 0a
+        (``test_pixel_redaction_all_frames.py``). **This site did not**, and
+        Rev. 13 of the plan recorded "no test sets both to True, at either of
+        the two decision sites" -- half wrong, and this is the half that was
+        right. Written in 5d before the selection logic moved to
+        ``processors/frames.py``, so the move has something to preserve.
+
+        It matters more here than in redact mode: scan mode's smart-sampling
+        window is narrower than redact mode's segments (three frames against
+        two, on the same file), so a precedence flip would change *which*
+        frames get reported, not just how many.
+        """
+        ocr = StubOCR()
+        processor = build_processor(
+            ocr=ocr, pii=StubPII(), mark_pii_mode=True,
+            ocr_all_frames=True,
+            smart_frame_sampling=True,
+            smart_sampling_config={"min_segment_length": 1,
+                                   "pre_transition_frames": 1},
+        )
+        ds = make_dataset(frames=12, samples=3,
+                          frame_fill=lambda i: 10 if i < 6 else 100)
+
+        audit, _ = processor.process_bytes(dataset_bytes(ds), "u.dcm")
+
+        assert ocr.call_count == 12, "every frame scanned, not the window"
+        assert [e["frame"] for e in audit.detected_pii] == list(range(12))
+
 
 class TestEarlyReturn:
     def test_no_text_at_all_returns_false_and_writes_nothing(self):

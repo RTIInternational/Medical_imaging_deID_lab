@@ -27,7 +27,7 @@ from deid_lab.ids import (
     require_usable_table,
     resolve_ids,
 )
-from deid_lab.processors import compression, pixels
+from deid_lab.processors import compression, frames, pixels
 from deid_lab.recipe.tag_patterns import compile_tag_pattern
 from deid_lab.recipe.replacements import (
     implemented_values,
@@ -247,6 +247,9 @@ class DICOMProcessor:
     _decompress_if_needed = staticmethod(pixels.decompress_if_needed)
     _normalize_to_uint8 = staticmethod(pixels.normalize_to_uint8)
     _has_pixel_data = staticmethod(pixels.has_pixel_data)
+
+    # tools/audit_layout_coverage.py calls this off the class, unbound.
+    _detect_layout_transitions = staticmethod(frames.detect_layout_transitions)
 
     def _validate_compression_method(self):
         """See :func:`deid_lab.processors.compression.validate_compression_method`."""
@@ -878,17 +881,18 @@ class DICOMProcessor:
                     if multi_frame and self.ocr_all_frames:
                         frames_to_scan = range(n_frames)
                     elif multi_frame and self.smart_frame_sampling and n_frames > 1:
-                        transitions = self._detect_layout_transitions(
+                        transitions, pre_margin = frames.transitions_and_margin(
                             original_array,
-                            dropped_transitions=audit.transitions_dropped,
-                            **self.smart_sampling_config,
+                            self.smart_sampling_config,
+                            audit.transitions_dropped,
                         )
-                        pre_margin = self.smart_sampling_config.get("pre_transition_frames", 1)
-                        frames_to_scan = sorted(set(
-                            t_frame
-                            for t in transitions
-                            for t_frame in range(max(0, t - pre_margin), t + 1)
-                        ))
+                        # A window per transition, not a segment: scan mode
+                        # reports what it saw and does not have to cover the
+                        # clip. See frames.py -- redact mode differs here, and
+                        # Phase 7 aligns them.
+                        frames_to_scan = frames.scan_windows(
+                            transitions, pre_margin
+                        )
                     elif multi_frame:
                         frames_to_scan = [0]
                     else:
@@ -1062,20 +1066,17 @@ class DICOMProcessor:
 
                 elif self.smart_frame_sampling and multi_frame and n_frames > 1:
                     # --- Smart frame sampling: OCR transition frames only ---
-                    transitions = self._detect_layout_transitions(
+                    transitions, pre_margin = frames.transitions_and_margin(
                         original_array,
-                        dropped_transitions=audit.transitions_dropped,
-                        **self.smart_sampling_config,
+                        self.smart_sampling_config,
+                        audit.transitions_dropped,
                     )
-                    pre_margin = self.smart_sampling_config.get("pre_transition_frames", 1)
-                    # Build segments: each transition owns frames until the next,
-                    # shifted back by pre_margin so pre-transition frames get
-                    # the upcoming layout's OCR boxes applied.
-                    segments = []
-                    for idx, t in enumerate(transitions):
-                        seg_start = t if idx == 0 else max(transitions[idx - 1], t - pre_margin)
-                        seg_end = (transitions[idx + 1] - pre_margin) if idx + 1 < len(transitions) else n_frames
-                        segments.append((t, range(seg_start, seg_end)))
+                    # Contiguous segments covering every frame: redaction has
+                    # to reach frames it never OCR'd, or their burned-in text
+                    # survives. Scan mode uses a narrower window instead.
+                    segments = frames.redaction_segments(
+                        transitions, pre_margin, n_frames
+                    )
 
                     all_redacted_boxes = []
                     all_detected_pii = []
@@ -1235,212 +1236,6 @@ class DICOMProcessor:
             logger.warning(f"Error during pixel redaction: {e}")
             return False
 
-    @staticmethod
-    def _detect_layout_transitions(
-        frames: "np.ndarray",
-        grid: tuple = (8, 8),
-        threshold: float = 30.0,
-        min_segment_length: int = 1,
-        min_changed_fraction: float = 0.10,
-        anchor_to_transition: bool = False,
-        lookback: int = 10,
-        pre_transition_frames: int = 1,
-        dropped_transitions: Optional[list] = None,
-    ) -> list:
-        """Detect frame indices where the image layout changes significantly.
-
-        Divides each frame into a spatial grid of blocks, computes the mean
-        pixel intensity per block, and flags frames where a sufficient
-        *fraction* of blocks differ by more than *threshold*.
-
-        Using a fraction-of-blocks criterion (rather than a single-block
-        max) distinguishes real layout changes — which affect many blocks
-        simultaneously (text overlays, panel rearrangements) — from
-        localised cardiac motion that only changes a few blocks per frame.
-
-        The default comparison mode uses a **lookback window**: each frame
-        is compared against the *average* of the preceding *lookback*
-        frames (with the history reset after each detected transition).
-        This detects gradual transitions (spread over several frames)
-        that would be missed by single-frame consecutive comparison,
-        while remaining immune to slow cardiac-motion drift.
-
-        Alternative modes (selected via *anchor_to_transition*):
-        - ``anchor_to_transition=True``: compare against the last
-          confirmed transition frame (anchor mode).
-        - ``lookback=1``: equivalent to consecutive-frame comparison.
-
-        After initial detection, transitions that create segments shorter
-        than *min_segment_length* frames are merged into the preceding
-        segment to suppress noise.
-
-        Args:
-            frames: Pixel array of shape ``(N, H, W)`` or ``(N, H, W, C)``.
-            grid: ``(rows, cols)`` block grid for spatial comparison.
-            threshold: Per-block mean-intensity difference above which a
-                block is considered "changed".  Default 30 is calibrated
-                for 8-bit (0-255) pixel data.  Block-mean differences are
-                automatically scaled to the 8-bit range regardless of the
-                input dtype (e.g. uint16 values are divided by 257 before
-                comparison).
-            min_segment_length: Minimum number of frames between one kept
-                transition and the next.  A candidate closer than this to the
-                last kept transition is discarded, merging its frames into the
-                preceding segment.  **Default 1, i.e. keep everything.**
-
-                The trade is badly asymmetric: keeping a spurious transition
-                costs one OCR call, while dropping a real one means a layout
-                is never OCR'd and its frames inherit the previous layout's
-                boxes -- so burned-in PHI that appears only in that layout is
-                missed, and the run still reports success.  The default was 5,
-                which silently discarded genuine layout changes on short
-                clips.  Duration-based noise suppression belongs in
-                *threshold* and *min_changed_fraction*, which decide whether a
-                change is real in the first place.
-            dropped_transitions: Optional list; each discarded transition is
-                appended to it as a dict, for the caller to record in the
-                audit.  Left as an out-parameter so the return type stays a
-                plain list of frame indices.
-            min_changed_fraction: Minimum fraction of grid blocks that must
-                exceed *threshold* for a frame to be flagged as a layout
-                transition.  Default 0.10 (i.e. at least 10% of blocks
-                must change significantly).  Higher values make detection
-                less sensitive to localised motion.
-            anchor_to_transition: If True, compare each frame against the
-                last confirmed transition frame (anchor mode).  If False
-                (default), use the lookback-window averaging mode.
-            lookback: Number of preceding frames to average as the
-                reference when *anchor_to_transition* is False.  After
-                each detected transition the history resets so the new
-                reference reflects the new layout.  Default 10.  Set to 1
-                for strict consecutive-frame comparison.
-
-        Returns:
-            Sorted list of frame indices where layout transitions occur.
-            Always includes frame 0.
-        """
-        n_frames = frames.shape[0]
-        if n_frames <= 1:
-            return [0]
-
-        # Scale block-mean differences to 8-bit range so that the
-        # threshold works consistently regardless of input bit depth.
-        if np.issubdtype(frames.dtype, np.integer):
-            scale = 255.0 / max(np.iinfo(frames.dtype).max, 1)
-        else:
-            scale = 1.0
-
-        logger.debug(
-            "Smart frame sampling: dtype=%s, scale=%.6f, min_changed_fraction=%.2f, "
-            "anchor_to_transition=%s, lookback=%d",
-            frames.dtype, scale, min_changed_fraction, anchor_to_transition, lookback,
-        )
-
-        from collections import deque
-
-        h, w = frames.shape[1], frames.shape[2]
-        gr, gc = grid
-        bh, bw = h // gr, w // gc
-        n_blocks = gr * gc
-
-        # Pre-compute block-means for ALL frames in one vectorized pass
-        if frames.ndim == 4:
-            gray = frames[:, : gr * bh, : gc * bw].mean(axis=3)
-        else:
-            gray = frames[:, : gr * bh, : gc * bw].astype(np.float64)
-        all_block_means = gray.reshape(n_frames, gr, bh, gc, bw).mean(axis=(2, 4))
-
-        transitions = [0]
-        first_block = all_block_means[0]
-        # Bounded history of block-means since last transition (for lookback averaging)
-        history: deque = deque([first_block], maxlen=lookback)
-        # For anchor mode, keep a single reference frame
-        anchor = first_block
-        # Track top candidate fractions for diagnostic logging
-        top_candidates: list[tuple[int, float]] = []
-
-        for i in range(1, n_frames):
-            curr = all_block_means[i]
-
-            if anchor_to_transition:
-                # Anchor mode: compare against last transition frame
-                ref = anchor
-            else:
-                # Lookback window mode: compare against average of recent history
-                ref = np.mean(list(history), axis=0)
-
-            block_diffs = np.abs(curr - ref) * scale
-            changed_fraction = np.sum(block_diffs > threshold) / n_blocks
-            if changed_fraction >= min_changed_fraction:
-                logger.debug(
-                    "Smart frame sampling: transition at frame %d "
-                    "(changed_fraction=%.3f, max_block_diff=%.1f)",
-                    i, changed_fraction, block_diffs.max(),
-                )
-                transitions.append(i)
-                # Reset references for new segment
-                anchor = curr
-                history = deque([curr], maxlen=lookback)
-            else:
-                if not anchor_to_transition:
-                    history.append(curr)
-                # Keep top-5 near-miss frames for diagnostics
-                if len(top_candidates) < 5 or changed_fraction > top_candidates[-1][1]:
-                    top_candidates.append((i, changed_fraction))
-                    top_candidates.sort(key=lambda x: x[1], reverse=True)
-                    top_candidates = top_candidates[:5]
-
-        if top_candidates:
-            near_miss_str = ", ".join(
-                f"frame {f}={frac:.3f}" for f, frac in top_candidates
-            )
-            logger.debug(
-                "Smart frame sampling: top near-miss fractions: %s",
-                near_miss_str,
-            )
-
-        # Merge segments shorter than min_segment_length
-        if min_segment_length > 1 and len(transitions) > 1:
-            merged = [transitions[0]]
-            for t in transitions[1:]:
-                # Measured from the last transition we KEPT, not from the next
-                # candidate.  The old form looked forward into the original
-                # list, so a candidate that was itself about to be dropped
-                # still shortened its predecessor's measurement -- raw
-                # [0, 5, 8] over 40 frames kept 8 and dropped 5, when 5 is the
-                # transition that actually starts a long enough segment.
-                seg_len = t - merged[-1]
-                if seg_len >= min_segment_length:
-                    merged.append(t)
-                else:
-                    # A dropped transition is a layout that never gets OCR'd:
-                    # its frames inherit the previous layout's boxes.  Loud,
-                    # and recorded, because the cost is missed PHI.
-                    logger.warning(
-                        "Smart frame sampling: dropping transition at frame %d "
-                        "(%d frames since the last kept transition, "
-                        "min_segment_length=%d). Frames %d-%d will be covered "
-                        "by frame %d's boxes.",
-                        t, seg_len, min_segment_length, t, t + seg_len - 1,
-                        merged[-1],
-                    )
-                    if dropped_transitions is not None:
-                        dropped_transitions.append(
-                            {
-                                "frame": int(t),
-                                "frames_since_kept": int(seg_len),
-                                "covered_by_frame": int(merged[-1]),
-                            }
-                        )
-            transitions = merged
-
-        logger.debug(
-            "Smart frame sampling: final transitions: %s (%d segments in %d frames)",
-            transitions,
-            len(transitions),
-            n_frames,
-        )
-        return transitions
 
 
 
