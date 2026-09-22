@@ -72,10 +72,11 @@ match, skip the unmatched, touch no IDs.
 
 from __future__ import annotations
 
+import csv
 import re
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 __all__ = [
     "Rule",
@@ -85,6 +86,7 @@ __all__ = [
     "SKIP_UNMATCHED_ERROR",
     "UNIDENTIFIABLE_ERROR",
     "conflict_error",
+    "load_lookup_table",
     "require_usable_table",
     "lookup",
     "split_path",
@@ -120,6 +122,63 @@ UNIDENTIFIABLE_ERROR = (
 def conflict_error(path_id: str, header_id: str) -> str:
     """The rule 3 / rule 5 message, naming both IDs so a report can triage."""
     return f"ID conflict: path '{path_id}' vs header '{header_id}'"
+
+
+def load_lookup_table(path: str) -> Tuple[Dict[str, str], List[str]]:
+    """Parse a CSV or TSV lookup table into ``{original: replacement}``.
+
+    The delimiter is sniffed from the first 4 KiB, falling back to tab when
+    one is present and comma otherwise. Columns are taken **by position** --
+    first is the original PatientID, second the replacement -- so column
+    *names* do not matter, only their order.
+
+    Returns:
+        ``(mapping, fieldnames)``. ``fieldnames`` is returned so a caller can
+        report which columns it used, and because a file with fewer than two
+        of them is the caller's to complain about: this returns an empty
+        mapping and lets it decide, which is what both callers did before
+        this function existed.
+
+    Raises:
+        Whatever ``open`` raises -- ``FileNotFoundError`` above all, which is
+        load-bearing: a *missing* table must fail the run rather than behave
+        like no table. An *empty* one is :func:`require_usable_table`'s job.
+
+    Parsing only. It does not log, and it does not decide what an unusable
+    table means -- callers own both, which is how their differing log
+    messages survived being merged. ``DICOMProcessor._load_lookup_table`` and
+    ``BatchPipeline._load_lookup_table`` held 81%-identical copies of this
+    before Phase 5b, and ``RunConfig.validate`` reached the second one by
+    building a ``BatchPipeline.__new__`` shell to call it unbound.
+    """
+    with open(path, "r", encoding="utf-8-sig") as handle:
+        sample = handle.read(4096)
+
+    try:
+        dialect: Optional[type] = csv.Sniffer().sniff(sample, delimiters="\t,;|")
+    except csv.Error:
+        dialect = None
+
+    with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+        if dialect:
+            reader = csv.DictReader(handle, dialect=dialect)
+        else:
+            delimiter = "\t" if "\t" in sample else ","
+            reader = csv.DictReader(handle, delimiter=delimiter)
+
+        fieldnames = list(reader.fieldnames or [])
+        if len(fieldnames) < 2:
+            return {}, fieldnames
+
+        id_col, mapped_col = fieldnames[0], fieldnames[1]
+        mapping: Dict[str, str] = {}
+        for row in reader:
+            original = (row.get(id_col) or "").strip()
+            replacement = (row.get(mapped_col) or "").strip()
+            if original:
+                mapping[original] = replacement
+
+    return mapping, fieldnames
 
 
 def require_usable_table(

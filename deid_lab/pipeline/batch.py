@@ -18,7 +18,12 @@ import pydicom
 
 from deid_lab.recipe.parser import RecipeParser
 from deid_lab.types import FillColor, JobMetadata, FileAuditLog
-from deid_lab.ids import require_usable_table, resolve_ids, rewrite_for
+from deid_lab.ids import (
+    load_lookup_table,
+    require_usable_table,
+    resolve_ids,
+    rewrite_for,
+)
 from deid_lab.observer import RunProgress, resolve as resolve_observer
 from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.processors.nifti import NIfTIProcessor
@@ -205,49 +210,29 @@ class BatchPipeline:
     def _load_lookup_table(self, lookup_table_path: str):
         """Load lookup table from a CSV or TSV file for path replacement.
 
-        Auto-detects the delimiter. Uses the first column as the original
-        PatientID and the second column as the replacement/lookup ID.
+        Parsing is :func:`deid_lab.ids.load_lookup_table`, shared with
+        ``DICOMProcessor``; the two held 81%-identical copies before
+        Phase 5b. The wording below is this class's own and differs from the
+        processor's deliberately -- both surfaces load the same file in one
+        run, so a log has to say which one is speaking.
 
         Args:
             lookup_table_path: Path to CSV or TSV file (header row required).
         """
-        import csv as _csv
-
         try:
-            with open(lookup_table_path, 'r', encoding='utf-8-sig') as f:
-                sample = f.read(4096)
+            mapping, fieldnames = load_lookup_table(lookup_table_path)
 
-            try:
-                dialect = _csv.Sniffer().sniff(sample, delimiters='\t,;|')
-            except _csv.Error:
-                dialect = None
-
-            with open(lookup_table_path, 'r', encoding='utf-8-sig', newline='') as f:
-                if dialect:
-                    reader = _csv.DictReader(f, dialect=dialect)
-                else:
-                    delimiter = '\t' if '\t' in sample else ','
-                    reader = _csv.DictReader(f, delimiter=delimiter)
-
-                fieldnames = reader.fieldnames or []
-                if len(fieldnames) < 2:
-                    logger.warning(
-                        f"Lookup table {lookup_table_path} has fewer than 2 columns"
-                    )
-                    return
-
-                id_col = fieldnames[0]
-                mapped_col = fieldnames[1]
-
-                logger.info(
-                    f"Lookup table (path replacement): using '{id_col}' -> '{mapped_col}'"
+            if len(fieldnames) < 2:
+                logger.warning(
+                    f"Lookup table {lookup_table_path} has fewer than 2 columns"
                 )
+                return
 
-                for row in reader:
-                    patient_id = (row.get(id_col) or "").strip()
-                    lookup_id = (row.get(mapped_col) or "").strip()
-                    if patient_id:
-                        self.lookup_table_dict[patient_id] = lookup_id
+            logger.info(
+                f"Lookup table (path replacement): using '{fieldnames[0]}' "
+                f"-> '{fieldnames[1]}'"
+            )
+            self.lookup_table_dict.update(mapping)
 
             logger.info(
                 f"✓ Loaded {len(self.lookup_table_dict)} entries from lookup table for path replacement"

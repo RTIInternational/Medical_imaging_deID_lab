@@ -227,13 +227,15 @@ def _lookup_table_is_loadable(cfg: RunConfig):
             remedy="Correct the path, or clear lookup_table.",
         )]
     try:
-        from deid_lab.ids import require_usable_table
-        from deid_lab.pipeline.batch import BatchPipeline
+        from deid_lab.ids import load_lookup_table, require_usable_table
 
-        probe = BatchPipeline.__new__(BatchPipeline)
-        probe.lookup_table_dict = {}
-        BatchPipeline._load_lookup_table(probe, cfg.lookup_table)
-        require_usable_table(probe.lookup_table_dict, cfg.lookup_table)
+        # Phase 5b: this used to build a ``BatchPipeline.__new__`` shell and
+        # call its bound loader unbound, because the parsing lived on the
+        # pipeline. Preflight reaching into the pipeline for a CSV parse was
+        # the wrong dependency direction, and it is also why the loader had to
+        # tolerate an object with nothing but ``lookup_table_dict`` on it.
+        table, _fieldnames = load_lookup_table(cfg.lookup_table)
+        require_usable_table(table, cfg.lookup_table)
     except ValueError as exc:
         return [Finding(
             "empty-lookup-table", ERROR, str(exc),
@@ -512,12 +514,9 @@ def _in_place_blinding_is_repeatable(cfg: RunConfig):
     if cfg.replace_path_ids:
         return []  # row 2 already refuses this combination
     try:
-        from deid_lab.pipeline.batch import BatchPipeline
+        from deid_lab.ids import load_lookup_table
 
-        probe = BatchPipeline.__new__(BatchPipeline)
-        probe.lookup_table_dict = {}
-        BatchPipeline._load_lookup_table(probe, cfg.lookup_table)
-        table = probe.lookup_table_dict
+        table, _fieldnames = load_lookup_table(cfg.lookup_table)
     except Exception:
         return []  # row 1 already reported whatever went wrong
     if not table:

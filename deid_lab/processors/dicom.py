@@ -24,6 +24,7 @@ from deid_lab.types import (
 from deid_lab.ids import (
     IdResolution,
     Rule,
+    load_lookup_table,
     require_usable_table,
     resolve_ids,
 )
@@ -320,56 +321,30 @@ class DICOMProcessor:
     def _load_lookup_table(self, lookup_table_path: str):
         """Load lookup table from a CSV or TSV file.
 
-        Auto-detects the delimiter by inspecting the first line. Uses
-        ``DictReader`` so column order does not matter — it looks for the
-        first two columns by position when no well-known column names are
-        found.
+        Parsing is :func:`deid_lab.ids.load_lookup_table` -- shared with
+        ``BatchPipeline``, which held an 81%-identical copy before Phase 5b.
+        What stays here is this class's own reporting: which columns were
+        used, how many entries landed, and the error wording on failure.
 
         Args:
             lookup_table_path: Path to CSV or TSV file with a header row.
                 The first column is treated as the original PatientID and
                 the second as the replacement/lookup ID.
         """
-        import csv as _csv
-
         try:
-            with open(lookup_table_path, 'r', encoding='utf-8-sig') as f:
-                sample = f.read(4096)
+            mapping, fieldnames = load_lookup_table(lookup_table_path)
 
-            # Auto-detect delimiter
-            try:
-                dialect = _csv.Sniffer().sniff(sample, delimiters='\t,;|')
-            except _csv.Error:
-                dialect = None
-
-            with open(lookup_table_path, 'r', encoding='utf-8-sig', newline='') as f:
-                if dialect:
-                    reader = _csv.DictReader(f, dialect=dialect)
-                else:
-                    delimiter = '\t' if '\t' in sample else ','
-                    reader = _csv.DictReader(f, delimiter=delimiter)
-
-                fieldnames = reader.fieldnames or []
-                if len(fieldnames) < 2:
-                    logger.warning(
-                        f"Lookup table {lookup_table_path} has fewer than 2 columns"
-                    )
-                    return
-
-                # Use first column as key, second as value
-                id_col = fieldnames[0]
-                mapped_col = fieldnames[1]
-
-                logger.info(
-                    f"Lookup table: using '{id_col}' -> '{mapped_col}' "
-                    f"(columns: {fieldnames})"
+            if len(fieldnames) < 2:
+                logger.warning(
+                    f"Lookup table {lookup_table_path} has fewer than 2 columns"
                 )
+                return
 
-                for row in reader:
-                    patient_id = (row.get(id_col) or "").strip()
-                    lookup_id = (row.get(mapped_col) or "").strip()
-                    if patient_id:
-                        self.lookup_table_dict[patient_id] = lookup_id
+            logger.info(
+                f"Lookup table: using '{fieldnames[0]}' -> '{fieldnames[1]}' "
+                f"(columns: {fieldnames})"
+            )
+            self.lookup_table_dict.update(mapping)
 
             logger.info(f"✓ Loaded {len(self.lookup_table_dict)} entries from lookup table")
 
