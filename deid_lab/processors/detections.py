@@ -1,4 +1,9 @@
-"""One builder for the audit's detection shapes (Phase 5e).
+"""One builder for the audit's detection shapes, and for the CSV they export to.
+
+Phase 5e built the audit shapes; 5f added :data:`DETECTION_FIELDNAMES` and
+:func:`detection_rows`, the export side, because the two belong together: the
+CSV reads the audit dicts by key, so a column and the field it comes from
+should be changed in one place and seen in one place.
 
 ``_apply_pixel_redaction`` built these by hand at **twelve** sites -- nine
 ``append`` calls across three branches and three list comprehensions in the
@@ -33,14 +38,9 @@ __all__ = [
     "text_entries",
     "region_entries",
     "DetectionLog",
+    "DETECTION_FIELDNAMES",
+    "detection_rows",
 ]
-
-#: Key order is part of the contract: ``audit/logger.py`` and the detection
-#: CSV read these by name, and the frozen API pins the CSV's ten columns.
-_PII_KEYS = ("text", "pii_type", "frame", "x", "y", "width", "height")
-_TEXT_KEYS = ("text", "pii_type", "is_pii", "frame", "x", "y", "width", "height")
-_REGION_KEYS = ("frame", "x", "y", "width", "height")
-
 
 def pii_entries(boxes: Iterable, frame: int) -> List[Dict[str, Any]]:
     """The PII subset of *boxes*, as audit dicts at *frame*.
@@ -171,3 +171,83 @@ class DetectionLog:
             audit.detected_text = self.text
         if include_regions:
             audit.pixel_regions_redacted = self.regions
+
+
+# ---------------------------------------------------------------------------
+# The detection CSV
+# ---------------------------------------------------------------------------
+#: The ten columns, in this exact order. **Frozen API** -- the plan pins
+#: ``pii_output_file``'s schema, and ``process_dicom_bytes`` appends to that
+#: file as a side effect, so a column moving mid-run changes the shape of a
+#: file already being written. Three writers held byte-identical copies of
+#: this list before Phase 5f.
+DETECTION_FIELDNAMES = [
+    "filename", "filepath", "frame", "is_pii",
+    "pii_type", "detected_text", "x", "y", "width", "height",
+]
+
+
+def detection_rows(
+    *,
+    filename: str,
+    filepath: str,
+    detected_text: Optional[Iterable[Dict[str, Any]]],
+    detected_pii: Optional[Iterable[Dict[str, Any]]],
+    include_all_text: bool,
+) -> List[Dict[str, Any]]:
+    """CSV rows for one file's detections, in :data:`DETECTION_FIELDNAMES` order.
+
+    **All-text or PII, never both.** With *include_all_text* and a non-empty
+    ``detected_text``, every OCR box is exported and ``is_pii`` distinguishes
+    them; otherwise only the PII. The ``elif`` matters: a file with
+    ``detect_all_text`` on but no text recorded still falls through to its PII
+    rather than exporting nothing.
+
+    ``filename`` and ``filepath`` are passed separately rather than derived
+    here, because the three callers disagree about the missing-path case and
+    5f is not the place to settle it: the JSONL exporter writes ``unknown``
+    for a basename with no path while the other two write an empty string.
+    Preserved rather than unified.
+
+    Args:
+        filename: basename, as the caller computes it.
+        filepath: full path, as the caller computes it.
+        detected_text: the audit's ``detected_text``, or None.
+        detected_pii: the audit's ``detected_pii``, or None.
+        include_all_text: the caller's ``detect_all_text`` setting.
+    """
+    rows: List[Dict[str, Any]] = []
+    if include_all_text and detected_text:
+        for entry in detected_text:
+            rows.append({
+                "filename": filename,
+                "filepath": filepath,
+                "frame": entry.get("frame", 0),
+                "is_pii": entry.get("is_pii", False),
+                # ``or ""`` rather than a default: the key is present and
+                # None for a non-PII box, so a default would never fire.
+                "pii_type": entry.get("pii_type") or "",
+                "detected_text": entry.get("text", ""),
+                "x": entry.get("x", ""),
+                "y": entry.get("y", ""),
+                "width": entry.get("width", ""),
+                "height": entry.get("height", ""),
+            })
+    elif detected_pii:
+        for pii in detected_pii:
+            rows.append({
+                "filename": filename,
+                "filepath": filepath,
+                "frame": pii.get("frame", 0),
+                # Everything in detected_pii is PII by construction, and
+                # "unknown" records that a box was classified without the
+                # detector naming a type.
+                "is_pii": True,
+                "pii_type": pii.get("pii_type", "unknown"),
+                "detected_text": pii.get("text", ""),
+                "x": pii.get("x", ""),
+                "y": pii.get("y", ""),
+                "width": pii.get("width", ""),
+                "height": pii.get("height", ""),
+            })
+    return rows

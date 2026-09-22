@@ -25,6 +25,10 @@ from deid_lab.ids import (
     rewrite_for,
 )
 from deid_lab.observer import RunProgress, resolve as resolve_observer
+from deid_lab.processors.detections import (
+    DETECTION_FIELDNAMES,
+    detection_rows,
+)
 from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.processors.nifti import NIfTIProcessor
 from deid_lab.audit.logger import AuditLogger, ReportGenerator
@@ -819,54 +823,29 @@ class BatchPipeline:
         """
         import csv
 
-        records: list[dict] = []
-        file_basename = os.path.basename(audit.file_path)
-
-        if self.detect_all_text and audit.detected_text:
-            for te in audit.detected_text:
-                records.append({
-                    'filename': file_basename,
-                    'filepath': audit.file_path,
-                    'frame': te.get('frame', 0),
-                    'is_pii': te.get('is_pii', False),
-                    'pii_type': te.get('pii_type') or '',
-                    'detected_text': te.get('text', ''),
-                    'x': te.get('x', ''),
-                    'y': te.get('y', ''),
-                    'width': te.get('width', ''),
-                    'height': te.get('height', ''),
-                })
-        elif audit.detected_pii:
-            for pii in audit.detected_pii:
-                records.append({
-                    'filename': file_basename,
-                    'filepath': audit.file_path,
-                    'frame': pii.get('frame', 0),
-                    'is_pii': True,
-                    'pii_type': pii.get('pii_type', 'unknown'),
-                    'detected_text': pii.get('text', ''),
-                    'x': pii.get('x', ''),
-                    'y': pii.get('y', ''),
-                    'width': pii.get('width', ''),
-                    'height': pii.get('height', ''),
-                })
-
+        records = detection_rows(
+            filename=os.path.basename(audit.file_path),
+            filepath=audit.file_path,
+            detected_text=audit.detected_text,
+            detected_pii=audit.detected_pii,
+            include_all_text=self.detect_all_text,
+        )
         if not records:
             return
 
-        fieldnames = [
-            'filename', 'filepath', 'frame', 'is_pii',
-            'pii_type', 'detected_text', 'x', 'y', 'width', 'height',
-        ]
-
         try:
+            # ⚠️ The header is conditional here and unconditional in the other
+            # two writers, which is why 5f merged their *schema* and not the
+            # writers themselves. This one appends per file across a whole run;
+            # writing a header per call would interleave headers into the data,
+            # and truncating would lose every earlier file.
             write_header = not os.path.exists(self.pii_output_file)
             output_dir = os.path.dirname(self.pii_output_file)
             if output_dir:
                 os.makedirs(output_dir, exist_ok=True)
 
             with open(self.pii_output_file, 'a', newline='', encoding='utf-8') as f:
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer = csv.DictWriter(f, fieldnames=DETECTION_FIELDNAMES)
                 if write_header:
                     writer.writeheader()
                 writer.writerows(records)
@@ -902,39 +881,18 @@ class BatchPipeline:
                 for line in f:
                     try:
                         entry = json.loads(line)
-                        file_basename = os.path.basename(entry.get('file_path', 'unknown'))
-                        file_path = entry.get('file_path', '')
-
-                        if include_all_text and entry.get('detected_text'):
-                            # Export every OCR text box (PII and non-PII)
-                            for text_entry in entry['detected_text']:
-                                records.append({
-                                    'filename': file_basename,
-                                    'filepath': file_path,
-                                    'frame': text_entry.get('frame', 0),
-                                    'is_pii': text_entry.get('is_pii', False),
-                                    'pii_type': text_entry.get('pii_type') or '',
-                                    'detected_text': text_entry.get('text', ''),
-                                    'x': text_entry.get('x', ''),
-                                    'y': text_entry.get('y', ''),
-                                    'width': text_entry.get('width', ''),
-                                    'height': text_entry.get('height', ''),
-                                })
-                        elif entry.get('detected_pii'):
-                            # Export PII-only records
-                            for pii in entry['detected_pii']:
-                                records.append({
-                                    'filename': file_basename,
-                                    'filepath': file_path,
-                                    'frame': pii.get('frame', 0),
-                                    'is_pii': True,
-                                    'pii_type': pii.get('pii_type', 'unknown'),
-                                    'detected_text': pii.get('text', ''),
-                                    'x': pii.get('x', ''),
-                                    'y': pii.get('y', ''),
-                                    'width': pii.get('width', ''),
-                                    'height': pii.get('height', ''),
-                                })
+                        records.extend(detection_rows(
+                            # 'unknown' for the basename but '' for the path
+                            # when file_path is missing. Inconsistent, and
+                            # preserved: only a malformed JSONL line reaches
+                            # it, and 5f is a schema merge, not a fix.
+                            filename=os.path.basename(
+                                entry.get('file_path', 'unknown')),
+                            filepath=entry.get('file_path', ''),
+                            detected_text=entry.get('detected_text'),
+                            detected_pii=entry.get('detected_pii'),
+                            include_all_text=include_all_text,
+                        ))
                     except json.JSONDecodeError:
                         continue
             
@@ -944,12 +902,8 @@ class BatchPipeline:
                 if output_dir_path:
                     os.makedirs(output_dir_path, exist_ok=True)
 
-                fieldnames = [
-                    'filename', 'filepath', 'frame', 'is_pii',
-                    'pii_type', 'detected_text', 'x', 'y', 'width', 'height',
-                ]
                 with open(output_file, 'w', newline='', encoding='utf-8') as f:
-                    writer = csv.DictWriter(f, fieldnames=fieldnames)
+                    writer = csv.DictWriter(f, fieldnames=DETECTION_FIELDNAMES)
                     writer.writeheader()
                     writer.writerows(records)
                 
