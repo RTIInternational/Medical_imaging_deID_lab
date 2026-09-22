@@ -1,0 +1,297 @@
+"""``DeidRunner`` -- executing a :class:`~deid_lab.runner.RunConfig`.
+
+The last of the three surfaces. ``RunConfig`` says what a run is,
+``validate()`` says whether it will do what it looks like, and this executes
+it::
+
+    runner = DeidRunner(cfg, observer=obs)
+    plan   = runner.discover()
+    plan   = plan.filter(terms=("Visit_1",), max_files=100)
+    result = runner.run(plan)
+    result.write_csv("detected.csv")
+
+**Three steps, not one, because they fail differently.** Discovery can find
+nothing and that is often a wrong prefix rather than an empty bucket;
+selection can narrow to nothing and that is a filter mistake; processing can
+fail per file. A single ``run()`` reports one outcome for all three, which is
+how "0 candidate DICOM objects" came to mean four different things. Splitting
+them also makes the expensive step skippable: a caller can look at the plan
+and decide not to.
+
+Nothing here renders. The runner emits observer events and returns data; how
+any of it looks is the surface's business (see :mod:`deid_lab.observer`).
+"""
+from __future__ import annotations
+
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence, Tuple
+
+from deid_lab.observer import RunProgress, resolve as resolve_observer
+from deid_lab.pipeline.batch import BatchPipeline
+from deid_lab.runner.config import RunConfig
+from deid_lab.runner.discovery import (
+    apply_filters_and_selection,
+    discover_local_files,
+    list_s3_objects,
+)
+from deid_lab.runner.export import export_csv
+from deid_lab.runner.processing import (
+    process_local_archive,
+    process_local_dicom,
+    process_s3_archive,
+    process_s3_loose,
+)
+from deid_lab.types import FileAuditLog
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RunPlan:
+    """What a run *would* process. Inspectable before anything expensive.
+
+    Frozen, and :meth:`filter` returns a new one, so a caller can narrow a
+    plan several ways without wondering which narrowing is still in effect.
+    """
+
+    dicom: Tuple[str, ...] = ()
+    archives: Tuple[str, ...] = ()
+    #: Files discovery saw and could not classify as DICOM. Carried rather
+    #: than dropped: a prefix full of unrecognised names would otherwise be
+    #: indistinguishable from an empty one.
+    skipped: int = 0
+    #: Where paths are relative to -- a local directory, or an S3 prefix.
+    root: str = ""
+    bucket: str = ""
+
+    @property
+    def total(self) -> int:
+        """Work units, which is files plus archives -- an archive is one unit
+        here however many files it holds, because that is what the caller
+        queued and what progress counts."""
+        return len(self.dicom) + len(self.archives)
+
+    @property
+    def is_empty(self) -> bool:
+        return self.total == 0
+
+    def filter(
+        self,
+        *,
+        terms: Sequence[str] = (),
+        require_all: bool = True,
+        start_index: int = 0,
+        max_files: Optional[int] = None,
+        indices: Optional[str] = None,
+    ) -> "RunPlan":
+        """Narrow this plan, returning a new one.
+
+        Path filters first, then index selection -- so ``--start-index 10``
+        counts from the tenth *matching* file, not the tenth discovered. That
+        ordering is what the CLI has always done and what a resumable run
+        depends on.
+
+        The two pools are filtered independently and with the same indices,
+        which is the existing behaviour: ``max_files=5`` yields up to five
+        loose files *and* up to five archives.
+        """
+        return RunPlan(
+            dicom=tuple(apply_filters_and_selection(
+                list(self.dicom), tuple(terms), require_all,
+                start_index, max_files, indices)),
+            archives=tuple(apply_filters_and_selection(
+                list(self.archives), tuple(terms), require_all,
+                start_index, max_files, indices)),
+            skipped=self.skipped,
+            root=self.root,
+            bucket=self.bucket,
+        )
+
+    def units(self) -> List[Tuple[str, str]]:
+        """``(kind, path)`` pairs in processing order: loose files, then
+        archives. One list, so progress counts once and the processing loop
+        has one error handler rather than four."""
+        return ([("dicom", p) for p in self.dicom]
+                + [("archive", p) for p in self.archives])
+
+
+@dataclass
+class RunResult:
+    """What a run did."""
+
+    audits: List[FileAuditLog] = field(default_factory=list)
+    elapsed: float = 0.0
+    plan: RunPlan = field(default_factory=RunPlan)
+
+    @property
+    def succeeded(self) -> int:
+        return sum(1 for a in self.audits if a.success)
+
+    @property
+    def failed(self) -> int:
+        return sum(1 for a in self.audits if not a.success)
+
+    @property
+    def ok(self) -> bool:
+        return self.failed == 0
+
+    def write_csv(self, path: str, *, detect_all_text: bool = False) -> int:
+        """Write the detected text / PII export. Returns the row count."""
+        return export_csv(self.audits, path, detect_all_text)
+
+
+class DeidRunner:
+    """Runs one :class:`RunConfig`.
+
+    The pipeline is built once, in :meth:`__init__`, because that is where the
+    OCR and NLP models load -- so constructing a runner is the expensive step
+    and ``discover()`` is not. Callers who only want to see what *would* run
+    should call ``validate()`` on the config instead, which loads nothing.
+    """
+
+    def __init__(self, config: RunConfig, *, observer=None, pipeline=None,
+                 s3_client=None):
+        self.config = config
+        self.observer = resolve_observer(
+            observer, label=config.mode.title(),
+        )
+        # Injectable for tests and for a caller that already has one; built
+        # from the config otherwise, which is the whole point of the config.
+        self.pipeline = pipeline or BatchPipeline(
+            **config.to_pipeline_kwargs())
+        self._s3_client = s3_client
+
+    # ── S3 plumbing ──────────────────────────────────────────────────────
+    @property
+    def s3_client(self):
+        """Created on first use, so a local run never touches boto3."""
+        if self._s3_client is None:
+            import boto3
+
+            self._s3_client = boto3.client(
+                "s3",
+                region_name=self.config.aws_region,
+                aws_access_key_id=self.config.aws_access_key_id or None,
+                aws_secret_access_key=self.config.aws_secret_access_key or None,
+            )
+        return self._s3_client
+
+    def _split_uri(self) -> Tuple[str, str]:
+        parts = self.config.input_path.replace("s3://", "").split("/", 1)
+        return parts[0], (parts[1] if len(parts) > 1 else "")
+
+    # ── the three steps ──────────────────────────────────────────────────
+    def discover(self) -> RunPlan:
+        """Find every candidate under the configured input.
+
+        Does not select or process. A caller that wants to see the damage
+        before committing can stop here.
+        """
+        cfg = self.config
+        if cfg.is_s3_input:
+            bucket, prefix = self._split_uri()
+            dicom, archives, skipped = list_s3_objects(
+                bucket, prefix, cfg.exclude_dir, self.s3_client,
+                probe_magic=cfg.probe_magic,
+            )
+            plan = RunPlan(tuple(dicom), tuple(archives), skipped,
+                           root=prefix, bucket=bucket)
+        else:
+            if not os.path.isdir(cfg.input_path):
+                raise NotADirectoryError(
+                    f"Local input is not a directory: {cfg.input_path}")
+            dicom, archives = discover_local_files(cfg.input_path)
+            plan = RunPlan(tuple(dicom), tuple(archives), 0,
+                           root=cfg.input_path)
+
+        self.observer.on_discovery_complete(
+            dicom=len(plan.dicom), archives=len(plan.archives),
+            skipped=plan.skipped,
+        )
+        return plan
+
+    def select(self, plan: RunPlan) -> RunPlan:
+        """Apply the config's own filters to *plan*.
+
+        A convenience over :meth:`RunPlan.filter`, so the common case -- use
+        what the config says -- does not restate five arguments.
+        """
+        cfg = self.config
+        return plan.filter(
+            terms=cfg.path_filter, require_all=cfg.require_all_filters,
+            start_index=cfg.start_index, max_files=cfg.max_files,
+            indices=cfg.file_indices,
+        )
+
+    def run(self, plan: Optional[RunPlan] = None) -> RunResult:
+        """Process *plan*, or discover-and-select one if none is given.
+
+        Per-unit failures are absorbed into the result rather than raised: a
+        batch of four thousand must not stop because one object was restored
+        from Glacier. What could not be processed is in ``result.failed`` and
+        in the audits.
+        """
+        if plan is None:
+            plan = self.select(self.discover())
+
+        cfg = self.config
+        started = time.time()
+        audits: List[FileAuditLog] = []
+        # No mode check here: ``process_s3_loose`` and ``process_s3_archive``
+        # both already refuse to upload outside redact mode, and duplicating
+        # the condition gives two places for it to drift.
+        s3_out = cfg.output if cfg.is_s3_output else None
+
+        progress = RunProgress(self.observer, plan.units(),
+                               label=cfg.mode.title())
+        try:
+            for _index, (kind, item) in progress:
+                ok = True
+                try:
+                    produced = self._process(kind, item, plan, s3_out)
+                    audits.extend(produced)
+                    # An archive counts as one successful unit unless it
+                    # raised: its member files report themselves, and marking
+                    # the whole archive failed because one frame was odd would
+                    # make the unit tally disagree with the audit tally. This
+                    # is the CLI's existing behaviour, preserved deliberately.
+                    if kind != "archive":
+                        ok = all(a.success for a in produced)
+                except Exception as exc:
+                    ok = False
+                    logger.exception("Failed on %s", item)
+                    self._on_error(kind, item, exc)
+                progress.done(success=ok)
+        finally:
+            progress.finish()
+
+        return RunResult(audits=audits, elapsed=time.time() - started,
+                         plan=plan)
+
+    # ── one unit ─────────────────────────────────────────────────────────
+    def _process(self, kind: str, item: str, plan: RunPlan,
+                 s3_out: Optional[str]) -> List[FileAuditLog]:
+        cfg = self.config
+        if kind == "archive":
+            if cfg.is_s3_input:
+                return list(process_s3_archive(
+                    plan.bucket, item, self.pipeline, self.s3_client, s3_out,
+                    cfg.mode))
+            return list(process_local_archive(
+                item, self.pipeline, cfg.output, cfg.mode))
+        if cfg.is_s3_input:
+            return [process_s3_loose(
+                plan.bucket, item, self.pipeline, self.s3_client, s3_out,
+                cfg.mode, input_prefix=plan.root)]
+        return [process_local_dicom(
+            item, self.pipeline, cfg.output, cfg.input_path, cfg.mode)]
+
+    def _on_error(self, kind: str, item: str, exc: Exception) -> None:
+        """Hook for a surface that tracks errors out of band.
+
+        The CLI writes a JSONL error file; the library only logs. Overriding
+        this is cheaper than threading a tracker through every call.
+        """

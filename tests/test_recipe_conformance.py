@@ -467,17 +467,21 @@ class TestCliPreflight:
         ``BatchPipeline.__init__`` is where OCR and GLiNER are constructed, so
         it stands in for "the expensive part" -- if it is reached before the
         error is raised, the ordering is wrong.
+
+        Phase 4f moved the construction from ``cli.py`` into
+        ``DeidRunner.__init__``, so the spy moved with it. The guarantee is
+        unchanged: preflight runs before the runner exists.
         """
-        import deid_lab.cli as cli_mod
+        import deid_lab.runner.runner as runner_mod
 
         built = []
-        real = cli_mod.BatchPipeline
+        real = runner_mod.BatchPipeline
 
         def spy(*args, **kwargs):
             built.append(kwargs)
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(cli_mod, "BatchPipeline", spy)
+        monkeypatch.setattr(runner_mod, "BatchPipeline", spy)
         result = self._run(tmp_path, self.BAD, "--strict")
 
         assert result.exit_code != 0

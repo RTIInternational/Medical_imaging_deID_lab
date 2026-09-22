@@ -1,0 +1,146 @@
+"""Finding the files a run will process, and narrowing them to a selection.
+
+Lifted out of ``cli.py`` in Phase 4f so the runner does not have to import
+from a command-line surface that Phase 7 deletes. The bodies are unchanged --
+they carry four phases of detail that a retype would quietly lose, so they
+were moved by AST span rather than transcribed.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from typing import List, Optional, Tuple
+
+from deid_lab.utils.dicom_detection import (
+    is_dicom_file as _is_dicom_file_util,
+    probe_s3_keys,
+)
+
+logger = logging.getLogger(__name__)
+
+#: Archive extensions recognised on both surfaces.
+ARCHIVE_EXTENSIONS = {".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz",
+                      ".tbz2"}
+
+
+def is_dicom_file(filepath: str) -> bool:
+    """Check whether *filepath* is a DICOM file.
+
+    Uses the shared detection utility which checks extensions, UID-style
+    names, and DICM magic bytes.
+
+    Takes a **path**, not a bare filename.  The magic-byte probe has to open
+    the file, so a basename is only correct when it happens to sit in the
+    working directory -- which is bug #1: every extension-less DICOM was
+    dropped from discovery because the probe opened the wrong path and the
+    resulting ``OSError`` reads as "not DICOM".
+    """
+    return _is_dicom_file_util(filepath, probe_content=True)
+
+
+def is_archive_file(filename: str) -> bool:
+    fl = filename.lower()
+    return any(fl.endswith(ext) for ext in ARCHIVE_EXTENSIONS)
+
+
+def discover_local_files(root_dir: str) -> Tuple[List[str], List[str]]:
+    """Walk *root_dir* and return ``(dicom_files, archive_files)``."""
+    dicom_files: list[str] = []
+    archive_files: list[str] = []
+    for root, _dirs, files in os.walk(root_dir):
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            if is_archive_file(fname):
+                archive_files.append(fpath)
+            elif is_dicom_file(fpath):
+                dicom_files.append(fpath)
+    return dicom_files, archive_files
+
+
+def list_s3_objects(
+    bucket: str,
+    prefix: str,
+    exclude_dir: Optional[str],
+    s3_client,
+    probe_magic: bool = True,
+) -> Tuple[List[str], List[str], int]:
+    """List S3 objects under *prefix* as ``(loose_dicom, archives, skipped)``.
+
+    Name-based detection runs first because it is free.  Whatever it cannot
+    classify is then probed with a 132-byte range request per key, which is
+    the only way to recognise the extension-less keys that dominate this data.
+    Set *probe_magic* to ``False`` to skip that -- worth doing on a prefix
+    known to hold many non-DICOM files, since each one costs a request.
+
+    *skipped* is the count of keys that survived both checks and were
+    discarded.  Returning it is the point: a listing that hands back two lists
+    and no accounting makes a prefix full of unrecognised names look exactly
+    like an empty one, so "0 candidate DICOM objects" can mean the prefix is
+    wrong, the filter is wrong, or the probe is off, and nothing distinguishes
+    them.
+
+    The returned ``loose`` list is **sorted**.  ``_apply_filters_and_selection``
+    slices it by index, so a nondeterministic order would make
+    ``--start-index`` and ``--file-indices`` select different files on every
+    run -- see :func:`deid_lab.utils.dicom_detection.probe_s3_keys`.
+    """
+    paginator = s3_client.get_paginator("list_objects_v2")
+    loose: list[str] = []
+    archives: list[str] = []
+    unknown: list[str] = []
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if key.endswith("/"):
+                continue
+            if exclude_dir and exclude_dir in key:
+                continue
+            fname = os.path.basename(key)
+            if is_archive_file(fname):
+                archives.append(key)
+            elif _is_dicom_file_util(fname, probe_content=False):
+                # Name-based only here: the object is not on disk, so an
+                # on-disk probe would read whatever local file shares the
+                # basename. The real probe is the range request below.
+                loose.append(key)
+            else:
+                unknown.append(key)
+
+    probed: set = set()
+    if probe_magic and unknown:
+        logger.info("Probing %d unrecognised keys for DICOM magic bytes",
+                    len(unknown))
+        probed = probe_s3_keys(s3_client, bucket, unknown)
+        loose.extend(probed)
+
+    skipped = len(unknown) - len(probed)
+    if skipped:
+        logger.info("Skipped %d non-DICOM keys under %s", skipped, prefix)
+
+    return sorted(loose), archives, skipped
+
+
+def apply_filters_and_selection(
+    pool: List[str],
+    path_filters: Tuple[str, ...],
+    require_all: bool,
+    start_index: int,
+    max_files: Optional[int],
+    file_indices: Optional[str],
+) -> List[str]:
+    """Apply path filters then index/count limits to a file list."""
+    if path_filters:
+        terms = list(path_filters)
+        if require_all:
+            pool = [p for p in pool if all(t.lower() in p.lower() for t in terms)]
+        else:
+            pool = [p for p in pool if any(t.lower() in p.lower() for t in terms)]
+
+    if file_indices is not None:
+        indices = [int(i.strip()) for i in file_indices.split(",") if i.strip()]
+        pool = [pool[i] for i in indices if i < len(pool)]
+    else:
+        end = (start_index + max_files) if max_files else len(pool)
+        pool = pool[start_index:end]
+
+    return pool
