@@ -184,6 +184,29 @@ def draw_boxes(
     return result
 
 
+def box_audit_entries(matched: list[BoundingBoxRule]) -> list[dict]:
+    """One audit dict per drawn box, in rule then box order.
+
+    Shared by :func:`evaluate_and_draw` and
+    ``DICOMProcessor._apply_tag_based_boxes``, which had identical copies of
+    this loop. The keys are read by ``audit/logger.py``, so they are a
+    contract: don't reorder or rename without checking that writer.
+    """
+    return [
+        {
+            "rule_name": rule.name,
+            "mode": rule.mode.value,
+            "x": box.x,
+            "y": box.y,
+            "width": box.width,
+            "height": box.height,
+            "color": list(rule.color),
+        }
+        for rule in matched
+        for box in rule.boxes
+    ]
+
+
 def evaluate_and_draw(
     dcm: Dataset,
     image: np.ndarray,
@@ -214,21 +237,7 @@ def evaluate_and_draw(
         return image, []
 
     modified = draw_boxes(image, matched, dcm)
-
-    audit_entries: list[dict] = []
-    for rule in matched:
-        for box in rule.boxes:
-            audit_entries.append(
-                {
-                    "rule_name": rule.name,
-                    "mode": rule.mode.value,
-                    "x": box.x,
-                    "y": box.y,
-                    "width": box.width,
-                    "height": box.height,
-                    "color": list(rule.color),
-                }
-            )
+    audit_entries = box_audit_entries(matched)
 
     logger.info(
         "Applied %d bounding-box rule(s), drew %d box(es)",

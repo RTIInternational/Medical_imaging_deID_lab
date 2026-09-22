@@ -36,6 +36,9 @@ from deid_lab.recipe.replacements import (
 from deid_lab.redaction.fill import image_fill_context, resolve_fill
 from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
 from deid_lab.redaction.tag_based_boxes import (
+    box_audit_entries,
+    draw_boxes,
+    evaluate_rules,
     load_rules_from_json as load_box_rules_from_json,
 )
 from deid_lab.utils.dicom_detection import has_dicom_magic
@@ -808,41 +811,32 @@ class DICOMProcessor:
                 n_frames = pixel_array.shape[0]
 
             # Evaluate rules once (tag conditions are the same for all frames)
-            from deid_lab.redaction.tag_based_boxes import evaluate_rules, draw_boxes
             matched = evaluate_rules(dcm, self.bounding_box_rules)
             if not matched:
                 return False
 
-            # Apply boxes to every frame (draw_boxes returns a copy)
+            # Apply boxes to every frame (draw_boxes returns a copy).
+            #
+            # *dcm* is not optional here.  draw_boxes resolves each rule's
+            # colour in this image's own pixel space, and without the dataset
+            # it assumes MONOCHROME2 at full dtype width -- which inverts
+            # MONOCHROME1 (0 is white), tints YBR (white is max luma with
+            # neutral chroma, not all channels max) and writes out of range
+            # when BitsStored is narrower than BitsAllocated.  Dropping it was
+            # bug #15: this method used to re-implement evaluate_and_draw's
+            # body, so bug #11's fix reached that function and never reached
+            # the one DICOMProcessor calls.
             if multi_frame:
                 for fi in range(n_frames):
-                    pixel_array[fi] = draw_boxes(pixel_array[fi], matched)
+                    pixel_array[fi] = draw_boxes(pixel_array[fi], matched, dcm)
                 final = pixel_array
             else:
-                final = draw_boxes(pixel_array, matched)
+                final = draw_boxes(pixel_array, matched, dcm)
 
-            # Build audit entries
-            audit_entries: list[dict] = []
-            for rule in matched:
-                for box in rule.boxes:
-                    audit_entries.append(
-                        {
-                            "rule_name": rule.name,
-                            "mode": rule.mode.value,
-                            "x": box.x,
-                            "y": box.y,
-                            "width": box.width,
-                            "height": box.height,
-                            "color": list(rule.color),
-                        }
-                    )
+            audit_entries = box_audit_entries(matched)
 
             dcm.PixelData = final.tobytes()
-
-            # Record in audit log
-            if not hasattr(audit, "tag_based_boxes_drawn"):
-                audit.tag_based_boxes_drawn = []
-            audit.tag_based_boxes_drawn = audit_entries  # type: ignore[attr-defined]
+            audit.tag_based_boxes_drawn = audit_entries
 
             logger.info(
                 "Tag-based bounding boxes: drew %d box(es)", len(audit_entries)
