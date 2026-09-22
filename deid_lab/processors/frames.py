@@ -33,6 +33,7 @@ which is three mentions of one setting and no single place to change it.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -46,11 +47,65 @@ PRE_TRANSITION_FRAMES_DEFAULT = 1
 
 __all__ = [
     "PRE_TRANSITION_FRAMES_DEFAULT",
+    "FrameStack",
     "detect_layout_transitions",
     "transitions_and_margin",
     "scan_windows",
     "redaction_segments",
 ]
+
+
+@dataclass(frozen=True)
+class FrameStack:
+    """A decoded pixel array, plus whether it is a cine and how long.
+
+    Three values that are always derived together and always travel together.
+    ``_apply_tag_based_boxes`` and ``_apply_pixel_redaction`` each carried a
+    verbatim copy of the derivation -- duplication *inside* two functions,
+    which is precisely what a function-level duplication scan cannot see.
+
+    ⚠️ **A 3-D array is ambiguous, and the tie-break is the last axis.**
+    ``(N, H, W)`` is a grayscale cine and ``(H, W, 3)`` is one RGB frame;
+    nothing but that trailing axis tells them apart, because a colour *cine*
+    is 4-D. So: last axis of 3 or 4 means colour, anything else means frames.
+
+    The tie-break is a heuristic, and it has a failure case: a grayscale cine
+    only **three or four pixels wide** reads as a single colour frame. No
+    real image is that narrow, which is why this has never bitten -- but it
+    is a guess about content, not a fact from the header, and
+    ``NumberOfFrames`` is right there in the dataset. Worth revisiting if a
+    synthetic fixture ever behaves impossibly.
+    """
+
+    array: "np.ndarray"
+    multi_frame: bool
+    n_frames: int
+
+    @classmethod
+    def of(cls, array: "np.ndarray") -> "FrameStack":
+        """Classify *array*'s layout."""
+        if array.ndim == 4:
+            # Multi-frame + multi-channel (e.g. N x H x W x 3 RGB cine)
+            return cls(array, True, array.shape[0])
+        if array.ndim == 3 and array.shape[-1] not in (3, 4):
+            # Multi-frame grayscale (N x H x W)
+            return cls(array, True, array.shape[0])
+        return cls(array, False, 1)
+
+    @property
+    def sample(self):
+        """One representative frame, for deciding things about the whole clip.
+
+        Frame 0 of a cine, or the image itself. Used to resolve the fill
+        colour, which needs a real frame's dtype and channel count rather than
+        the stack's.
+
+        This replaced a general ``frame(index)`` accessor: it had one call
+        site passing ``0`` or ``None``, so a mutation returning ``array[0]``
+        regardless of the index survived. An accessor whose parameter is never
+        exercised is worse than no accessor.
+        """
+        return self.array[0] if self.multi_frame else self.array
 
 
 def transitions_and_margin(

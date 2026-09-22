@@ -246,3 +246,53 @@ class TestTransitionsAndMargin:
         none = frames.detect_layout_transitions(self.stack())
 
         assert wide == none, "the detector used the margin after all"
+
+
+class TestFrameStack:
+    """The layout classification both pixel branches used to duplicate.
+
+    ``_apply_tag_based_boxes`` and ``_apply_pixel_redaction`` each carried a
+    verbatim copy of this derivation. It is duplication *inside* two
+    functions, which the package's duplication scan compares whole functions
+    and therefore cannot see -- so it survived until 5e went looking.
+    """
+
+    @pytest.mark.parametrize(
+        "shape,multi,n",
+        [
+            ((16, 16), False, 1),               # single grayscale
+            ((16, 16, 3), False, 1),            # single RGB
+            ((16, 16, 4), False, 1),            # single RGBA
+            ((5, 16, 16), True, 5),             # grayscale cine
+            ((5, 16, 16, 3), True, 5),          # RGB cine
+            ((5, 16, 16, 4), True, 5),          # RGBA cine
+            ((1, 16, 16), True, 1),             # a one-frame cine is still 3-D
+        ],
+    )
+    def test_layouts(self, shape, multi, n):
+        stack = frames.FrameStack.of(np.zeros(shape, dtype=np.uint8))
+
+        assert stack.multi_frame is multi
+        assert stack.n_frames == n
+
+    def test_a_four_channel_frame_is_not_mistaken_for_a_cine(self):
+        """``(3, 4)`` in the channel test, not ``(3,)``.
+
+        RGBA is rare in DICOM and nothing else covers it; a mutation
+        narrowing the check to ``(3,)`` turned every RGBA image into a
+        four-frame cine and the suite did not notice.
+        """
+        stack = frames.FrameStack.of(np.zeros((16, 16, 4), dtype=np.uint8))
+
+        assert stack.multi_frame is False
+        assert stack.sample.shape == (16, 16, 4)
+
+    def test_sample_is_frame_zero_of_a_cine_and_the_image_otherwise(self):
+        cine = frames.FrameStack.of(
+            np.stack([np.full((8, 8), i, np.uint8) for i in range(4)])
+        )
+        single = frames.FrameStack.of(np.full((8, 8), 9, np.uint8))
+
+        assert cine.sample.shape == (8, 8)
+        assert (cine.sample == 0).all(), "not frame zero"
+        assert (single.sample == 9).all()
