@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 
-from deid_lab.redaction.fill import image_fill_context, resolve_fill, resolve_rgb
+from deid_lab.redaction.fill import resolve_for
 from deid_lab.types import FillColor
 import numpy as np
 
@@ -717,6 +717,18 @@ class PixelRedactor:
     def redact_rectangles(
         image: np.ndarray, boxes: List[Tuple[int, int, int, int]], fill_value: int = 0
     ) -> np.ndarray:
+        """Fill *boxes* with *fill_value*. Returns a copy.
+
+        ⚠️ **The default of 0 is a raw pixel value, not a colour**, and it
+        means opposite things on the two monochrome interpretations: black on
+        MONOCHROME2, **white on MONOCHROME1**. It is also 0.0% of scale on a
+        16-bit image whatever the interpretation.
+
+        Resolve first --
+        ``resolve_for(FillColor.BLACK, image, image_fill_context(dcm, image))``
+        -- and pass the result. Every caller in this package does; the default
+        exists because this signature is frozen API and predates the resolver.
+        """
         image_copy = image.copy()
         for x, y, width, height in boxes:
             x1 = max(0, x)
@@ -796,14 +808,10 @@ class PixelRedactor:
         """
         marked_image = image.copy()
 
-        context = dict(fill_context) if fill_context else image_fill_context(
-            None, marked_image
-        )
-        context["dtype"] = marked_image.dtype
-        outline = (
-            resolve_fill(FillColor.WHITE, **context)
-            if box_color is None
-            else resolve_rgb(box_color, **context)
+        outline = resolve_for(
+            FillColor.WHITE if box_color is None else box_color,
+            marked_image,
+            fill_context,
         )
 
         detected_pii: List[TextBox] = []
@@ -871,6 +879,11 @@ class PixelRedactor:
         copy the image array.  The caller must ensure *image* is an owned
         (writable) array and that :meth:`classify_boxes` has been called on
         *text_boxes* beforehand.
+
+        ⚠️ ``fill_value`` is a raw pixel value and its default of 0 means
+        black on MONOCHROME2 and **white on MONOCHROME1** -- see
+        :meth:`redact_rectangles`. ``DICOMProcessor`` resolves once per file
+        and threads the result through every branch.
 
         Returns:
             List of ``(x, y, width, height)`` tuples for redacted regions.

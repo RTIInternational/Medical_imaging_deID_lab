@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 from pydicom.dataset import Dataset
 
-from deid_lab.redaction.fill import image_fill_context, resolve_fill, resolve_rgb
+from deid_lab.redaction.fill import (
+    image_fill_context, resolve_fill, resolve_for, resolve_rgb)
 from deid_lab.types import FillColor
 
 
@@ -157,3 +158,188 @@ class TestPaletteColor:
             FillColor.BLACK, photometric="PALETTE COLOR", dtype=np.uint8, samples=1
         )
         assert value == 0
+
+
+class TestResolveFor:
+    """``resolve_for`` -- the one "this colour, on this array" entry point.
+
+    Phase 5g. Two callers had written its two steps themselves:
+    ``tag_based_boxes._resolve`` and ``PixelRedactor.draw_boxes_on_pii``.
+    Both steps are easy to get subtly wrong, and both were being got right
+    twice rather than once.
+    """
+
+    def test_it_defaults_the_context_from_the_array(self):
+        """No dataset means MONOCHROME2 at the array's dtype."""
+        array = np.zeros((4, 4), dtype=np.uint16)
+
+        assert resolve_for(FillColor.WHITE, array) == 65535
+        assert resolve_for(FillColor.BLACK, array) == 0
+
+    def test_a_supplied_context_wins_over_the_array(self):
+        """The array alone cannot tell MONOCHROME1 from MONOCHROME2."""
+        array = np.zeros((4, 4), dtype=np.uint16)
+        context = {"photometric": "MONOCHROME1", "dtype": np.uint16,
+                   "samples": 1, "bits_stored": None}
+
+        assert resolve_for(FillColor.WHITE, array, context) == 0
+
+    def test_the_arrays_dtype_overrides_the_contexts(self):
+        """The context may describe a different array than the one written to.
+
+        A cine's context is built once from frame 0 or from the whole stack;
+        the value has to land in the dtype of whatever is being drawn on. A
+        stale dtype is how white becomes 255 out of 65535 -- bug #11's
+        original shape.
+        """
+        array = np.zeros((4, 4), dtype=np.uint16)
+        stale = {"photometric": "MONOCHROME2", "dtype": np.uint8,
+                 "samples": 1, "bits_stored": None}
+
+        assert resolve_for(FillColor.WHITE, array, stale) == 65535
+
+    def test_it_takes_an_rgb_triple_as_well_as_a_fillcolor(self):
+        """Tag-based rules supply JSON triples; scan mode supplies a
+        FillColor. One function rather than two."""
+        array = np.zeros((4, 4), dtype=np.uint8)
+
+        assert resolve_for((255, 255, 255), array) == 255
+        assert resolve_for(FillColor.WHITE, array) == 255
+
+    def test_it_takes_a_bare_scalar_grey_level(self):
+        array = np.zeros((4, 4), dtype=np.uint8)
+
+        assert resolve_for(200, array) == 200
+
+    def test_bits_stored_from_the_context_is_respected(self):
+        array = np.zeros((4, 4), dtype=np.uint16)
+        context = {"photometric": "MONOCHROME2", "dtype": np.uint16,
+                   "samples": 1, "bits_stored": 12}
+
+        assert resolve_for(FillColor.WHITE, array, context) == 4095
+
+
+class TestTheFillValueDefaultIsNotAColour:
+    """``redact_*``'s ``fill_value=0`` default, pinned rather than trusted.
+
+    The signature is frozen API and predates the resolver, so the default
+    stays. What it *means* is worth stating in a test: 0 is a raw pixel value,
+    so it is black on MONOCHROME2 and white on MONOCHROME1 -- the exact
+    confusion bug #11 was.
+    """
+
+    def test_zero_is_black_on_monochrome2_and_white_on_monochrome1(self):
+        for photometric, expected_for_black in (
+            ("MONOCHROME2", 0), ("MONOCHROME1", 65535),
+        ):
+            context = {"photometric": photometric, "dtype": np.uint16,
+                       "samples": 1, "bits_stored": None}
+            resolved = resolve_fill(FillColor.BLACK, **context)
+            assert resolved == expected_for_black, photometric
+
+    def test_every_redaction_call_in_the_package_passes_fill_value(self):
+        """The default must never be reached in production code.
+
+        Counted in the source: a call that omits it would silently fill with
+        0, which is correct on MONOCHROME2 by luck and wrong on MONOCHROME1.
+        """
+        import ast
+        import pathlib
+
+        from deid_lab.processors import dicom as dicom_module
+
+        root = pathlib.Path(dicom_module.__file__).resolve().parent.parent
+        bare = []
+        for path in sorted(root.rglob("*.py")):
+            if "tests" in path.parts:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ("redact_rectangles",
+                                               "redact_preclassified")):
+                    passed = {kw.arg for kw in node.keywords}
+                    if "fill_value" not in passed and len(node.args) < 3:
+                        bare.append(
+                            f"{path.relative_to(root).as_posix()}:{node.lineno}")
+
+        assert bare == [], f"redaction without an explicit fill: {bare}"
+
+
+class TestResolveForSurvivors:
+    """Three gaps a first round of mutations found in ``resolve_for``.
+
+    Each one is a case the obvious test misses because a 2-D grayscale array
+    hides it.
+    """
+
+    def test_a_bare_colour_array_is_recognised_as_colour(self):
+        """``image_fill_context(None, array)`` reads samples off the shape.
+
+        Falling back to ``resolve_rgb``'s own defaults instead -- samples=1,
+        MONOCHROME2 -- collapses an RGB triple to a single luma value, so a
+        three-channel box would be filled with one number. Invisible on the
+        grayscale arrays the other tests use.
+        """
+        rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+
+        assert resolve_for((255, 0, 0), rgb) == (255, 0, 0)
+        assert resolve_for(FillColor.WHITE, rgb) == (255, 255, 255)
+
+    def test_the_callers_context_is_not_mutated(self):
+        """``dict(context)``, not ``context``.
+
+        ``draw_boxes`` builds one context and reuses it for every rectangle;
+        writing the dtype back into it would corrupt a context a caller
+        intended to reuse across arrays.
+        """
+        context = {"photometric": "MONOCHROME1", "dtype": np.uint8,
+                   "samples": 1, "bits_stored": None}
+        before = dict(context)
+
+        resolve_for(FillColor.WHITE, np.zeros((4, 4), dtype=np.uint16), context)
+
+        assert context == before, "resolve_for wrote into the caller's dict"
+
+
+class TestScanModeOutlineColour:
+    """``draw_boxes_on_pii``'s ``box_color``.
+
+    ⚠️ **Nothing in the package or the notebooks passes it.** A mutation
+    hard-coding white survived because of that. It is kept rather than removed
+    because it is pre-existing public API and Phase 5's contract is that no
+    behaviour changes -- but it is a candidate for Phase 9's hygiene pass if
+    it still has no callers then. Meanwhile this makes it real.
+    """
+
+    def test_an_explicit_outline_colour_is_used(self):
+        from deid_lab.redaction.ocr_pii import PixelRedactor, TextBox
+
+        image = np.zeros((20, 20), dtype=np.uint8)
+        boxes = [TextBox(x=2, y=2, width=10, height=6, text="05 NOV 03",
+                         pii_type="DATE_TEXT")]
+
+        marked, _pii = PixelRedactor.draw_boxes_on_pii(
+            image, boxes, pii_detector=None, box_color=(255, 0, 0),
+            thickness=1,
+        )
+
+        # (255, 0, 0) is pure red: luma 0.299 * 255 = 76 on a grayscale image.
+        assert 76 in np.unique(marked), (
+            f"expected the red outline to resolve to 76, got "
+            f"{sorted(np.unique(marked))}"
+        )
+
+    def test_the_default_outline_is_white_for_the_image(self):
+        from deid_lab.redaction.ocr_pii import PixelRedactor, TextBox
+
+        image = np.zeros((20, 20), dtype=np.uint8)
+        boxes = [TextBox(x=2, y=2, width=10, height=6, text="05 NOV 03",
+                         pii_type="DATE_TEXT")]
+
+        marked, _pii = PixelRedactor.draw_boxes_on_pii(
+            image, boxes, pii_detector=None, thickness=1,
+        )
+
+        assert 255 in np.unique(marked)

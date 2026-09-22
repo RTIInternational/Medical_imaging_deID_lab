@@ -55,7 +55,7 @@ import numpy as np
 
 from deid_lab.types import FillColor
 
-__all__ = ["resolve_fill", "resolve_rgb", "image_fill_context"]
+__all__ = ["resolve_fill", "resolve_rgb", "image_fill_context", "resolve_for"]
 
 FillValue = Union[int, float, Tuple[Union[int, float], ...]]
 
@@ -188,3 +188,40 @@ def resolve_fill(fill_color: FillColor, **context) -> FillValue:
     """
     white = FillColor(fill_color) is FillColor.WHITE
     return resolve_rgb((255, 255, 255) if white else (0, 0, 0), **context)
+
+
+def resolve_for(
+    color: Union[FillColor, Sequence[int], int],
+    array: np.ndarray,
+    context: Optional[dict] = None,
+) -> FillValue:
+    """Resolve *color* into the pixel space of *array*. The one entry point.
+
+    Phase 5g's consolidation. Two callers had written these same two steps
+    themselves -- ``tag_based_boxes._resolve`` and
+    ``PixelRedactor.draw_boxes_on_pii`` -- and both steps are easy to get
+    subtly wrong:
+
+    1. **Default the context from the array** when the caller has no dataset.
+       That assumes MONOCHROME2, which is right for a bare array and wrong
+       for a MONOCHROME1 one; a caller *with* a dataset must pass its context.
+    2. **Override ``dtype`` from the array.** The context may have been built
+       from a different array -- the whole cine rather than the frame being
+       drawn on -- and the dtype that matters is the one being written to.
+
+    Accepts either a :class:`FillColor` or an 8-bit RGB triple (or a bare
+    scalar grey level), because the two callers need different ones and the
+    difference is not worth two functions.
+
+    Args:
+        color: ``FillColor.WHITE`` / ``BLACK``, an ``(r, g, b)`` triple in
+            0-255, or a scalar grey level.
+        array: the array the value will be written into.
+        context: :func:`image_fill_context` output, when the caller has a
+            dataset. Omitted means "infer from the array alone".
+    """
+    resolved = image_fill_context(None, array) if context is None else dict(context)
+    resolved["dtype"] = array.dtype
+    if isinstance(color, FillColor):
+        return resolve_fill(color, **resolved)
+    return resolve_rgb(color, **resolved)

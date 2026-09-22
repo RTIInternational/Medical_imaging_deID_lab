@@ -47,7 +47,7 @@ import numpy as np
 from pydicom.dataset import Dataset
 
 from deid_lab.recipe.engine import RuleEngine
-from deid_lab.redaction.fill import image_fill_context, resolve_rgb
+from deid_lab.redaction.fill import image_fill_context, resolve_for
 from deid_lab.types import (
     BoundingBoxRule,
     BoxMode,
@@ -214,7 +214,15 @@ def evaluate_and_draw(
 ) -> tuple[np.ndarray, list[dict]]:
     """Evaluate rules against *dcm* and draw matching boxes on *image*.
 
-    This is the main entry point used by :class:`DICOMProcessor`.
+    ⚠️ **``DICOMProcessor`` does not call this**, and this docstring used to
+    claim it did. That claim is how bug #15 survived three phases: bug #11's
+    fix was applied here, while ``_apply_tag_based_boxes`` composed
+    :func:`evaluate_rules`, :func:`draw_boxes` and :func:`box_audit_entries`
+    itself -- and dropped the ``dcm`` argument on the way. It composes them
+    because it has to loop frames, which this single-image helper cannot do.
+
+    This is the convenience entry point for a caller with one image. The three
+    functions it composes are the real surface.
 
     Parameters
     ----------
@@ -261,7 +269,7 @@ def _fill_rect(
     context: Optional[dict] = None,
 ) -> None:
     """Fill a rectangular region in-place, in the image's own pixel space."""
-    value = _resolve(color, image, context)
+    value = resolve_for(color, image, context)
     if len(image.shape) == 3:
         # Multi-channel (RGB / YBR)
         image[y1:y2, x1:x2, :] = value[:image.shape[2]]
@@ -280,23 +288,9 @@ def _outline_rect(
     context: Optional[dict] = None,
 ) -> None:
     """Draw a rectangle outline using OpenCV."""
-    value = _resolve(color, image, context)
+    value = resolve_for(color, image, context)
     draw_color = value if len(image.shape) == 2 else tuple(value[:3])
     cv2.rectangle(image, (x1, y1), (x2, y2), draw_color, thickness)
-
-
-def _resolve(color, image: np.ndarray, context: Optional[dict]):
-    """Map *color* into *image*'s pixel space.
-
-    *context* comes from :func:`~deid_lab.redaction.fill.image_fill_context`
-    and carries the photometric interpretation and BitsStored.  Without it
-    the array alone is used, which assumes MONOCHROME2 -- adequate for a
-    direct caller, but :func:`evaluate_and_draw` always has the dataset and
-    passes it.
-    """
-    resolved = image_fill_context(None, image) if context is None else dict(context)
-    resolved["dtype"] = image.dtype
-    return resolve_rgb(color, **resolved)
 
 
 def _parse_rule_entry(entry: dict) -> BoundingBoxRule:
