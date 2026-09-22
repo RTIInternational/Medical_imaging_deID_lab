@@ -5,7 +5,6 @@ import hashlib
 import io
 import logging
 import os
-import threading
 from datetime import datetime
 from difflib import SequenceMatcher
 from typing import Optional, Tuple
@@ -28,6 +27,7 @@ from deid_lab.ids import (
     require_usable_table,
     resolve_ids,
 )
+from deid_lab.processors import compression, pixels
 from deid_lab.recipe.tag_patterns import compile_tag_pattern
 from deid_lab.recipe.replacements import (
     implemented_values,
@@ -46,90 +46,16 @@ from deid_lab.utils.dicom_detection import has_dicom_magic
 
 logger = logging.getLogger(__name__)
 
-# Serialises every call into pydicom's pixel-data encoders.
-#
-# Compressing from several threads at once killed the interpreter with
-# 0xC0000005 -- a Windows access violation.  Python raises nothing for this:
-# no traceback, no exception, no audit entry, the process simply vanishes
-# mid-run.  Serialising the call made the same workload complete 48/48.
-#
-# The mechanism is a native one.  In this environment JPEG 2000 has exactly
-# one encoder plugin available -- pylibjpeg, over pylibjpeg-openjpeg, over
-# the OpenJPEG C library -- so concurrent entry corrupts state somewhere in
-# that native path.  (The crash and the fix are measured; blaming OpenJPEG's
-# global state specifically is inference from "serialising it fixed it".)
-#
-# Nothing in the library threads compression today, and the planned
-# architecture never will: Phase 8a is *process* parallelism, where each
-# worker has its own address space and its own encoder state.  This is
-# therefore insurance, not a fix for a live defect -- but it guards a cheap
-# mistake with an expensive failure mode.  ParallelS3Pipeline's docstring
-# warns that GLiNER and PaddleOCR are not thread-safe and says nothing about
-# the encoder, and the notebook already imports ThreadPoolExecutor, so
-# wrapping process_dicom_bytes in a thread pool is the obvious first move
-# when a run feels slow.  Do that with compression="jpeg2000" and the process
-# dies with no diagnostic at all.
-#
-# The cost is a small serialisation on a call that is not the bottleneck, and
-# only when compression is enabled at all.
-_ENCODE_LOCK = threading.Lock()
+# The encode lock's body and its rationale moved to processors/compression.py
+# in Phase 5c. This name stays because it is the canonical spelling:
+# observer.py cites ``dicom._ENCODE_LOCK`` in its docstring and
+# tests/test_encode_lock.py reads it off this module six times. It is the
+# *same object* -- two locks would serialise nothing while looking correct.
+_ENCODE_LOCK = compression._ENCODE_LOCK
 
-
-def apply_windowing(pixel_array: np.ndarray, window_center, window_width) -> np.ndarray:
-    """Apply windowing to pixel array.
-    
-    Args:
-        pixel_array: Input pixel array
-        window_center: Window center value or array of values
-        window_width: Window width value or array of values
-    
-    Returns:
-        Windowed pixel array
-    """
-    # Handle MultiValue or array of values - use first value
-    if hasattr(window_center, '__iter__') and not isinstance(window_center, str):
-        window_center = float(window_center[0])
-    else:
-        window_center = float(window_center)
-    
-    if hasattr(window_width, '__iter__') and not isinstance(window_width, str):
-        window_width = float(window_width[0])
-    else:
-        window_width = float(window_width)
-    
-    lower = window_center - window_width / 2
-    upper = window_center + window_width / 2
-    return np.clip(pixel_array, lower, upper)
-
-
-def monochrome_to_rgb(ds: Dataset, pixel_array: np.ndarray) -> np.ndarray:
-    """Convert monochrome image to RGB with proper normalization.
-    
-    Args:
-        ds: DICOM dataset containing metadata
-        pixel_array: Monochrome pixel array
-    
-    Returns:
-        RGB pixel array (uint8)
-    """
-    # Apply RescaleSlope and RescaleIntercept if present
-    if 'RescaleSlope' in ds and 'RescaleIntercept' in ds:
-        pixel_array = pixel_array * ds.RescaleSlope + ds.RescaleIntercept
-    
-    # Apply windowing if present
-    if 'WindowCenter' in ds and 'WindowWidth' in ds:
-        pixel_array = apply_windowing(pixel_array, ds.WindowCenter, ds.WindowWidth)
-    
-    # Normalize to 0-255
-    min_val = np.min(pixel_array)
-    max_val = np.max(pixel_array)
-    if max_val > min_val:
-        pixel_array = (pixel_array - min_val) / (max_val - min_val) * 255
-    else:
-        pixel_array = np.zeros_like(pixel_array, dtype=np.float32)
-    
-    # Convert to uint8 and stack to RGB
-    return np.stack((pixel_array.astype(np.uint8),) * 3, axis=-1)
+# Re-exported for anything that imported them from here before 5c.
+apply_windowing = pixels.apply_windowing
+monochrome_to_rgb = pixels.monochrome_to_rgb
 
 
 class DICOMProcessor:
@@ -309,15 +235,31 @@ class DICOMProcessor:
             self.ocr_engine = None
             self.pii_detector = None
 
-    def _validate_compression_method(self):
-        """Validate that the requested compression method is supported."""
-        valid_methods = {"none", "jpeg", "jpeg2000", "rle"}
-        if self.compression not in valid_methods:
-            raise ValueError(
-                f"Invalid compression method '{self.compression}'. "
-                f"Must be one of: {', '.join(sorted(valid_methods))}"
-            )
     
+    # ---- pixel codec: aliases, not reimplementations (Phase 5c) --------
+    # Bodies live in processors/pixels.py and processors/compression.py.
+    # These names stay bound because tools/audit_layout_coverage.py and
+    # tools/validate_enhanced_ocr.py call them off the class as unbound
+    # statics, and because a reader following a traceback should land on the
+    # real function rather than on a wrapper. test_pixel_modules.py asserts
+    # each one *is* the module function, so a divergent copy cannot reappear.
+    _safe_pixel_array = staticmethod(pixels.safe_pixel_array)
+    _decompress_if_needed = staticmethod(pixels.decompress_if_needed)
+    _normalize_to_uint8 = staticmethod(pixels.normalize_to_uint8)
+    _has_pixel_data = staticmethod(pixels.has_pixel_data)
+
+    def _validate_compression_method(self):
+        """See :func:`deid_lab.processors.compression.validate_compression_method`."""
+        compression.validate_compression_method(self.compression)
+
+    def _prepare_for_compression(self, dcm: Dataset):
+        """See :func:`deid_lab.processors.compression.prepare_for_compression`."""
+        compression.prepare_for_compression(dcm, self.compression)
+
+    def _apply_compression(self, dcm: Dataset):
+        """See :func:`deid_lab.processors.compression.apply_compression`."""
+        compression.apply_compression(dcm, self.compression)
+
     def _load_lookup_table(self, lookup_table_path: str):
         """Load lookup table from a CSV or TSV file.
 
@@ -1500,360 +1442,11 @@ class DICOMProcessor:
         )
         return transitions
 
-    @staticmethod
-    def _safe_pixel_array(dcm: Dataset) -> np.ndarray:
-        """Return ``dcm.pixel_array``, falling back to manual frame extraction.
 
-        pydicom's encapsulation parser requires well-formed Basic Offset
-        Table items (tag ``(FFFE,E000)``).  Some DICOM files contain
-        unexpected tags at that position, causing ``pixel_array`` to fail
-        even though the compressed stream is intact.
 
-        This method catches that specific failure and manually scans the
-        raw ``PixelData`` for codec-appropriate markers, then decodes
-        each frame with Pillow (JPEG/JPEG 2000) or pylibjpeg.
-        """
-        try:
-            return dcm.pixel_array
-        except Exception as exc:
-            err_msg = str(exc)
-            # Only handle encapsulation / offset-table parse errors
-            if "Offset Table" not in err_msg and "unexpected tag" not in err_msg.lower():
-                raise
-
-            logger.warning(
-                "pixel_array failed due to malformed encapsulation (%s); "
-                "attempting manual frame extraction",
-                err_msg,
-            )
-
-            from PIL import Image as _PILImage
-
-            raw = bytes(dcm["PixelData"].value)
-
-            # Determine codec from transfer syntax
-            ts_uid = ""
-            if hasattr(dcm, "file_meta") and hasattr(dcm.file_meta, "TransferSyntaxUID"):
-                ts_uid = str(dcm.file_meta.TransferSyntaxUID)
-
-            j2k_syntaxes = {
-                "1.2.840.10008.1.2.4.90",  # JPEG 2000 Lossless
-                "1.2.840.10008.1.2.4.91",  # JPEG 2000
-            }
-
-            # --- Extract raw frame byte sequences ---
-            raw_frames: list[bytes] = []
-
-            if ts_uid in j2k_syntaxes:
-                # JPEG 2000 codestream: SOC = FF 4F, EOC = FF D9
-                search_start = 0
-                while True:
-                    soc = raw.find(b"\xff\x4f", search_start)
-                    if soc == -1:
-                        break
-                    eoc = raw.find(b"\xff\xd9", soc + 2)
-                    if eoc == -1:
-                        break
-                    raw_frames.append(raw[soc : eoc + 2])
-                    search_start = eoc + 2
-            else:
-                # JPEG / JPEG-LS: SOI = FF D8, EOI = FF D9
-                search_start = 0
-                while True:
-                    soi = raw.find(b"\xff\xd8", search_start)
-                    if soi == -1:
-                        break
-                    eoi = raw.find(b"\xff\xd9", soi + 2)
-                    if eoi == -1:
-                        break
-                    raw_frames.append(raw[soi : eoi + 2])
-                    search_start = eoi + 2
-
-            # --- Decode each frame ---
-            frames: list[np.ndarray] = []
-            for idx, frame_bytes in enumerate(raw_frames):
-                # Try Pillow first (handles JPEG, JPEG 2000, many others)
-                try:
-                    img = _PILImage.open(io.BytesIO(frame_bytes))
-                    frames.append(np.asarray(img))
-                    continue
-                except Exception:
-                    pass
-
-                # Fallback: try pylibjpeg (handles JPEG-LS and edge cases)
-                try:
-                    import pylibjpeg  # noqa: F401 - registers handler
-                    from pylibjpeg import decode as _pyjpeg_decode
-
-                    arr = _pyjpeg_decode(frame_bytes)
-                    frames.append(arr)
-                    continue
-                except Exception:
-                    pass
-
-                logger.debug(
-                    "Frame %d: all decoders failed, skipping (%d bytes)",
-                    idx,
-                    len(frame_bytes),
-                )
-
-            if not frames:
-                raise RuntimeError(
-                    "Manual frame extraction found no decodable frames in PixelData"
-                ) from exc
-
-            if len(frames) == 1:
-                result = frames[0]
-            else:
-                result = np.stack(frames, axis=0)
-
-            logger.info(
-                "Manual frame extraction succeeded: %d frame(s), shape %s",
-                len(frames),
-                result.shape,
-            )
-            return result
-
-    @staticmethod
-    def _decompress_if_needed(dcm: Dataset, pixel_already_raw: bool = False):
-        """Decompress to uncompressed transfer syntax if needed after pixel modification.
-        
-        When pixel data is modified in a DICOM with compressed transfer syntax,
-        pydicom requires proper encapsulation. The simplest solution is to switch
-        to an uncompressed transfer syntax.
-
-        Args:
-            dcm: DICOM dataset.
-            pixel_already_raw: If True, a prior step (e.g. pixel redaction or
-                tag-based bounding boxes) already decoded the pixel data and
-                wrote raw bytes to ``dcm.PixelData``.  In that case, only the
-                transfer syntax header needs updating — no decompression is
-                attempted.
-        """
-        from pydicom.uid import ExplicitVRLittleEndian
-        
-        # Check if current transfer syntax is compressed BEFORE overwriting
-        if not hasattr(dcm, 'file_meta') or not hasattr(dcm.file_meta, 'TransferSyntaxUID'):
-            # No transfer syntax info, assume uncompressed
-            return
-            
-        ts_uid = dcm.file_meta.TransferSyntaxUID
-        
-        # List of common compressed transfer syntaxes
-        compressed_ts = [
-            '1.2.840.10008.1.2.4.50',   # JPEG Baseline (Process 1)
-            '1.2.840.10008.1.2.4.51',   # JPEG Extended (Process 2 & 4)
-            '1.2.840.10008.1.2.4.57',   # JPEG Lossless, Non-Hierarchical (Process 14)
-            '1.2.840.10008.1.2.4.70',   # JPEG Lossless, Non-Hierarchical, First-Order Prediction
-            '1.2.840.10008.1.2.4.80',   # JPEG-LS Lossless
-            '1.2.840.10008.1.2.4.81',   # JPEG-LS Lossy (Near-Lossless)
-            '1.2.840.10008.1.2.4.90',   # JPEG 2000 Lossless Only
-            '1.2.840.10008.1.2.4.91',   # JPEG 2000
-            '1.2.840.10008.1.2.5',      # RLE Lossless
-        ]
-        
-        if str(ts_uid) in compressed_ts:
-            if pixel_already_raw:
-                # Prior step already decoded and wrote raw bytes to PixelData;
-                # just update the transfer syntax header to match.
-                dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
-                logger.info(
-                    "Pixel data already decompressed by prior step; "
-                    "updated TransferSyntaxUID to ExplicitVRLittleEndian"
-                )
-                return
-
-            logger.info(f"Decompressing from {ts_uid.name} to ExplicitVRLittleEndian")
-            # Decompress pixel data by accessing pixel_array and reassigning as raw bytes
-            try:
-                pixel_array = DICOMProcessor._safe_pixel_array(dcm)
-                dcm.PixelData = pixel_array.tobytes()
-                dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
-                logger.debug("Pixel data decompressed successfully")
-            except Exception as e:
-                logger.warning(f"Failed to decompress pixel data: {e}. Leaving as-is.")
-        else:
-            # Already uncompressed — just ensure consistent transfer syntax
-            dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
-
-    def _prepare_for_compression(self, dcm: Dataset):
-        """Prepare DICOM image for compression by converting to RGB if needed.
-        
-        JPEG2000 works best with RGB images. This converts grayscale to RGB with
-        proper windowing/rescaling, and converts YBR color spaces to RGB.
-        """
-        if not self._has_pixel_data(dcm):
-            return
-        
-        try:
-            # Only prepare for JPEG2000
-            if self.compression != "jpeg2000":
-                return
-            
-            # Get current photometric interpretation
-            photo_interp = getattr(dcm, 'PhotometricInterpretation', 'MONOCHROME2')
-            
-            # Convert YBR color spaces to RGB using pydicom's built-in conversion
-            if photo_interp == 'YBR_FULL' or photo_interp == 'YBR_FULL_422':
-                logger.info(f"Converting {photo_interp} to RGB for JPEG2000 compression")
-                
-                try:
-                    # Try to get pixel array - pydicom may auto-convert YBR to RGB
-                    try:
-                        image = DICOMProcessor._safe_pixel_array(dcm)
-                    except Exception as pixel_err:
-                        # If pixel_array fails due to size mismatch, the data might already be RGB
-                        # Try reading it as RGB directly
-                        logger.info(f"Pixel array access failed ({pixel_err}), trying as RGB...")
-                        # Temporarily change the photometric interpretation
-                        dcm.PhotometricInterpretation = "RGB"
-                        image = DICOMProcessor._safe_pixel_array(dcm)
-                        # Don't change it back since we're keeping it as RGB
-                    
-                    # Ensure uint8
-                    if image.dtype != np.uint8:
-                        # Normalize to 0-255
-                        img_min = image.min()
-                        img_max = image.max()
-                        if img_max > img_min:
-                            image = ((image.astype(float) - img_min) / (img_max - img_min) * 255).astype(np.uint8)
-                        else:
-                            image = np.zeros_like(image, dtype=np.uint8)
-                    
-                    # Update pixel data and tags
-                    dcm.PixelData = image.tobytes()
-                    dcm.PhotometricInterpretation = "RGB"
-                    dcm.SamplesPerPixel = 3
-                    dcm.BitsAllocated = 8
-                    dcm.BitsStored = 8
-                    dcm.HighBit = 7
-                    dcm.PlanarConfiguration = 0
-                    dcm.PixelRepresentation = 0
-                    dcm.WindowCenter = 128
-                    dcm.WindowWidth = 256
-                    
-                    logger.info(f"{photo_interp} image converted to RGB")
-                    
-                except Exception as e:
-                    logger.warning(f"Failed to convert {photo_interp} to RGB: {e}. Skipping compression for this file.")
-                    # Don't compress if we can't convert
-                    return
-                    
-            # Convert MONOCHROME to RGB with proper windowing and rescaling
-            elif photo_interp == 'MONOCHROME1' or photo_interp == 'MONOCHROME2':
-                logger.info(f"Converting {photo_interp} to RGB for JPEG2000 compression")
-                
-                # Get pixel array
-                image = DICOMProcessor._safe_pixel_array(dcm)
-                
-                # Invert MONOCHROME1
-                if photo_interp == 'MONOCHROME1':
-                    image = np.max(image) - image
-                
-                # Convert to RGB with proper windowing and rescaling
-                image = monochrome_to_rgb(dcm, image)
-                
-                # Update pixel data
-                dcm.PixelData = image.tobytes()
-                
-                # Update DICOM tags for RGB
-                dcm.PhotometricInterpretation = "RGB"
-                dcm.SamplesPerPixel = 3
-                dcm.BitsAllocated = 8
-                dcm.BitsStored = 8
-                dcm.HighBit = 7
-                dcm.PlanarConfiguration = 0
-                dcm.PixelRepresentation = 0
-                dcm.WindowCenter = 128
-                dcm.WindowWidth = 256
-                
-                logger.info("MONOCHROME image converted to RGB with windowing/rescaling")
-                
-            # RGB files are already compatible with JPEG2000
-            elif photo_interp == 'RGB':
-                logger.info("Image is already RGB - ready for JPEG2000 compression")
-                # No conversion needed, will compress as-is
-                
-            else:
-                logger.warning(f"Unsupported photometric interpretation for JPEG2000: {photo_interp}")
-                return
-                
-        except Exception as e:
-            logger.warning(f"Failed to prepare image for compression: {e}. Proceeding with original format.")
     
-    def _apply_compression(self, dcm: Dataset):
-        """Apply compression to the DICOM file using pydicom.
-        
-        Args:
-            dcm: pydicom Dataset to compress
-        """
-        from pydicom.uid import (
-            JPEG2000Lossless,
-            JPEGBaseline8Bit,
-            RLELossless,
-            ExplicitVRLittleEndian,
-        )
-        from pydicom.pixels import compress
-        
-        if not self._has_pixel_data(dcm):
-            return
-        
-        # Map compression methods to UIDs
-        compression_map = {
-            "jpeg": JPEGBaseline8Bit,
-            "jpeg2000": JPEG2000Lossless,
-            "rle": RLELossless,
-            "none": ExplicitVRLittleEndian,
-        }
-        
-        try:
-            if self.compression == "none":
-                return
-            
-            # Prepare image for compression if needed
-            self._prepare_for_compression(dcm)
-            
-            target_uid = compression_map.get(self.compression, ExplicitVRLittleEndian)
-            
-            logger.info(
-                f"Applying {self.compression} compression using pydicom.pixels.compress"
-            )
-            
-            # Use pydicom's compress() function which handles encoding and
-            # encapsulation.  Serialised: see _ENCODE_LOCK.
-            with _ENCODE_LOCK:
-                compress(dcm, target_uid)
-            logger.debug(f"Transfer syntax set to {target_uid.name}")
-            
-        except Exception as e:
-            logger.warning(
-                f"Could not apply {self.compression} compression: {e}. "
-                f"Keeping file uncompressed."
-            )
-            # Fallback: keep it uncompressed
-            dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
 
-    @staticmethod
-    def _has_pixel_data(dcm: Dataset) -> bool:
-        """Check if DICOM has pixel data."""
-        return hasattr(dcm, "PixelData") and dcm.PixelData is not None
 
-    @staticmethod
-    def _normalize_to_uint8(array: np.ndarray) -> np.ndarray:
-        """Normalize array to uint8 range.
-
-        Args:
-            array: Input array to normalize.
-        """
-        if array.size == 0:
-            return array
-        min_val = array.min()
-        max_val = array.max()
-        if max_val > min_val:
-            normalized = ((array - min_val) / (max_val - min_val) * 255).astype(np.uint8)
-        else:
-            normalized = np.zeros_like(array, dtype=np.uint8)
-        return normalized
 
     @staticmethod
     def _scrub_date_to_year(value) -> str:
