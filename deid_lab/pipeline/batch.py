@@ -288,6 +288,64 @@ class BatchPipeline:
             return self._run_directory_job(input_dir, output_dir, audit_dir,
                                            observer)
 
+    def _process_files_into(
+        self,
+        input_files: List[str],
+        input_dir: str,
+        output_dir: str,
+        job: JobMetadata,
+        watcher,
+        audit_logger: Optional[AuditLogger],
+    ) -> None:
+        """Process *input_files*, tallying results onto *job*.
+
+        The loop all three job types run. It was written out three times --
+        local archive, S3 archive and directory -- and the copies had already
+        drifted in how they gate audit logging, which is the kind of drift
+        that ends with one surface logging and another not.
+
+        Args:
+            input_files: discovered files, already filtered.
+            input_dir: the root they are relative to; the output path is
+                derived from it, so it must be the *extraction* root for an
+                archive, not the archive's own path.
+            output_dir: where de-identified files go.
+            job: mutated in place -- ``processed_files``, ``failed_files``
+                and ``errors``.
+            watcher: a resolved observer. ``RunProgress`` owns the events;
+                don't emit them here.
+            audit_logger: ``None`` means "do not log per file". The three
+                callers decide that differently and deliberately.
+
+        A file that raises is counted as failed and the loop continues: one
+        malformed file must not abandon the rest of a job. ``progress.finish()``
+        is in a ``finally`` because a run that dies otherwise leaves a bar
+        that never completes.
+        """
+        progress = RunProgress(watcher, input_files, label=f"Job {job.job_id}")
+        try:
+            for _i, input_file_path in progress:
+                try:
+                    audit = self._process_single_file(
+                        input_file_path, input_dir, output_dir
+                    )
+                    if audit_logger:
+                        audit_logger.log_file(audit)
+
+                    if audit.success:
+                        job.processed_files += 1
+                    else:
+                        job.failed_files += 1
+                        job.errors.extend(audit.errors)
+                    progress.done(success=audit.success)
+                except Exception as e:
+                    logger.error(f"Error processing {input_file_path}: {e}")
+                    job.failed_files += 1
+                    job.errors.append(str(e))
+                    progress.done(success=False)
+        finally:
+            progress.finish()
+
     def _run_archive_job(
         self,
         archive_path: str,
@@ -341,34 +399,27 @@ class BatchPipeline:
                 # Set up audit directory
                 if audit_dir:
                     os.makedirs(audit_dir, exist_ok=True)
+                # ⚠️ Constructed even when audit_dir is None, and then never
+                # used -- one of the four ways this copy and the S3 one had
+                # drifted. AuditLogger.__init__ does mkdir(parents=True), so
+                # it has a side effect on output_dir.
+                #
+                # That side effect is **redundant**: replacing this with the
+                # S3 job's `AuditLogger(audit_dir) if audit_dir else None`
+                # leaves all fourteen runs of the job differential identical,
+                # because the archive handler creates output_dir itself. An
+                # earlier version of this comment claimed otherwise; it was a
+                # guess, and the differential disproved it.
+                #
+                # Kept anyway, because Phase 5's contract is that no
+                # behaviour changes and "provably equivalent" is not a reason
+                # to spend that contract. It is a Phase 9 tidy.
                 audit_logger = AuditLogger(audit_dir or output_dir)
-                
-                # Process each file
-                progress = RunProgress(watcher, input_files,
-                                       label=f"Job {job_id}")
-                try:
-                    for _i, input_file_path in progress:
-                        try:
-                            audit = self._process_single_file(
-                                input_file_path, input_dir, output_dir
-                            )
-                            if audit_dir:
-                                audit_logger.log_file(audit)
 
-                            if audit.success:
-                                job.processed_files += 1
-                            else:
-                                job.failed_files += 1
-                                job.errors.extend(audit.errors)
-                            progress.done(success=audit.success)
-                        except Exception as e:
-                            logger.error(
-                                f"Error processing {input_file_path}: {e}")
-                            job.failed_files += 1
-                            job.errors.append(str(e))
-                            progress.done(success=False)
-                finally:
-                    progress.finish()
+                self._process_files_into(
+                    input_files, input_dir, output_dir, job, watcher,
+                    audit_logger if audit_dir else None,
+                )
             
             # Process archive
             archive_handler = ArchiveHandler()
@@ -441,34 +492,12 @@ class BatchPipeline:
                 if audit_dir:
                     os.makedirs(audit_dir, exist_ok=True)
                 audit_logger = AuditLogger(audit_dir) if audit_dir else None
-                
-                # Process each file
-                progress = RunProgress(watcher, input_files,
-                                       label=f"Job {job_id}")
-                try:
-                    for _i, input_file_path in progress:
-                        try:
-                            audit = self._process_single_file(
-                                input_file_path, input_dir, output_dir
-                            )
-                            if audit_logger:
-                                audit_logger.log_file(audit)
 
-                            if audit.success:
-                                job.processed_files += 1
-                            else:
-                                job.failed_files += 1
-                                job.errors.extend(audit.errors)
-                            progress.done(success=audit.success)
-                        except Exception as e:
-                            logger.error(
-                                f"Error processing {input_file_path}: {e}")
-                            job.failed_files += 1
-                            job.errors.append(str(e))
-                            progress.done(success=False)
-                finally:
-                    progress.finish()
-                
+                self._process_files_into(
+                    input_files, input_dir, output_dir, job, watcher,
+                    audit_logger,
+                )
+
                 # Log job if audit directory exists
                 if audit_logger:
                     audit_logger.log_job(job)
@@ -551,31 +580,9 @@ class BatchPipeline:
 
             logger.info(f"Job {job_id}: Processing {job.total_files} files")
 
-            # Process each file
-            progress = RunProgress(watcher, input_files,
-                                   label=f"Job {job_id}")
-            try:
-                for _i, input_path in progress:
-                    try:
-                        audit = self._process_single_file(
-                            input_path, input_dir, output_dir
-                        )
-                        audit_logger.log_file(audit)
-
-                        if audit.success:
-                            job.processed_files += 1
-                        else:
-                            job.failed_files += 1
-                            job.errors.extend(audit.errors)
-                        progress.done(success=audit.success)
-
-                    except Exception as e:
-                        logger.error(f"Error processing {input_path}: {e}")
-                        job.failed_files += 1
-                        job.errors.append(str(e))
-                        progress.done(success=False)
-            finally:
-                progress.finish()
+            self._process_files_into(
+                input_files, input_dir, output_dir, job, watcher, audit_logger
+            )
 
             job.status = "completed"
             audit_logger.log_job(job)
