@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from deid_lab.redaction.ocr_pii import PIIDetector
+from deid_lab.redaction.ocr_pii import DEFAULT_PII_PATTERNS, PIIDetector
 from deid_lab.utils.date_text import MONTH_NAME_DATE_RE
 
 
@@ -95,3 +95,130 @@ class TestBuiltinsCanStillBeDisabled:
     def test_no_builtins_means_no_date_text(self):
         bare = PIIDetector(use_gliner=False, use_builtin_patterns=False)
         assert bare.detect_pii("05NOV03") is None
+
+
+# ===========================================================================
+# Phase 6d -- one dictionary
+# ===========================================================================
+
+
+class TestOneDictionary:
+    """There is no built-in/custom distinction; there is one set of patterns.
+
+    What used to be two dictionaries was two *priorities* around the model, not
+    two kinds of thing. Both are regexes for the PII GLiNER cannot capture, so
+    both live in one dict checked after it.
+    """
+
+    def test_the_defaults_seed_the_one_dict(self, detector):
+        assert list(detector.custom_pii_patterns) == list(DEFAULT_PII_PATTERNS)
+
+    def test_pii_patterns_is_the_same_object(self, detector):
+        """The old name survives as an alias; it must not be a second dict."""
+        assert detector.pii_patterns is detector.custom_pii_patterns
+
+    def test_supplied_patterns_are_checked_before_the_examples(self):
+        r"""A specific rule must not be swallowed by a generic one.
+
+        ``MRN`` is ``\d{6,10}`` and would claim ``ACC12345678``'s digits if it
+        came first on a string it happened to match.
+        """
+        d = PIIDetector(use_gliner=False,
+                        custom_patterns={"ACCESSION": r"\bACC-\d{8}\b"})
+        assert list(d.custom_pii_patterns)[0] == "ACCESSION"
+
+    def test_a_supplied_name_replaces_the_example(self):
+        """Narrowing a greedy example must not leave the greedy one behind."""
+        d = PIIDetector(use_gliner=False,
+                        custom_patterns={"MRN": r"\bMRN[\s:]*\d{7}\b"})
+        assert d.custom_pii_patterns["MRN"] == r"\bMRN[\s:]*\d{7}\b"
+        assert len(d.custom_pii_patterns) == len(DEFAULT_PII_PATTERNS)
+        assert d.detect_pii("1234567") is None, "the greedy example is gone"
+        assert d.detect_pii("MRN:1234567") == "MRN"
+        assert d.detect_pii("05NOV03") == "DATE_TEXT", "the others survive"
+
+    def test_examples_off_leaves_only_what_was_supplied(self):
+        d = PIIDetector(use_gliner=False, use_builtin_patterns=False,
+                        custom_patterns={"ONLY": r"\bONLY\b"})
+        assert list(d.custom_pii_patterns) == ["ONLY"]
+
+    def test_the_module_level_defaults_are_never_mutated(self):
+        """A detector must copy, not alias.
+
+        Aliasing would make one run's supplied patterns leak into every
+        detector built afterwards in the same process -- and the batch
+        pipeline builds more than one.
+        """
+        before = dict(DEFAULT_PII_PATTERNS)
+        PIIDetector(use_gliner=False, custom_patterns={"LEAK": r"leak"})
+        assert DEFAULT_PII_PATTERNS == before
+        assert "LEAK" not in DEFAULT_PII_PATTERNS
+        assert "LEAK" not in PIIDetector(use_gliner=False).custom_pii_patterns
+
+
+class TestGlinerRunsFirst:
+    """The patterns are the net for what the model misses, so it goes first.
+
+    Tested with a stub model rather than the real one: this is about call
+    order, and loading GLiNER to assert an ordering would make the test slow
+    and its failure ambiguous.
+    """
+
+    class _StubModel:
+        def __init__(self, label=None):
+            self.label = label
+            self.calls = 0
+
+        def predict_entities(self, text, entities, threshold=0.5):
+            self.calls += 1
+            return [{"label": self.label}] if self.label else []
+
+    def _with_model(self, model, **kwargs):
+        d = PIIDetector(use_gliner=False, **kwargs)
+        d.model = model
+        d.use_gliner = True
+        return d
+
+    def test_a_model_hit_wins_over_a_pattern(self):
+        model = self._StubModel("date of birth")
+        d = self._with_model(model)
+        assert d.detect_pii("05NOV03") == "date of birth"
+        assert model.calls == 1
+
+    def test_the_patterns_catch_what_the_model_misses(self):
+        model = self._StubModel(None)
+        d = self._with_model(model)
+        assert d.detect_pii("05NOV03") == "DATE_TEXT"
+        assert model.calls == 1
+
+    def test_a_supplied_pattern_does_not_pre_empt_the_model(self):
+        """The one behaviour 6d changes, and it is deliberate.
+
+        A supplied pattern used to be checked before GLiNER. Under "the
+        patterns exist for what GLiNER cannot capture" it comes after. The
+        redaction decision is unaffected either way -- both paths return a
+        non-None label -- only the name in the audit changes.
+        """
+        model = self._StubModel("name")
+        d = self._with_model(model, custom_patterns={"SITE": r"\bWARD\b"})
+        assert d.detect_pii("WARD") == "name"
+
+    def test_no_model_means_patterns_only(self):
+        d = PIIDetector(use_gliner=False)
+        assert d.detect_pii("05NOV03") == "DATE_TEXT"
+
+
+class TestNothingLoadedIsAnError:
+    def test_gliner_off_and_no_patterns_logs_an_error(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.ERROR, logger="deid_lab.redaction.ocr_pii"):
+            PIIDetector(use_gliner=False, use_builtin_patterns=False)
+        assert "nothing can ever be detected" in caplog.text
+
+    def test_gliner_off_with_patterns_is_fine(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.ERROR, logger="deid_lab.redaction.ocr_pii"):
+            PIIDetector(use_gliner=False)
+        assert "nothing can ever be detected" not in caplog.text

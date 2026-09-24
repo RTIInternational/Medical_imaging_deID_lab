@@ -119,8 +119,10 @@ class BatchPipeline:
                 calibrated set.
             use_gliner: Load and use GLiNER for PII detection. False gives a
                 purely regex-driven run and skips the model load entirely.
-            use_builtin_patterns: Use the built-in regex set. False relies
-                solely on custom_pii_patterns.
+            use_builtin_patterns: Seed the pattern set with the small example
+                set. There is one pattern dictionary, not two -- anything
+                supplied is merged over the examples by name. False starts
+                from nothing.
             fill_color: Redaction box colour -- FillColor.WHITE (default,
                 matching previous behaviour) or FillColor.BLACK. Resolved per
                 image, so it renders correctly on MONOCHROME1, MONOCHROME2,

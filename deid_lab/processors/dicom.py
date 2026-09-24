@@ -164,10 +164,14 @@ class DICOMProcessor:
                 not loaded at all.  GLiNER labels short numeric strings
                 (e.g. "5.08", "2.13") as dates, so disabling it markedly
                 reduces false positives on images dense with measurements.
-            use_builtin_patterns: Use the built-in regex set.  ``ZIP``
+            use_builtin_patterns: Seed the pattern set with
+                ``DEFAULT_PII_PATTERNS``, a small example set.  There is one
+                dictionary, not two: a pattern supplied under the same name
+                replaces an example rather than sitting beside it.  ``ZIP``
                 matches any 5-digit number and ``MRN`` any 6-10 digit
-                number, which is broad on burned-in overlays.  Set False to
-                rely solely on ``custom_pii_patterns``.
+                number, which is broad on burned-in overlays -- narrow either
+                by supplying a pattern of the same name, or set this False to
+                start from nothing.
         """
         self.recipe = recipe
         self.fill_color = FillColor(fill_color)
@@ -215,12 +219,15 @@ class DICOMProcessor:
                 use_gliner=use_gliner,
                 use_builtin_patterns=use_builtin_patterns,
             )
+            # One pattern count, because there is one dictionary. Reporting
+            # "custom patterns: 8" when none were supplied -- which is what
+            # this said once the two dicts merged -- reads as a loaded file.
             logger.info(
-                "✓ PII detector initialized (GLiNER: %s, built-in patterns: %s, "
-                "custom patterns: %d)",
+                "✓ PII detector initialized (GLiNER: %s, %d PII regex "
+                "pattern(s), default examples: %s)",
                 self.pii_detector.use_gliner,
-                self.pii_detector.use_builtin_patterns,
                 len(self.pii_detector.custom_pii_patterns),
+                self.pii_detector.use_builtin_patterns,
             )
             logger.info("✓ Initializing OCR engine...")
             self.ocr_engine = OCREngine(

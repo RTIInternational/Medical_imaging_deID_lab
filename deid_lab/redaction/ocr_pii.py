@@ -439,6 +439,46 @@ class OCREngine:
             return []
 
 
+#: A small **example** set of PII regexes, used to seed
+#: :attr:`PIIDetector.custom_pii_patterns`.
+#:
+#: These are examples, not a privileged baseline. Phase 6d collapsed what used
+#: to be two dictionaries -- "built-in" and "custom" -- into one, because there
+#: was never a real distinction: both are regexes for the PII GLiNER cannot
+#: capture. Any of these may be replaced by supplying a pattern under the same
+#: name, and the whole set can be dropped with ``use_builtin_patterns=False``.
+#:
+#: ⚠️ ``ZIP`` matches any five-digit number and ``MRN`` any six-to-ten digit
+#: run. On a burned-in overlay dense with measurements that is broad, and it is
+#: the first thing to narrow for a site whose reports read badly.
+DEFAULT_PII_PATTERNS: Dict[str, str] = {
+    "PHONE": r"\b(?:\+?1[-.]?)?\(?[0-9]{3}\)?[-.]?[0-9]{3}[-.]?[0-9]{4}\b",
+    "SSN": r"\b(?!000|666|9\d{2})\d{3}[-.]?(?!00)\d{2}[-.]?(?!0000)\d{4}\b",
+    "EMAIL": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b",
+    "ZIP": r"\b\d{5}(?:-\d{4})?\b",
+    "DATE_OF_BIRTH": (
+        r"\b(?:19|20)\d{2}[-/]?(?:0[1-9]|1[0-2])[-/]?(?:0[1-9]|[12]\d|3[01])\b"
+        r"|\b(?:0[1-9]|1[0-2])[-/]?(?:0[1-9]|[12]\d|3[01])[-/]?(?:19|20)?\d{2}\b"
+    ),
+    # A month NAME with a number attached: 05NOV03, 5-Nov-2003, Nov 5 2003.
+    #
+    # Added in Phase 6c. Nothing caught these: DATE_OF_BIRTH is all-numeric,
+    # MRN needs 6-10 digits, and GLiNER returns a date for "05 NOV 03" but
+    # nothing at all for "05NOV03" -- so OCR losing the spaces, which it
+    # routinely does, was enough to leave a date on the image while the run
+    # reported success.
+    #
+    # ⚠️ The pattern is shared with utils.date_text, not copied. A second
+    # spelling of "what looks like a date" is a second thing to keep in step,
+    # and the boundary rules here are subtle: a bare month token must NOT
+    # match, or "MV Dec Slope" -- mitral-valve deceleration -- gets blacked
+    # out.
+    "DATE_TEXT": MONTH_NAME_DATE_RE.pattern,
+    "MRN": r"\b\d{6,10}\b",
+    "PATIENT_ID": r"\bPT\d{6,8}\b|ID\s*:?\s*\d{6,10}\b",
+}
+
+
 class PIIDetector:
     """GLiNER-based PII detection (fallback to regex when unavailable)."""
 
@@ -485,8 +525,15 @@ class PIIDetector:
     ):
         """Initialize the PII detector.
 
-        Detection order is: custom regex patterns, then GLiNER, then the
-        built-in regex patterns.  The first match wins.
+        Two steps, and the second exists to serve the first: **GLiNER, then
+        the regex patterns for the PII GLiNER cannot capture.**  The first
+        match wins.
+
+        There is **one** set of patterns, :attr:`custom_pii_patterns`. It is
+        seeded with :data:`DEFAULT_PII_PATTERNS` -- a small example set, not a
+        privileged one -- and anything supplied is merged over it by name, so
+        a caller can add a pattern, replace one of the examples, or drop the
+        examples entirely.
 
         Args:
             model_name: GLiNER model to load.
@@ -498,37 +545,57 @@ class PIIDetector:
                 labels short numeric strings (e.g. "5.08", "2.13") as dates,
                 so disabling it markedly reduces false positives on images
                 dense with measurements.
-            use_builtin_patterns: Use the built-in regex set (PHONE, SSN,
-                EMAIL, ZIP, DATE_OF_BIRTH, MRN, PATIENT_ID).  Note ``ZIP``
-                matches any 5-digit number and ``MRN`` any 6-10 digit
-                number, which is broad on burned-in overlays.  Set False to
-                rely solely on ``custom_patterns``.
+            use_builtin_patterns: Seed with :data:`DEFAULT_PII_PATTERNS`.
+                Note ``ZIP`` matches any 5-digit number and ``MRN`` any 6-10
+                digit number, which is broad on burned-in overlays -- narrow
+                either by supplying a pattern under the same name, or set
+                this False to start from nothing.
         """
         self.use_gliner = False
         self.model = None
         self.use_builtin_patterns = bool(use_builtin_patterns)
-        self._init_regex_patterns()
+
+        # One dictionary. Supplied patterns go in first, then the examples
+        # fill whatever names are left.
+        #
+        # Order is a choice and this is the useful one. A supplied pattern
+        # under a new name is checked before the examples, so a specific rule
+        # cannot be swallowed by a generic one -- ``MRN`` is ``\d{6,10}`` and
+        # would otherwise claim half of them. A supplied pattern under an
+        # existing name *replaces* that example rather than sitting beside it,
+        # so a site that finds ``MRN`` too greedy can narrow it and keep the
+        # other seven.
         self.custom_pii_patterns: Dict[str, str] = {}
 
         if custom_patterns:
             self._add_custom_patterns(custom_patterns)
         if custom_patterns_path:
             self._load_custom_patterns_file(custom_patterns_path)
+        supplied = len(self.custom_pii_patterns)
 
-        if not self.use_builtin_patterns:
-            logger.info(
-                "PIIDetector: built-in regex patterns DISABLED "
-                "(ZIP/MRN/PHONE/SSN/EMAIL/DATE_OF_BIRTH/PATIENT_ID)"
-            )
+        if self.use_builtin_patterns:
+            for name, pattern in DEFAULT_PII_PATTERNS.items():
+                self.custom_pii_patterns.setdefault(name, pattern)
+
+        # Say what is actually loaded. A pattern file that failed to parse is
+        # otherwise indistinguishable from one that was never supplied.
+        logger.info(
+            "PIIDetector: %d PII regex pattern(s) active -- %d supplied, "
+            "%d example%s",
+            len(self.custom_pii_patterns),
+            supplied,
+            len(self.custom_pii_patterns) - supplied,
+            "" if self.use_builtin_patterns else " (examples disabled)",
+        )
 
         if not use_gliner:
             logger.info(
                 "PIIDetector: GLiNER DISABLED by configuration; model not loaded"
             )
-            if not self.custom_pii_patterns and not self.use_builtin_patterns:
+            if not self.custom_pii_patterns:
                 logger.error(
-                    "PIIDetector: GLiNER off, built-ins off, and NO custom "
-                    "patterns loaded -- nothing can ever be detected as PII. "
+                    "PIIDetector: GLiNER is off and NO regex patterns are "
+                    "loaded -- nothing can ever be detected as PII. "
                     "This will redact nothing."
                 )
             return
@@ -626,40 +693,21 @@ class PIIDetector:
                 error,
             )
 
-    def _init_regex_patterns(self):
-        self.pii_patterns = {
-            "PHONE": r"\b(?:\+?1[-.]?)?\(?[0-9]{3}\)?[-.]?[0-9]{3}[-.]?[0-9]{4}\b",
-            "SSN": r"\b(?!000|666|9\d{2})\d{3}[-.]?(?!00)\d{2}[-.]?(?!0000)\d{4}\b",
-            "EMAIL": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b",
-            "ZIP": r"\b\d{5}(?:-\d{4})?\b",
-            "DATE_OF_BIRTH": r"\b(?:19|20)\d{2}[-/]?(?:0[1-9]|1[0-2])[-/]?(?:0[1-9]|[12]\d|3[01])\b|\b(?:0[1-9]|1[0-2])[-/]?(?:0[1-9]|[12]\d|3[01])[-/]?(?:19|20)?\d{2}\b",
-            # A month NAME with a number attached: 05NOV03, 5-Nov-2003, Nov 5 2003.
-            #
-            # Added in Phase 6c. Nothing caught these: DATE_OF_BIRTH is
-            # all-numeric, MRN needs 6-10 digits, and GLiNER returns a date for
-            # "05 NOV 03" but nothing at all for "05NOV03" -- so OCR losing the
-            # spaces, which it routinely does, was enough to leave a date on
-            # the image while the run reported success.
-            #
-            # ⚠️ The pattern is shared with utils.date_text, not copied. A
-            # second spelling of "what looks like a date" is a second thing to
-            # keep in step, and the boundary rules here are subtle: a bare
-            # month token must NOT match, or "MV Dec Slope" -- mitral-valve
-            # deceleration -- gets blacked out.
-            "DATE_TEXT": MONTH_NAME_DATE_RE.pattern,
-            "MRN": r"\b\d{6,10}\b",
-            "PATIENT_ID": r"\bPT\d{6,8}\b|ID\s*:?\s*\d{6,10}\b",
-        }
+    @property
+    def pii_patterns(self) -> Dict[str, str]:
+        """Deprecated alias for :attr:`custom_pii_patterns`.
+
+        Kept because it is pre-existing public surface. There is no longer a
+        second dictionary for it to point at -- the "built-ins" were only ever
+        a small example set, and Phase 6d made them exactly that.
+        """
+        return self.custom_pii_patterns
 
     def detect_pii(self, text: str) -> Optional[str]:
         if not text or not text.strip():
             return None
 
         try:
-            for pii_type, pattern in self.custom_pii_patterns.items():
-                if re.search(pattern, text, re.IGNORECASE):
-                    return pii_type
-
             if self.use_gliner and self.model:
                 entities = [
                     "name",
@@ -694,10 +742,12 @@ class PIIDetector:
                 if predictions:
                     return predictions[0]["label"]
 
-            if self.use_builtin_patterns:
-                for pii_type, pattern in self.pii_patterns.items():
-                    if re.search(pattern, text, re.IGNORECASE):
-                        return pii_type
+            # The regex net, for the PII GLiNER cannot capture. One dictionary
+            # since 6d -- the "built-in" / "custom" split was two priorities
+            # around the model, not two kinds of thing, and nothing needed it.
+            for pii_type, pattern in self.custom_pii_patterns.items():
+                if re.search(pattern, text, re.IGNORECASE):
+                    return pii_type
 
             return None
         except Exception as e:
