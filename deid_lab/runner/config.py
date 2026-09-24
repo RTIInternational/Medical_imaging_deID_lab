@@ -29,12 +29,13 @@ from __future__ import annotations
 
 import logging
 import os
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
 
 from deid_lab.findings import ERROR, INFO, WARN, Finding, Report
 from deid_lab.recipe.conformance import check_recipe
-from deid_lab.types import FillColor
+from deid_lab.types import FillColor, HeaderMode, PixelMode
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ PIPELINE_FIELDS: Tuple[str, ...] = (
     "smart_sampling_config", "match_patient_tags", "fuzzy_lookup",
     "skip_unmatched", "replace_header_ids", "enhanced_small_text",
     "ocr_enhanced_config", "use_gliner", "use_builtin_patterns", "fill_color",
+    "header_mode",
 )
 
 #: Keys ``_detect_layout_transitions`` accepts. ``smart_sampling_config`` is
@@ -130,6 +132,14 @@ class RunConfig:
     bounding_box_rules: Optional[str] = None
     fill_color: FillColor = FillColor.WHITE
 
+    # ── the two axes (7d) ─────────────────────────────────────────────────
+    # What this run does to headers, and what it does to pixels, asked
+    # separately. ``None`` means "derive from the legacy settings", which is
+    # what every caller written before 7d supplies -- so nothing changes for
+    # them and the defaults stay wherever they already were.
+    header_mode: Optional[HeaderMode] = None
+    pixel_mode: Optional[PixelMode] = None
+
     # ── output encoding ───────────────────────────────────────────────────
     compression: Optional[str] = None
 
@@ -145,17 +155,64 @@ class RunConfig:
             self.path_filter = (self.path_filter,)
         else:
             self.path_filter = tuple(self.path_filter)
+        self._resolve_axes()
+
+    # ── the two axes ──────────────────────────────────────────────────────
+    def _resolve_axes(self) -> None:
+        """Settle ``header_mode`` and ``pixel_mode``, however they were asked for.
+
+        Three kinds of caller have to keep working:
+
+        * one that passes neither axis -- every caller written before 7d. The
+          axes are derived from ``mode`` and ``enable_ocr``, which reproduces
+          that caller's behaviour exactly;
+        * one that passes the axes -- they win, and ``enable_ocr`` is written
+          back to agree so the pipeline receives one consistent answer;
+        * one that passes both and disagrees. That is a mistake worth saying
+          out loud rather than resolving quietly, so it warns.
+
+        ``mode`` stays: it names the subcommand, chooses the report wording,
+        and is not the same question as what the run does to pixels.
+        """
+        legacy_pixel = (
+            PixelMode.OFF if not self.enable_ocr
+            else PixelMode.REVIEW if self.mode == "scan"
+            else PixelMode.REDACT
+        )
+        if self.pixel_mode is None:
+            self.pixel_mode = legacy_pixel
+        else:
+            self.pixel_mode = PixelMode(self.pixel_mode)
+            if self.pixel_mode is not legacy_pixel and not self.enable_ocr:
+                warnings.warn(
+                    f"pixel_mode={self.pixel_mode.value!r} was given together "
+                    f"with enable_ocr=False, which says {legacy_pixel.value!r}. "
+                    f"pixel_mode wins; drop enable_ocr, which 7d supersedes.",
+                    DeprecationWarning, stacklevel=3,
+                )
+        # One answer for the pipeline, which still takes the two booleans.
+        self.enable_ocr = self.pixel_mode is not PixelMode.OFF
+
+        self.header_mode = (
+            HeaderMode.REDACT if self.header_mode is None
+            else HeaderMode(self.header_mode)
+        )
 
     # ── derived ───────────────────────────────────────────────────────────
     @property
     def mark_pii_mode(self) -> bool:
-        """``scan`` marks PII rather than removing it.
+        """Mark PII rather than removing it.
 
         A property, not a field: it was a separate boolean the CLI derived
         from the subcommand and the notebook derived from ``PIPELINE_MODE``,
         and two sources for one fact is how they came to disagree.
+
+        It now reads the pixel axis rather than ``mode``. For a caller that
+        passes neither axis the answer is identical, because ``pixel_mode`` is
+        derived from ``mode`` -- but a run can now mark pixels without the
+        subcommand having been ``scan``.
         """
-        return self.mode == "scan"
+        return self.pixel_mode is PixelMode.REVIEW
 
     @property
     def is_s3_input(self) -> bool:
@@ -283,6 +340,49 @@ def _pii_detection_can_detect_something(cfg: RunConfig):
         "classify any of it as PII, and the run will report success having "
         "redacted nothing",
         remedy="Supply custom_pii_patterns, or re-enable a detector.",
+    )]
+
+
+def _the_run_does_something(cfg: RunConfig):
+    """Row 17 (7d). Both axes off is a run that reads every file and changes none.
+
+    Newly expressible: before the axes there was no way to turn header work
+    off at all, so this combination could not be asked for. It is not a typo
+    every time -- ``header_mode=off`` with ``pixel_mode=off`` and an output is
+    a copy pass, which is a real thing to want -- so it is a warning that
+    names what will happen, not an error that refuses.
+    """
+    if cfg.header_mode is not HeaderMode.OFF:
+        return []
+    if cfg.pixel_mode is not PixelMode.OFF:
+        return []
+    if cfg.bounding_box_rules:
+        return []
+    return [Finding(
+        "run-changes-nothing", WARN,
+        "header_mode=off and pixel_mode=off with no bounding_box_rules: "
+        "every file will be read, hashed and audited, and none will be "
+        "de-identified in any way",
+        remedy="Set header_mode or pixel_mode to 'redact', or to 'review' to "
+               "report without changing anything.",
+    )]
+
+
+def _header_review_records_phi(cfg: RunConfig):
+    """Row 18 (7d). A review run's audit carries original header values.
+
+    Not a misconfiguration -- it is what ``review`` is for -- but the audit
+    stops being safe to move around, and that is worth saying once at
+    preflight rather than being discovered from a file.
+    """
+    if cfg.header_mode is not HeaderMode.REVIEW:
+        return []
+    return [Finding(
+        "header-review-audit-carries-phi", INFO,
+        "header_mode=review records the original value of every tag the "
+        "recipe names into the audit, which is PHI by construction",
+        remedy="Keep the audit directory inside the secure environment, and "
+               "out of any repository.",
     )]
 
 
@@ -587,4 +687,6 @@ _CHECKS = (
     _builtin_patterns_note,                         # 13
     _compression_breaks_reproducibility_note,       # 15
     _in_place_blinding_is_repeatable,               # 16 -- not in the table
+    _the_run_does_something,                        # 17 -- 7d, newly possible
+    _header_review_records_phi,                     # 18 -- 7d
 )

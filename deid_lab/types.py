@@ -33,6 +33,61 @@ class BoxMode(str, Enum):
     FILLED = "filled"
 
 
+class HeaderMode(str, Enum):
+    """What a run does to the DICOM header. Phase 7d.
+
+    Independent of :class:`PixelMode`. The two used to be one setting --
+    ``mode`` meant *scan* (mark pixels, de-identify headers) or *redact*
+    (obscure pixels, de-identify headers), and header de-identification ran
+    unconditionally on every path with no switch at all. So of the four things
+    an operator actually wants -- header review, pixel review, header
+    redaction, pixel redaction -- only three were reachable, and one of those
+    by accident.
+
+    ``REDACT``
+        Apply the recipe's BLANK / REPLACE / REMOVE actions and write the
+        resolved patient ID into the header. The default, and what every run
+        did before 7d.
+    ``REVIEW``
+        Change nothing. Record the current value of every tag the recipe
+        names, so a run reports what is in the headers it was pointed at.
+        ⚠️ Those values are PHI: they are the originals.
+    ``OFF``
+        Change nothing and record nothing.
+
+    ID *resolution* runs under all three, because it decides whether a file is
+    skipped and where its output lands -- neither of which is a header edit.
+    Only the write into ``PatientID`` / ``PatientName`` is gated.
+    """
+    OFF = "off"
+    REVIEW = "review"
+    REDACT = "redact"
+
+
+class PixelMode(str, Enum):
+    """What a run does to the pixel data. Phase 7d.
+
+    Maps exactly onto the two switches it replaces, so every alias is a
+    rename rather than a behaviour change:
+
+    ==========  ======================================================
+    ``OFF``     ``enable_ocr=False``
+    ``REVIEW``  ``enable_ocr=True,  mark_pii_mode=True``  (old *scan*)
+    ``REDACT``  ``enable_ocr=True,  mark_pii_mode=False`` (old *redact*)
+    ==========  ======================================================
+
+    ⚠️ **Tag-based bounding boxes are not on this axis.** They are drawn
+    whenever ``bounding_box_rules`` is supplied, under every mode, exactly as
+    before -- they are an input like a lookup table, not a mode. That means a
+    ``REVIEW`` run still obscures whatever those rules cover. It is today's
+    behaviour and 7d does not change it; making it an axis would be a second
+    decision bundled into a rename.
+    """
+    OFF = "off"
+    REVIEW = "review"
+    REDACT = "redact"
+
+
 @dataclass
 class Coordinate:
     """Rectangle coordinates (x, y, width, height).
@@ -193,6 +248,11 @@ class FileAuditLog:
     # that no message format can be relied on to carry. See
     # IdResolution.as_audit_dict. Empty when resolution did not run, i.e. for
     # a non-DICOM file.
+    #: Original values of the tags the recipe names, recorded only when
+    #: ``header_mode`` is ``review`` (7d). ⚠️ **This is PHI** -- they are the
+    #: values *before* de-identification, which is the point of a review run.
+    #: Empty under ``redact`` and ``off``, so an ordinary run never carries it.
+    header_values: Dict[str, Any] = field(default_factory=dict)
     id_resolution: Dict[str, Any] = field(default_factory=dict)
     processing_time_sec: float = 0.0
     errors: List[str] = field(default_factory=list)

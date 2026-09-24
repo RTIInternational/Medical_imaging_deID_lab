@@ -21,7 +21,7 @@ from deid_lab.observer import TqdmObserver
 from deid_lab.runner import DeidRunner, RunConfig
 from deid_lab.runner import discovery, export, processing
 from deid_lab.audit.logger import ReportGenerator
-from deid_lab.types import FillColor
+from deid_lab.types import FillColor, HeaderMode, PixelMode
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +270,27 @@ def _shared_options(fn):
                            "these are defaults in it, not a separate class of "
                            "pattern. Turn off for ultrasound, where the "
                            "examples over-match measurements (default: on)"),
+        # ── the two axes (7d) ───────────────────────────────
+        # The subcommand is a preset: `scan` means --pixel-mode review and
+        # `redact` means --pixel-mode redact, both with --header-mode redact.
+        # These override it, which is the only way to ask for the two
+        # combinations no subcommand expresses -- header review, and pixel
+        # redaction with the headers left alone.
+        click.option("--header-mode",
+                      type=click.Choice(["off", "review", "redact"],
+                                        case_sensitive=False),
+                      default=None,
+                      help="What to do to the header: redact (apply the "
+                           "recipe), review (change nothing, record the "
+                           "recipe's tag values -- these are PHI), or off. "
+                           "Default: redact"),
+        click.option("--pixel-mode",
+                      type=click.Choice(["off", "review", "redact"],
+                                        case_sensitive=False),
+                      default=None,
+                      help="What to do to the pixels: redact (obscure PII), "
+                           "review (outline it, leaving the image legible), "
+                           "or off. Default: from the subcommand"),
         click.option("--fill-color", type=click.Choice(["black", "white"],
                                                        case_sensitive=False),
                       default="white",
@@ -295,7 +316,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   replace_header_ids, replace_path_ids, smart_frame_sampling,
                   smart_sampling_config, enhanced_small_text,
                   ocr_enhanced_config, use_gliner, use_builtin_patterns,
-                  fill_color,
+                  fill_color, header_mode, pixel_mode,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
@@ -366,6 +387,9 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         use_gliner=use_gliner,
         use_builtin_patterns=use_builtin_patterns,
         fill_color=FillColor(fill_color),
+        # None means 'derive from the subcommand'; RunConfig does that.
+        header_mode=HeaderMode(header_mode) if header_mode else None,
+        pixel_mode=PixelMode(pixel_mode) if pixel_mode else None,
     )
 
     # ── Preflight ───────────────────────────────────────────

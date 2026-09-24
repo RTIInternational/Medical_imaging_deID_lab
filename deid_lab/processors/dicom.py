@@ -19,6 +19,7 @@ from deid_lab.types import (
     FileAuditLog,
     BoundingBoxRule,
     FillColor,
+    HeaderMode,
 )
 from deid_lab.ids import (
     IdResolution,
@@ -87,6 +88,7 @@ class DICOMProcessor:
         use_gliner: bool = True,
         use_builtin_patterns: bool = True,
         fill_color: FillColor = FillColor.WHITE,
+        header_mode: HeaderMode = HeaderMode.REDACT,
     ):
         """
         Initialize DICOM processor.
@@ -175,6 +177,7 @@ class DICOMProcessor:
         """
         self.recipe = recipe
         self.fill_color = FillColor(fill_color)
+        self.header_mode = HeaderMode(header_mode)
         self.enable_ocr = enable_ocr
         self.mark_pii_mode = mark_pii_mode
         self.detect_all_text = detect_all_text
@@ -578,6 +581,8 @@ class DICOMProcessor:
         dcm: Dataset,
         audit: FileAuditLog,
         source_path: Optional[str] = None,
+        *,
+        rewrite_header: bool = True,
     ) -> IdResolution:
         """Resolve this file's patient ID and rewrite the header accordingly.
 
@@ -633,7 +638,16 @@ class DICOMProcessor:
                 resolution.replacement,
             )
 
-        if resolution.rewrite_header and resolution.replacement:
+        if resolution.rewrite_header and resolution.replacement and not rewrite_header:
+            # header_mode is review or off: the decision is still recorded in
+            # the audit and still drives the output path, but nothing is
+            # written into this dataset.
+            logger.info(
+                "header_mode=%s: PatientID '%s' resolves to '%s' and is left "
+                "unchanged", self.header_mode.value,
+                resolution.header_id, resolution.replacement,
+            )
+        elif resolution.rewrite_header and resolution.replacement:
             try:
                 dcm.PatientID = resolution.replacement
                 dcm.PatientName = resolution.replacement
@@ -674,6 +688,30 @@ class DICOMProcessor:
 
         return resolution
 
+    def _record_header_values(self, dcm: Dataset, audit: FileAuditLog) -> None:
+        """Record what the recipe's tags currently hold, changing nothing.
+
+        ``header_mode="review"``. The tags are the ones the recipe already
+        names -- every BLANK, REPLACE and the ``PatientID``/``PatientName``
+        pair -- because "the headers we care about" is a question the recipe
+        has already answered, and asking it twice is how two lists drift.
+
+        A tag the file does not carry is recorded as absent rather than
+        omitted: for a survey, "this tag is empty across the batch" and "we
+        never looked" are different answers, and 6a's whole lesson is that
+        merging them is worse than saying nothing.
+
+        ⚠️ These are original values. See ``FileAuditLog.header_values``.
+        """
+        names = ["PatientID", "PatientName"]
+        names += [a.tag_name for a in self.recipe.header_actions]
+        for name in dict.fromkeys(names):          # de-duplicated, order kept
+            if name in dcm:
+                value = getattr(dcm, name, None)
+                audit.header_values[name] = "" if value is None else str(value)
+            else:
+                audit.header_values[name] = None   # absent, not empty
+
     def _apply_header_actions(
         self,
         dcm: Dataset,
@@ -685,12 +723,31 @@ class DICOMProcessor:
         Args:
             source_path: Passed through to :meth:`_apply_id_resolution`.
 
+        Honours ``self.header_mode`` (7d). Before that this ran on every path
+        with no switch, so "redact the pixels and leave the headers alone" was
+        not expressible at all -- the only way to skip header work was to hand
+        the pipeline a recipe with no ``%header`` section.
+
+        ⚠️ **ID resolution runs under all three modes.** It decides whether the
+        file is skipped and what its output path is, neither of which is a
+        header edit; only the write into ``PatientID``/``PatientName`` is
+        gated. Doing otherwise would make ``header_mode`` quietly change which
+        files a run processes and where they land.
+
         Returns:
             True if processing should continue, False if the file should be
             skipped.  On False the reason is already in ``audit.errors``.
         """
-        if self._apply_id_resolution(dcm, audit, source_path).skip:
+        redacting = self.header_mode is HeaderMode.REDACT
+        if self._apply_id_resolution(
+                dcm, audit, source_path, rewrite_header=redacting).skip:
             return False
+
+        if self.header_mode is HeaderMode.REVIEW:
+            self._record_header_values(dcm, audit)
+        if not redacting:
+            return True
+
         # Apply BLANK and REPLACE actions
         for action in self.recipe.header_actions:
             try:

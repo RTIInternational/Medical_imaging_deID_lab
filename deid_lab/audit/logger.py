@@ -72,6 +72,9 @@ class AuditLogger:
             "detected_pii": audit.detected_pii,
             "detected_text": audit.detected_text,
             "transitions_dropped": audit.transitions_dropped,
+            # ⚠️ PHI when non-empty: original header values, recorded only
+            # under header_mode=review. Empty on every ordinary run.
+            "header_values": audit.header_values,
             "id_resolution": audit.id_resolution,
             "processing_time_sec": audit.processing_time_sec,
             "errors": audit.errors,
