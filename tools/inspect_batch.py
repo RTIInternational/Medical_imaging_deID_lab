@@ -97,6 +97,10 @@ from deid_lab.triage import (                               # noqa: E402
     save_png,
     write_rules_json,
 )
+from deid_lab.utils.output_guard import (                   # noqa: E402
+    OutputInsideRepositoryError,
+    refuse_if_in_git_repo,
+)
 
 CSV_COLUMNS = [
     "group", "file", "frame", "rows", "cols", "n_frames",
@@ -146,23 +150,15 @@ def _frames(dcm):
         yield index, (array[index] if multi else array), n_frames
 
 
-def _refuse_if_in_git_repo(path: Path) -> None:
-    """A render of a patient banner must not land somewhere it can be committed.
-
-    This repository publishes to a public remote, and its history has already
-    had to be rewritten once for content that reached it by accident.
-    """
-    for parent in [path, *path.parents]:
-        if (parent / ".git").exists():
-            sys.exit(f"Refusing to write triage output inside a git repository.\n"
-                     f"  OUT_DIR   {path}\n"
-                     f"  repo root {parent}\n"
-                     f"These files carry burned-in text. Choose a path outside it.")
-
-
 def main():
-    out = Path(OUT_DIR)
-    _refuse_if_in_git_repo(out)
+    # A render of a patient banner must not land somewhere it can be
+    # committed. The check lives in the library (see its module docstring for
+    # why it resolves first -- the copy that used to be here passed every
+    # relative path, defect #25).
+    try:
+        out = refuse_if_in_git_repo(OUT_DIR, what="triage output")
+    except OutputInsideRepositoryError as exc:
+        sys.exit(str(exc))
     out.mkdir(parents=True, exist_ok=True)
 
     print(f"Discovering {INPUT} ...")

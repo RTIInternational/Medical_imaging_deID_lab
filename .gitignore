@@ -145,5 +145,34 @@ input_files/
 !examples/
 !examples/*.json
 
+# ── Run output ──────────────────────────────────────────────────────────
+# Everything a scan, redaction, survey or triage run produces on this
+# machine. Derived from patient pixels or patient headers -- a render is a
+# picture of a burned-in banner, audit.jsonl carries detected_pii, a header
+# survey is a table of original tag values. None of it is a deliverable and
+# none of it may reach a remote, the public one least of all.
+#
+# *.csv, *.json and *.dcm are already covered above. These are the gaps:
+# nothing was stopping a triage render or an audit log being swept into a
+# `git add .`. The tools also refuse outright -- see
+# deid_lab/utils/output_guard.py -- but a pattern is the layer that does not
+# depend on a caller remembering.
+#
+# These come last on purpose: gitignore takes the *final* matching pattern,
+# so they override the !examples/ un-ignore above. A render dropped in
+# examples/ is still a render.
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.jsonl
+
+# Named output locations, so an operator who points a run at one of these
+# does not have to think about extensions at all.
+triage_out/
+survey_out/
+audit/*.jsonl
+
 # Claude Code project context (keep local only)
 CLAUDE.md

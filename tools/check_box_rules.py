@@ -80,14 +80,10 @@ from deid_lab.triage import (                                   # noqa: E402
     frame_for_display,
     save_png,
 )
-
-
-def _refuse_if_in_git_repo(path: Path) -> None:
-    for parent in [path, *path.parents]:
-        if (parent / ".git").exists():
-            sys.exit(f"Refusing to write inside a git repository.\n"
-                     f"  OUT_DIR   {path}\n  repo root {parent}\n"
-                     f"These files carry burned-in text.")
+from deid_lab.utils.output_guard import (                       # noqa: E402
+    OutputInsideRepositoryError,
+    refuse_if_in_git_repo,
+)
 
 
 def _frames(dcm):
@@ -101,8 +97,13 @@ def _frames(dcm):
 
 
 def main():
-    out = Path(OUT_DIR)
-    _refuse_if_in_git_repo(out)
+    # Renders of rule boxes over a patient banner. Same guard as
+    # inspect_batch.py, and now the same code -- the two copies this replaces
+    # had already drifted in wording before they drifted in behaviour.
+    try:
+        out = refuse_if_in_git_repo(OUT_DIR, what="rule-check output")
+    except OutputInsideRepositoryError as exc:
+        sys.exit(str(exc))
     out.mkdir(parents=True, exist_ok=True)
 
     rules = list(load_rules_from_json(RULES_JSON))
