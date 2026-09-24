@@ -38,6 +38,7 @@ __all__ = [
     "looks_like_date",
     "date_match_reason",
     "has_month_token",
+    "has_month_name_date",
     "has_separated_date",
     "has_dicom_date",
     "label_hints_date",
@@ -59,9 +60,60 @@ MONTH_RE = re.compile(
     re.I,
 )
 
+# Just the month alternation, for composing into the patterns below.
+_MONTH_ALT = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|"
+    r"dec(?:ember)?)"
+)
+
+# A day number, 1-31, with or without a leading zero.
+_DAY = r"(?:0?[1-9]|[12]\d|3[01])"
+# A year, two-digit or 19xx/20xx.
+_YEAR = r"(?:\d{2}|(?:19|20)\d{2})"
+
+# A month token with a PLAUSIBLE DATE NUMBER attached to it, either side.
+#
+# ⚠️ A bare month token is not a date, and treating one as PII over-redacts
+# clinical text. Two things were measured against the corpus before settling
+# this pattern:
+#
+# * "MV Dec Slope" and "MV Decel Time" are mitral-valve deceleration labels,
+#   and "Dec" in the first is a month token to any name-only test. Requiring an
+#   adjacent number excludes both.
+# * Requiring merely *a* number was not enough: "Dec 150" then matched. So the
+#   number has to be a plausible day or year, which rejects 150 and keeps
+#   "Dec 15".
+#
+# The boundaries exclude letters and digits but not separators, so a month
+# wedged between digits still matches: OCR routinely loses the spaces in
+# "05 NOV 03", and that reading is the whole reason this pattern exists.
+MONTH_NAME_DATE_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:"
+    # 05NOV, 05 NOV 03, 5-Nov-2003
+    + _DAY + r"[\s\-/.,]*" + _MONTH_ALT + r"(?![A-Za-z])"
+    r"|"
+    # Nov 5, NOV2003, Nov 5, 2003
+    + _MONTH_ALT + r"(?![A-Za-z])[\s\-/.,]*(?:" + _DAY + r"|" + _YEAR + r")(?!\d)"
+    r")",
+    re.I,
+)
+
 # Three numeric components joined by the SAME separator.  The \2 backreference
 # is what rejects "1.8/3.6".
-SEPARATED_DATE_RE = re.compile(r"\b(\d{1,4})([-/.])(\d{1,2})\2(\d{1,4})\b")
+#
+# The trailing boundary is not a plain \b.  OCR runs a date into the time that
+# follows it -- the GE Vivid E95 banner reads as one token,
+# "04/18/202307:20:36AM" -- and \b after the year then fails, because the next
+# character is a digit.  That was defect #18: the criterion returned False on a
+# date plainly present in the text, so the validation harness scored the file
+# BOTH_MISS and invited someone to tune the OCR config against a phantom.
+# Allowing a following HH:MM keeps "11.2.20235" rejected, which is what the
+# boundary was for.
+SEPARATED_DATE_RE = re.compile(
+    r"\b(\d{1,4})([-/.])(\d{1,2})\2(\d{1,4})(?:(?!\d)|(?=\d{1,2}:\d{2}))"
+)
 
 # The DICOM DA form, YYYYMMDD, as it would appear if a header date were burned
 # into the pixels.  Ranges are enforced in the pattern itself.
@@ -87,6 +139,16 @@ def _plausible_component(value: str) -> bool:
 def has_month_token(text: str) -> bool:
     """True when the text contains a month name or its abbreviation."""
     return bool(text) and MONTH_RE.search(text) is not None
+
+
+def has_month_name_date(text: str) -> bool:
+    """True for a month name with a number attached -- ``05NOV03``, ``Nov 5 2003``.
+
+    Stricter than :func:`has_month_token`, and the one to use when the answer
+    decides whether pixels get covered: a bare month word is not a date, and
+    redacting one blacks out clinical labels such as ``MV Dec Slope``.
+    """
+    return bool(text) and MONTH_NAME_DATE_RE.search(text) is not None
 
 
 def has_separated_date(text: str) -> bool:

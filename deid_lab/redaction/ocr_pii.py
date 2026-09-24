@@ -14,6 +14,7 @@ import cv2
 
 from deid_lab.redaction.fill import resolve_for
 from deid_lab.types import FillColor
+from deid_lab.utils.date_text import MONTH_NAME_DATE_RE
 import numpy as np
 
 logger = logging.getLogger(__name__)
@@ -632,6 +633,20 @@ class PIIDetector:
             "EMAIL": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b",
             "ZIP": r"\b\d{5}(?:-\d{4})?\b",
             "DATE_OF_BIRTH": r"\b(?:19|20)\d{2}[-/]?(?:0[1-9]|1[0-2])[-/]?(?:0[1-9]|[12]\d|3[01])\b|\b(?:0[1-9]|1[0-2])[-/]?(?:0[1-9]|[12]\d|3[01])[-/]?(?:19|20)?\d{2}\b",
+            # A month NAME with a number attached: 05NOV03, 5-Nov-2003, Nov 5 2003.
+            #
+            # Added in Phase 6c. Nothing caught these: DATE_OF_BIRTH is
+            # all-numeric, MRN needs 6-10 digits, and GLiNER returns a date for
+            # "05 NOV 03" but nothing at all for "05NOV03" -- so OCR losing the
+            # spaces, which it routinely does, was enough to leave a date on
+            # the image while the run reported success.
+            #
+            # ⚠️ The pattern is shared with utils.date_text, not copied. A
+            # second spelling of "what looks like a date" is a second thing to
+            # keep in step, and the boundary rules here are subtle: a bare
+            # month token must NOT match, or "MV Dec Slope" -- mitral-valve
+            # deceleration -- gets blacked out.
+            "DATE_TEXT": MONTH_NAME_DATE_RE.pattern,
             "MRN": r"\b\d{6,10}\b",
             "PATIENT_ID": r"\bPT\d{6,8}\b|ID\s*:?\s*\d{6,10}\b",
         }

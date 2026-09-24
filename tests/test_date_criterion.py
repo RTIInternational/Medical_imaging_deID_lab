@@ -22,6 +22,7 @@ import pytest
 from deid_lab.utils.date_text import (
     date_match_reason,
     has_dicom_date,
+    has_month_name_date,
     has_month_token,
     has_separated_date,
     label_hints_date,
@@ -257,3 +258,86 @@ class TestKnownRunOutcome:
         assert len(flagged) == 3, (
             f"expected exactly the 3 real leaks, got {flagged}"
         )
+
+
+# ===========================================================================
+# Phase 6c
+# ===========================================================================
+
+
+class TestRunTogetherDateAndTime:
+    """Defect #18 -- OCR runs the date into the time that follows it.
+
+    The GE Vivid E95 banner reads as one token. The criterion's trailing ``\b``
+    then failed, because the character after the year is a digit, and a date
+    plainly present in the text came back False. Harness-only -- the detector
+    classifies the same string as PII, so no pixels were at risk -- but the
+    run scored those files ``BOTH_MISS``, which reads as "still failing" and
+    invites tuning the OCR config against a phantom.
+
+    Measured over the 476 boxes the 6a triage run recorded: **4 strings gained,
+    0 lost.**
+    """
+
+    OBSERVED = [
+        "04/18/202307:20:36AM",
+        "04/18/202307:21:02AM",
+        "04/18/202307:25:38AM",
+        "04/18/202307:27:05AM",
+    ]
+
+    @pytest.mark.parametrize("text", OBSERVED)
+    def test_the_observed_banner_strings_are_flagged(self, text):
+        assert looks_like_date(text)
+        assert date_match_reason(text) == "separated"
+
+    def test_a_space_before_the_time_always_worked(self):
+        assert looks_like_date("04/18/2023 07:20:36AM")
+
+    def test_the_boundary_still_rejects_a_longer_number(self):
+        """What the ``\b`` was for. A fifth digit is not a time."""
+        assert not looks_like_date("11.2.20235")
+
+    def test_a_trailing_digit_that_is_not_a_time_is_rejected(self):
+        assert not looks_like_date("04/18/202307")
+
+    @pytest.mark.parametrize("text", ["1.8/3.6", "1.100.3", "125/75", "2/2/D/H1"])
+    def test_the_original_false_flags_stay_rejected(self, text):
+        assert not looks_like_date(text)
+
+
+class TestMonthNameDate:
+    """A month name with a plausible date number beside it.
+
+    Added in 6c for the detector, which had no pattern for a month-name date at
+    all: ``DATE_OF_BIRTH`` is all-numeric and ``MRN`` needs 6-10 digits, so
+    ``05NOV03`` classified as nothing and stayed on the image.
+    """
+
+    @pytest.mark.parametrize("text", [
+        "05NOV03", "05 NOV 03", "05-NOV-03", "5-Nov-2003",
+        "Nov 5, 2003", "NOV2003", "31DEC99", "1 Jan 2020",
+    ])
+    def test_dates_match(self, text):
+        assert has_month_name_date(text)
+
+    @pytest.mark.parametrize("text", [
+        "MV Dec Slope",     # mitral-valve deceleration, from the corpus
+        "MV Decel Time",    # ditto
+        "DecT 180ms",
+        "MARKER", "MAYO", "SEPTAL", "AUGMENT",
+        "MAY", "NOV", "Dec",          # a bare month is not a date
+        "Dec 150",                    # 150 is not a day or a year
+        "TIS0.3", "MI 1.2", "15cm", "100mm/s",
+    ])
+    def test_non_dates_do_not_match(self, text):
+        assert not has_month_name_date(text)
+
+    def test_it_is_stricter_than_has_month_token(self):
+        """The looser test is what would black out ``MV Dec Slope``."""
+        assert has_month_token("MV Dec Slope")
+        assert not has_month_name_date("MV Dec Slope")
+
+    def test_a_bare_month_token_is_not_a_date(self):
+        assert has_month_token("MAY")
+        assert not has_month_name_date("MAY")
