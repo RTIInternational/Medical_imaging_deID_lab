@@ -643,6 +643,15 @@ class PIIDetector:
             if not pii_type or not isinstance(pii_type, str):
                 logger.warning("Skipping custom pattern with invalid pii_type: %s", pii_type)
                 continue
+            if pii_type.startswith("_"):
+                # A comment key. JSON has no comments, and a pattern file is
+                # exactly the kind of thing that needs one -- "these are
+                # examples, rebuild per batch" belongs in the file, not only in
+                # a README nobody opens beside it. Without this the note
+                # becomes a pattern: "This file is an example..." compiles as a
+                # valid regex, so it would load silently and sit in the count.
+                logger.debug("Ignoring comment key %r in pattern file", pii_type)
+                continue
             if not pattern or not isinstance(pattern, str):
                 logger.warning("Skipping custom pattern '%s' with invalid regex", pii_type)
                 continue

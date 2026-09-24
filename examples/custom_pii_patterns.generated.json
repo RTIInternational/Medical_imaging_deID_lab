@@ -1,4 +1,6 @@
 {
-  "SITE_SPECIFIC_ID": "\\\\b[A-Z]{2}-\\\\d{4}-[A-Z]{3}\\\\b",
-  "ALT_DATE_YYYYMMDD": "\\\\b(?:19|20)\\\\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\\\d|3[01])\\\\b"
+  "_comment": "EXAMPLE ONLY. Invented patterns; they match no real identifier scheme. Build your own from a sample of the batch you are processing. Keys beginning with an underscore are ignored by the loader.",
+  "_note_escaping": "A regex in JSON takes ONE backslash: \b, not \\b. This file shipped double-escaped, which is a valid regex matching a literal backslash, so it loaded without warning and never matched anything.",
+  "SITE_SPECIFIC_ID": "\\b[A-Z]{2}-\\d{4}-[A-Z]{3}\\b",
+  "ALT_DATE_YYYYMMDD": "\\b(?:19|20)\\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\d|3[01])\\b"
 }

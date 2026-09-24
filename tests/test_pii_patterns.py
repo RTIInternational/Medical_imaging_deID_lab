@@ -222,3 +222,45 @@ class TestNothingLoadedIsAnError:
         with caplog.at_level(logging.ERROR, logger="deid_lab.redaction.ocr_pii"):
             PIIDetector(use_gliner=False)
         assert "nothing can ever be detected" not in caplog.text
+
+
+class TestCommentKeysAreIgnored:
+    """JSON has no comments, and a pattern file is exactly what needs one.
+
+    Without this, "EXAMPLE ONLY -- rebuild per batch" becomes a pattern: it
+    compiles as a valid regex, so it loads without a warning and sits in the
+    count as though it were real.
+    """
+
+    def test_underscore_keys_are_not_patterns(self):
+        d = PIIDetector(use_gliner=False, use_builtin_patterns=False,
+                        custom_patterns={"_comment": "EXAMPLE ONLY, rebuild per batch",
+                                         "REAL": r"\bREAL\d{3}\b"})
+        assert list(d.custom_pii_patterns) == ["REAL"]
+
+    def test_the_comment_text_never_matches(self):
+        d = PIIDetector(use_gliner=False, use_builtin_patterns=False,
+                        custom_patterns={"_comment": "EXAMPLE", "R": r"\bR\d\b"})
+        assert d.detect_pii("EXAMPLE") is None
+
+    @pytest.mark.parametrize("name", [
+        "custom_pii_patterns.example.json",
+        "custom_pii_patterns.generated.json",
+    ])
+    def test_the_shipped_example_files_load_and_match(self, name):
+        """`generated.json` shipped double-escaped and matched nothing.
+
+        ``"\\b"`` in JSON decodes to a literal backslash plus ``b``, which is
+        a *valid* regex -- so the compile check passed, nothing warned, and the
+        patterns simply never fired.
+        """
+        import pathlib
+
+        path = pathlib.Path("examples") / name
+        d = PIIDetector(use_gliner=False, use_builtin_patterns=False,
+                        custom_patterns_path=str(path))
+        assert d.custom_pii_patterns, f"{name} loaded no patterns"
+        assert not any(k.startswith("_") for k in d.custom_pii_patterns)
+        assert d.detect_pii("AB-1234-XYZ") == "SITE_SPECIFIC_ID", (
+            f"{name}'s patterns load but do not match"
+        )
