@@ -259,6 +259,42 @@ class DICOMProcessor:
     # tools/audit_layout_coverage.py calls this off the class, unbound.
     _detect_layout_transitions = staticmethod(frames.detect_layout_transitions)
 
+    def _needs_uncompressed(self, dcm: Dataset, pixel_already_raw: bool) -> bool:
+        """Whether this file's pixels have to be brought to a raw encoding.
+
+        Defect #23. This used to be ``self._has_pixel_data(dcm)`` alone, so
+        **every** file with pixels went through ``decompress_if_needed``
+        whether or not anything had touched them.  On a compressed input that
+        decoded the pixels and wrote them back raw, which:
+
+        * made a header-only run (``enable_ocr=False``, no box rules) rewrite
+          the pixel data it was asked not to touch -- measured over the corpus
+          at **94.7 MB in, 1.64 GB out across 18 JPEG Baseline files, a 17x
+          inflation**, with the original encoded bytes gone for good; and
+        * did the same in an ordinary redaction run to every compressed file
+          OCR cleared, because ``_redact_every_frame`` returns ``False``
+          without writing ``PixelData`` when it finds nothing.
+
+        No error, no warning, run reports success.
+
+        There are exactly two reasons to need raw pixels, and neither is "the
+        file has some":
+
+        ``pixel_already_raw``
+            a prior step decoded and wrote them back, so the transfer syntax
+            now lies about the content and must be corrected.
+        ``self.compression != "none"``
+            ``apply_compression`` re-encodes via ``pydicom.pixels.compress``,
+            which needs an uncompressed source.
+
+        When neither holds, the dataset is left exactly as it was read --
+        including its transfer syntax, which the old path rewrote to Explicit
+        VR Little Endian even for files that were already uncompressed.
+        """
+        if not self._has_pixel_data(dcm):
+            return False
+        return pixel_already_raw or self.compression != "none"
+
     def _validate_compression_method(self):
         """See :func:`deid_lab.processors.compression.validate_compression_method`."""
         compression.validate_compression_method(self.compression)
@@ -404,7 +440,7 @@ class DICOMProcessor:
             # bytes were written back to PixelData.  The transfer syntax must
             # be switched to uncompressed so pydicom can save the file.
             pixel_already_raw = pixel_modified or tag_modified
-            if self._has_pixel_data(dcm):
+            if self._needs_uncompressed(dcm, pixel_already_raw):
                 self._decompress_if_needed(dcm, pixel_already_raw=pixel_already_raw)
 
             # Apply compression if requested
@@ -509,7 +545,7 @@ class DICOMProcessor:
                 )
 
             pixel_already_raw = pixel_modified or tag_modified
-            if self._has_pixel_data(dcm):
+            if self._needs_uncompressed(dcm, pixel_already_raw):
                 self._decompress_if_needed(dcm, pixel_already_raw=pixel_already_raw)
 
             if self.compression != "none":
@@ -757,6 +793,25 @@ class DICOMProcessor:
             sample = stack.sample
             audit_entries = box_audit_entries(
                 matched, width=sample.shape[1], height=sample.shape[0])
+
+            if not audit_entries:
+                # #23's mechanism by a second route. A rule can match and
+                # still draw nothing -- it may carry no boxes, or every box
+                # may resolve to nothing against this frame, which is what an
+                # edge-anchored CTP box does on an image smaller than itself.
+                # 6b already logs "was not drawn" and keeps it out of the
+                # audit; writing PixelData anyway then decompressed the file
+                # for a change that did not happen. Measured over the corpus
+                # at the same 11.9x as a real redaction.
+                #
+                # `matched` being non-empty is not the same question as
+                # anything having been drawn, and the audit is the record of
+                # the second one.
+                logger.info(
+                    "Rules matched for this file but drew nothing; leaving "
+                    "pixel data untouched"
+                )
+                return False
 
             dcm.PixelData = final.tobytes()
             audit.tag_based_boxes_drawn = audit_entries

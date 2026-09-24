@@ -17,6 +17,26 @@ from deid_lab.runner.discovery import is_dicom_file
 logger = logging.getLogger(__name__)
 
 
+def wants_output(mode: str, destination) -> bool:
+    """Whether this unit's result should be written to *destination*.
+
+    Defect #24. All four call sites below used to ask ``mode == "redact" and
+    destination``, which made ``deid-lab scan --output`` a **silently ignored
+    option**: its own help text offers "marked-up DICOM files (with PII
+    boxes)", ``mark_pii_mode`` really does draw those boxes and write them
+    into ``PixelData``, and then every result was discarded one layer up.
+
+    The question is only ever whether a destination was given. ``redact``
+    requires one at the CLI, ``scan`` does not, and that difference is already
+    expressed by the option being ``required``.
+
+    *mode* is kept in the signature so the call sites read as a decision
+    rather than a truth test, and so a future mode that must not write has
+    one place to say so.
+    """
+    return bool(destination)
+
+
 def output_relative_key(pipeline, data: bytes, relative_key: str) -> str:
     """Where *relative_key* should land, after any ID substitution.
 
@@ -87,7 +107,7 @@ def process_s3_loose(bucket, key, pipeline, s3_client, output_prefix, mode,
             data, f"s3://{bucket}/{key}", output_path=None,
             source_path=relative_key,
         )
-        if mode == "redact" and out_bytes and output_prefix:
+        if out_bytes and wants_output(mode, output_prefix):
             ob, op = S3ArchiveHandler.parse_s3_uri(output_prefix)
             ok = f"{op.rstrip('/')}/{output_relative_key(pipeline, data, relative_key)}"
             s3_client.put_object(Bucket=ob, Key=ok, Body=out_bytes)
@@ -124,7 +144,7 @@ def process_s3_archive(bucket, key, pipeline, s3_client, output_prefix, mode):
                 with open(fpath, "rb") as fh:
                     data = fh.read()
                 audit, out_bytes = pipeline.process_dicom_bytes(data, label)
-                if mode == "redact" and out_bytes and output_prefix:
+                if out_bytes and wants_output(mode, output_prefix):
                     ob, op = S3ArchiveHandler.parse_s3_uri(output_prefix)
                     ok = f"{op.rstrip('/')}/{archive_name}/{rel.replace(os.sep, '/')}"
                     s3_client.put_object(Bucket=ob, Key=ok, Body=out_bytes)
@@ -136,7 +156,7 @@ def process_local_dicom(filepath, pipeline, output_dir, input_root, mode):
     with open(filepath, "rb") as fh:
         data = fh.read()
     out_path = None
-    if mode == "redact" and output_dir:
+    if wants_output(mode, output_dir):
         rel = os.path.relpath(filepath, input_root)
         out_path = os.path.join(output_dir, rel)
     audit, _ = pipeline.process_dicom_bytes(data, filepath, output_path=out_path)
@@ -160,7 +180,7 @@ def process_local_archive(archive_path, pipeline, output_dir, mode):
                 with open(fpath, "rb") as fh:
                     data = fh.read()
                 out_path = None
-                if mode == "redact" and output_dir:
+                if wants_output(mode, output_dir):
                     out_path = os.path.join(output_dir, archive_name, rel)
                 audit, _ = pipeline.process_dicom_bytes(data, label, output_path=out_path)
                 audits.append(audit)

@@ -716,18 +716,47 @@ class TestOutputKeyMapping:
 
         assert pipeline.source_paths == [key], "still a key, never the URI"
 
-    def test_scan_mode_writes_nothing(self, s3):
+    def test_scan_writes_nothing_when_no_output_was_given(self, s3):
+        """The default, and what a scan-only run gets."""
         key = self.IN_PREFIX + "21/Visit_1/img.dcm"
         put(s3, key, dicom_bytes())
         pipeline = StubPipeline()
 
-        audit = cli._process_s3_loose(
-            BUCKET, key, pipeline, s3, self.OUT_PREFIX, "scan")
+        audit = cli._process_s3_loose(BUCKET, key, pipeline, s3, None, "scan")
 
         assert audit.file_path == f"s3://{BUCKET}/{key}"
         assert pipeline.calls, "the file was still processed"
         written = s3.list_objects_v2(Bucket=BUCKET, Prefix="deID/redacted/")
         assert written.get("KeyCount", 0) == 0
+
+    def test_scan_honours_an_output_prefix(self, s3):
+        """Changed in 7c -- defect #24. This test used to assert the reverse.
+
+        It was characterisation, recorded without a rationale, and it pinned
+        behaviour that contradicted the option's own help text: ``--output``
+        on ``scan`` offers "marked-up DICOM files (with PII boxes)".
+        ``mark_pii_mode`` drew those boxes into ``PixelData`` on every scanned
+        file and this layer discarded the result, so the feature had no
+        reachable output at all.
+
+        Scan still writes nothing by default, because ``--output`` is optional
+        on ``scan`` and required on ``redact``. That difference is the whole
+        of it; the mode is not consulted.
+        """
+        key = self.IN_PREFIX + "21/Visit_1/img.dcm"
+        put(s3, key, dicom_bytes())
+        pipeline = StubPipeline()
+
+        cli._process_s3_loose(
+            BUCKET, key, pipeline, s3, self.OUT_PREFIX, "scan",
+            input_prefix=self.IN_PREFIX,
+        )
+
+        written = [o["Key"] for o in s3.list_objects_v2(
+            Bucket=BUCKET, Prefix="deID/redacted/")["Contents"]]
+        assert written == ["deID/redacted/21/Visit_1/img.dcm"], (
+            "the tree below the input prefix is reproduced, as for redact"
+        )
 
     def test_no_input_prefix_nests_rather_than_flattening(self, s3):
         """With no prefix to strip, the whole key is the relative path.

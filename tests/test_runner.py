@@ -497,7 +497,23 @@ class TestTheZeroBContractThroughTheRunner:
             Bucket=BUCKET, Prefix="deID/out/")["Contents"]]
         assert written == ["deID/out/21/IMG00412123"]
 
-    def test_scan_mode_writes_nothing(self, recipe, s3):
+    def test_scan_writes_nothing_without_an_output(self, recipe, s3):
+        self._populate(s3)
+        cfg = _cfg(recipe, f"s3://{BUCKET}/{PREFIX}", None, mode="scan")
+        runner = DeidRunner(cfg, observer=NullObserver(), s3_client=s3)
+
+        runner.run()
+
+        assert s3.list_objects_v2(
+            Bucket=BUCKET, Prefix="deID/out/").get("KeyCount", 0) == 0
+
+    def test_scan_with_an_output_writes_the_marked_files(self, recipe, s3):
+        """Changed in 7c -- defect #24; see ``test_s3_discovery`` for why.
+
+        Whether a run writes is decided by whether it was given somewhere to
+        write, which is the only thing ``scan`` and ``redact`` differ on: the
+        option is optional on one and required on the other.
+        """
         self._populate(s3)
         cfg = _cfg(recipe, f"s3://{BUCKET}/{PREFIX}",
                    f"s3://{BUCKET}/deID/out/", mode="scan")
@@ -506,7 +522,7 @@ class TestTheZeroBContractThroughTheRunner:
         runner.run()
 
         assert s3.list_objects_v2(
-            Bucket=BUCKET, Prefix="deID/out/").get("KeyCount", 0) == 0
+            Bucket=BUCKET, Prefix="deID/out/").get("KeyCount", 0) > 0
 
 
 # ───────────────────────────────────────────────────────────────────────────
