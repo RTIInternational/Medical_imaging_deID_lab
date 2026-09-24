@@ -196,14 +196,37 @@ class RunConfig:
         if self.pixel_mode is PixelMode.OFF:
             self.enable_ocr = False
 
-        if self.pixel_scope is None:
-            self.pixel_scope = (
-                PixelScope.ALL_TEXT if self.detect_all_text else PixelScope.PII
-            )
-        else:
+        # ⚠️ `pixel_scope` is NOT derived from `detect_all_text`, and this is
+        # the one place 7d-i's first draft was wrong. They are different
+        # questions: the scope says what the action *covers*, the old flag
+        # says what the report *lists*. Today `redact --detect-all-text`
+        # obscures PII and logs everything, and folding the two would silently
+        # turn it into "obscure everything" -- over-redaction arriving through
+        # a flag whose meaning nobody changed. A test that pinned the old
+        # behaviour is what caught it.
+        #
+        # So the default is PII whatever the old flag says, and asking for
+        # all-text redaction is an explicit `pixel_scope`. Reporting then
+        # follows the wider of the two, because a run acting on all text
+        # obviously wants all of it listed -- the processor does that OR.
+        # ⚠️ The legacy flag is asymmetric, and that asymmetry is the mess
+        # this axis exists to retire. `detect_all_text` widened the action for
+        # MARK -- bug #12 was that scan drew PII-only regardless of it -- and
+        # never widened it for REDACT, where `redact_preclassified` tested
+        # `box.pii_type` inline with no parameter to pass. So the bridge has
+        # to be per-mode, or one of the two changes behaviour silently:
+        # folding it in everywhere turns `redact --detect-all-text` from
+        # "obscure PII, log everything" into "obscure everything", and folding
+        # it in nowhere stops `scan --detect-all-text` outlining all text.
+        #
+        # An explicit `pixel_scope` is symmetric and means exactly what it
+        # says. This branch is only for callers that have not moved yet.
+        if self.pixel_scope is not None:
             self.pixel_scope = PixelScope(self.pixel_scope)
-        # The pipeline still takes the boolean; the axis is the source.
-        self.detect_all_text = self.pixel_scope is PixelScope.ALL_TEXT
+        elif self.detect_all_text and self.pixel_mode is PixelMode.MARK:
+            self.pixel_scope = PixelScope.ALL_TEXT
+        else:
+            self.pixel_scope = PixelScope.PII
 
         self.header_mode = (
             HeaderMode.REDACT if self.header_mode is None
@@ -377,6 +400,31 @@ def _the_run_does_something(cfg: RunConfig):
         "de-identified in any way",
         remedy="Set header_mode or pixel_mode to 'redact', or to 'review' to "
                "report without changing anything.",
+    )]
+
+
+def _redacting_all_text_obscures_the_image(cfg: RunConfig):
+    """Row 19 (7d-ii). ``redact`` + ``all_text`` blanks every text region.
+
+    A wanted mode -- it is the right answer for a batch where OCR is trusted
+    more than the classifier -- and a destructive one, because measurements,
+    scale bars and orientation labels are text too. Nothing before 7d-ii could
+    express it, so nobody can have arrived here by habit; but the difference
+    between this and PII-scoped redaction is invisible in the report, which is
+    the shape of finding this project keeps hitting.
+    """
+    if cfg.pixel_mode is not PixelMode.REDACT:
+        return []
+    if cfg.pixel_scope is not PixelScope.ALL_TEXT:
+        return []
+    return [Finding(
+        "redacting-all-text", WARN,
+        "pixel_mode=redact with pixel_scope=all_text obscures EVERY text "
+        "region OCR finds, not only the PII -- including measurements, scale "
+        "bars and orientation labels",
+        remedy="Use pixel_scope=pii to obscure only classified regions, or "
+               "pixel_mode=mark to see what all_text would cover before "
+               "committing to it.",
     )]
 
 
@@ -701,4 +749,5 @@ _CHECKS = (
     _in_place_blinding_is_repeatable,               # 16 -- not in the table
     _the_run_does_something,                        # 17 -- 7d, newly possible
     _header_review_records_phi,                     # 18 -- 7d
+    _redacting_all_text_obscures_the_image,         # 19 -- 7d-ii
 )

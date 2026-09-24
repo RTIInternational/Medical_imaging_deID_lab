@@ -138,31 +138,52 @@ class TestTheAxesWinWhenGiven:
 
 
 class TestTheScopeAxis:
-    """``pixel_scope`` is ``detect_all_text`` promoted to a dimension."""
+    """``pixel_scope`` is what the action covers. The old flag is not.
 
-    @pytest.mark.parametrize("detect_all_text,expected", [
-        (False, PixelScope.PII),
-        (True,  PixelScope.ALL_TEXT),
-    ])
-    def test_it_is_derived_from_the_old_flag(self, tmp_path, detect_all_text,
-                                             expected):
-        cfg = config(tmp_path, detect_all_text=detect_all_text)
-        assert cfg.pixel_scope is expected
+    ⚠️ ``detect_all_text`` is **asymmetric**, and retiring that asymmetry is
+    why this axis exists. It widened the action for marking -- bug #12 was
+    that scan drew PII-only regardless of it -- and never widened it for
+    redaction, where ``redact_preclassified`` tested ``box.pii_type`` inline
+    with no parameter to pass. So the legacy bridge is per-mode. An explicit
+    ``pixel_scope`` is symmetric and means exactly what it says.
+    """
 
-    @pytest.mark.parametrize("scope,expected", [
-        ("pii", False), ("all_text", True),
-    ])
-    def test_the_old_flag_is_written_back_from_it(self, tmp_path, scope,
-                                                  expected):
-        """The pipeline still takes the boolean; the axis is the source."""
-        cfg = config(tmp_path, pixel_scope=scope)
-        assert cfg.detect_all_text is expected
-        assert cfg.to_pipeline_kwargs()["detect_all_text"] is expected
+    def test_the_default_is_pii(self, tmp_path):
+        assert config(tmp_path).pixel_scope is PixelScope.PII
+
+    def test_the_old_flag_widens_marking(self, tmp_path):
+        """Preserves bug #12's fix."""
+        cfg = config(tmp_path, mode="scan", detect_all_text=True)
+        assert cfg.pixel_scope is PixelScope.ALL_TEXT
+
+    def test_the_old_flag_does_not_widen_redaction(self, tmp_path):
+        """``redact --detect-all-text`` obscures PII and logs everything.
+
+        Folding the flag into the scope would have turned that into "obscure
+        everything" -- over-redaction arriving through a flag whose meaning
+        nobody changed. An existing test pinning the old behaviour is what
+        caught it.
+        """
+        cfg = config(tmp_path, mode="redact", detect_all_text=True)
+        assert cfg.pixel_scope is PixelScope.PII
+        assert cfg.detect_all_text is True, "still logged, just not obscured"
+
+    @pytest.mark.parametrize("mode", ["scan", "redact"])
+    def test_an_explicit_scope_is_symmetric(self, tmp_path, mode):
+        for scope in ("pii", "all_text"):
+            cfg = config(tmp_path, mode=mode, pixel_scope=scope)
+            assert cfg.pixel_scope.value == scope
 
     def test_the_axis_wins_over_the_old_flag(self, tmp_path):
-        cfg = config(tmp_path, detect_all_text=True, pixel_scope="pii")
+        cfg = config(tmp_path, mode="scan", detect_all_text=True,
+                     pixel_scope="pii")
         assert cfg.pixel_scope is PixelScope.PII
-        assert cfg.detect_all_text is False
+
+    def test_an_all_text_scope_implies_all_text_reporting(self, tmp_path):
+        """A run obscuring every region wants every region listed."""
+        processor = build_processor(enable_ocr=False, pixel_mode="redact",
+                                    pixel_scope="all_text")
+        assert processor.detect_all_text is True
 
     @pytest.mark.parametrize("bad", ["", "all", "ALL_TEXT ", "everything"])
     def test_an_unknown_scope_is_refused(self, tmp_path, bad):
@@ -202,43 +223,218 @@ class TestTheSevenPixelBehaviours:
         assert cfg.enable_ocr is False
 
 
-class TestSevenDOneIsSurfaceOnly:
-    """⚠️ What 7d-i deliberately does **not** do yet.
+class TestReviewTouchesNoPixels:
+    """Behaviours 2 and 3, which did not exist before 7d-ii.
 
-    These pin the interim state so 7d-ii's change is visible as a test edit
-    rather than a silent behaviour shift. Each one is expected to be rewritten
-    in 7d-ii; none of them should be deleted quietly.
+    Every branch used to end in ``dcm.PixelData = ...``, so "report without
+    changing anything" had nowhere to live. It now has exactly one place --
+    :meth:`DICOMProcessor._commit_pixels` -- which ``review`` refuses.
     """
 
-    def test_review_still_marks(self, tmp_path):
-        """``review`` carries the vocabulary but runs the marking path.
+    def _run(self, pixel_mode, **kw):
+        from conftest import StubOCR, StubPII
 
-        7d-ii makes the action a no-op so pixels are untouched. Until then a
-        review run outlines, exactly as scan always did.
+        ds = make_dataset(rows=32, cols=64)
+        processor = build_processor(ocr=StubOCR(), pii=StubPII(),
+                                    pixel_mode=pixel_mode, **kw)
+        before = ds.pixel_array.copy()
+        audit, payload = processor.process_bytes(dataset_bytes(ds), "u.dcm")
+        return audit, payload, before
+
+    def _read(self, payload):
+        import io
+
+        import pydicom
+        return pydicom.dcmread(io.BytesIO(payload), force=True)
+
+    def test_review_leaves_the_pixels_byte_identical(self):
+        import numpy as np
+
+        _audit, payload, before = self._run("review")
+        assert np.array_equal(self._read(payload).pixel_array, before)
+
+    def test_mark_does_not(self):
+        """The contrast that makes the test above mean something."""
+        import numpy as np
+
+        _audit, payload, before = self._run("mark")
+        assert not np.array_equal(self._read(payload).pixel_array, before)
+
+    def test_review_still_reports_what_it_found(self):
+        """Untouched pixels, not an untouched audit -- that is the point."""
+        audit, _payload, _before = self._run("review")
+        assert audit.detected_pii, "a review that reports nothing is not one"
+
+    def test_review_reports_the_same_findings_as_mark(self):
+        """Only the pixels differ between the two."""
+        review, _p, _b = self._run("review")
+        mark, _p2, _b2 = self._run("mark")
+        assert [d.get("text") for d in review.detected_pii] ==                [d.get("text") for d in mark.detected_pii]
+
+    def test_review_reports_it_did_not_modify_the_file(self):
+        """Not cosmetic: ``pixel_modified`` is what decides decompression.
+
+        A review that claimed to have changed pixels would send a compressed
+        file through ``decompress_if_needed`` and inflate it ~12x for nothing
+        -- defect #23 by a different route.
         """
-        processor = build_processor(enable_ocr=False, pixel_mode="review")
-        assert processor.mark_pii_mode is True, "still the marking path"
-        assert processor.pixel_mode is PixelMode.REVIEW, "but it knows better"
+        import io
 
-    def test_mark_is_the_same_path(self, tmp_path):
-        processor = build_processor(enable_ocr=False, pixel_mode="mark")
-        assert processor.mark_pii_mode is True
+        import pydicom
+        from conftest import StubOCR, StubPII
+        from deid_lab.types import FileAuditLog
 
-    def test_redact_is_not(self, tmp_path):
-        processor = build_processor(enable_ocr=False, pixel_mode="redact")
-        assert processor.mark_pii_mode is False
+        ds = make_dataset(rows=32, cols=64)
+        dcm = pydicom.dcmread(io.BytesIO(dataset_bytes(ds)), force=True)
+        audit = FileAuditLog(file_path="u.dcm", file_type="dicom",
+                             input_hash="")
+        processor = build_processor(ocr=StubOCR(), pii=StubPII(),
+                                    pixel_mode="review")
 
-    def test_scope_does_not_widen_redaction_yet(self, tmp_path):
-        """``redact`` + ``all_text`` still obscures PII only.
+        modified = processor._apply_pixel_redaction(dcm, audit, "u.dcm")
 
-        The scope reaches marking and the report, which is all
-        ``detect_all_text`` ever did. 7d-ii wires it into the redactor, which
-        is what makes behaviour 6 real.
+        assert modified is False
+        assert processor._needs_uncompressed(dcm, modified) is False
+
+    def test_review_claims_no_redacted_regions(self):
+        """A review must not report regions it did not redact.
+
+        Caught by a mutation that routed ``review`` into the redaction
+        branches. The pixels still came out unchanged, because
+        ``_commit_pixels`` refuses the write -- but the audit filled up with
+        ``pixel_regions_redacted`` for redactions that never happened, which
+        is the worse half of the bug: a report claiming more protection than
+        the file has.
         """
-        processor = build_processor(enable_ocr=False, pixel_mode="redact",
-                                    pixel_scope="all_text")
-        assert processor.pixel_scope is PixelScope.ALL_TEXT
-        assert processor.detect_all_text is True, "reporting only, for now"
+        audit, _payload, _before = self._run("review")
+        assert audit.pixel_regions_redacted == []
+
+    def test_review_does_not_draw_and_discard(self):
+        """The marking call is skipped, not made and thrown away.
+
+        Output-equivalent either way, so this asserts the call. Worth it:
+        ``draw_boxes_on_pii`` copies the frame and renders a label per box,
+        on every frame of every file, for a result ``_commit_pixels`` then
+        refuses.
+        """
+        from deid_lab.redaction.ocr_pii import PixelRedactor
+
+        calls = []
+        original = PixelRedactor.draw_boxes_on_pii
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs.get("scope"))
+            return original(*args, **kwargs)
+
+        PixelRedactor.draw_boxes_on_pii = staticmethod(spy)
+        try:
+            self._run("review")
+            assert calls == [], "review drew boxes it was going to discard"
+            self._run("mark")
+            assert calls, "and mark must still draw them"
+        finally:
+            PixelRedactor.draw_boxes_on_pii = staticmethod(original)
+
+    def test_all_text_review_reports_more_than_pii_review(self):
+        """Behaviour 2 against behaviour 3."""
+        pii, _p, _b = self._run("review", pixel_scope="pii")
+        allt, _p2, _b2 = self._run("review", pixel_scope="all_text")
+        assert len(allt.detected_text) >= len(pii.detected_text)
+
+
+class TestRedactAllText:
+    """Behaviour 6, which had no parameter to ask for it.
+
+    ``redact_preclassified`` tested ``box.pii_type`` inline, so the scope was
+    welded into the redactor and there was nothing to pass.
+    """
+
+    def _redact(self, scope):
+        import numpy as np
+
+        from deid_lab.redaction.ocr_pii import PixelRedactor, TextBox
+
+        image = np.full((32, 64), 200, dtype=np.uint8)
+        boxes = [
+            TextBox(x=0, y=0, width=10, height=8, text="JANE", pii_type="name"),
+            TextBox(x=20, y=0, width=10, height=8, text="2.4cm", pii_type=None),
+        ]
+        regions = PixelRedactor.redact_preclassified(
+            image, boxes, fill_value=0, scope=scope)
+        return image, regions
+
+    def test_pii_scope_leaves_the_measurement(self):
+        import numpy as np
+
+        image, regions = self._redact(PixelScope.PII)
+        assert len(regions) == 1
+        assert np.all(image[0:8, 0:10] == 0), "the name went"
+        assert np.all(image[0:8, 20:30] == 200), "the measurement stayed"
+
+    def test_all_text_scope_takes_both(self):
+        import numpy as np
+
+        image, regions = self._redact(PixelScope.ALL_TEXT)
+        assert len(regions) == 2
+        assert np.all(image[0:8, 0:10] == 0)
+        assert np.all(image[0:8, 20:30] == 0), "the measurement went too"
+
+    def test_the_default_is_still_pii(self):
+        """An un-updated caller keeps the narrower selection."""
+        image, regions = self._redact(None)
+        assert len(regions) == 1
+
+    def test_preflight_warns_about_it(self, tmp_path):
+        """Destructive and invisible in the report, so it is said up front."""
+        report = config(tmp_path, pixel_mode="redact",
+                        pixel_scope="all_text").validate()
+        finding = next(f for f in report.findings
+                       if f.check == "redacting-all-text")
+        assert "not only the PII" in finding.message
+        assert "measurements" in finding.message
+
+    @pytest.mark.parametrize("mode,scope", [
+        ("redact", "pii"), ("mark", "all_text"), ("review", "all_text"),
+    ])
+    def test_nothing_else_warns(self, tmp_path, mode, scope):
+        report = config(tmp_path, pixel_mode=mode, pixel_scope=scope).validate()
+        assert not [f for f in report.findings if f.check == "redacting-all-text"]
+
+
+class TestSelectBoxesIsTheOnePlace:
+    """One answer to "which boxes", for all three actions."""
+
+    def _boxes(self):
+        from deid_lab.redaction.ocr_pii import TextBox
+        return [
+            TextBox(x=0, y=0, width=4, height=4, text="a", pii_type="name"),
+            TextBox(x=8, y=0, width=4, height=4, text="b", pii_type=None),
+            TextBox(x=16, y=0, width=4, height=4, text="c", pii_type="date"),
+        ]
+
+    def test_pii_selects_the_classified(self):
+        from deid_lab.redaction.ocr_pii import PixelRedactor
+
+        picked = PixelRedactor.select_boxes(self._boxes(), PixelScope.PII)
+        assert [b.text for b in picked] == ["a", "c"]
+
+    def test_all_text_selects_everything(self):
+        from deid_lab.redaction.ocr_pii import PixelRedactor
+
+        picked = PixelRedactor.select_boxes(self._boxes(), PixelScope.ALL_TEXT)
+        assert [b.text for b in picked] == ["a", "b", "c"]
+
+    def test_none_means_pii(self):
+        from deid_lab.redaction.ocr_pii import PixelRedactor
+
+        assert len(PixelRedactor.select_boxes(self._boxes(), None)) == 2
+
+    def test_it_does_not_mutate_the_input(self):
+        from deid_lab.redaction.ocr_pii import PixelRedactor
+
+        boxes = self._boxes()
+        PixelRedactor.select_boxes(boxes, PixelScope.ALL_TEXT).clear()
+        assert len(boxes) == 3
 
 
 class TestTagBoxesDrawOnlyUnderRedact:

@@ -196,19 +196,26 @@ class DICOMProcessor:
         if pixel_mode is None:
             pixel_mode = PixelMode.MARK if mark_pii_mode else PixelMode.REDACT
         self.pixel_mode = PixelMode(pixel_mode)
-        if pixel_scope is None:
-            pixel_scope = (
-                PixelScope.ALL_TEXT if detect_all_text else PixelScope.PII
-            )
-        self.pixel_scope = PixelScope(pixel_scope)
+        if pixel_scope is not None:
+            self.pixel_scope = PixelScope(pixel_scope)
+        elif detect_all_text and self.pixel_mode is PixelMode.MARK:
+            # See RunConfig._resolve_axes for why this is per-mode.
+            self.pixel_scope = PixelScope.ALL_TEXT
+        else:
+            self.pixel_scope = PixelScope.PII
 
         # ⚠️ 7d-i only: REVIEW is carried but still acts as MARK, and the
         # scope still reaches only marking and the report -- exactly what
         # ``detect_all_text`` did. 7d-ii makes the action a no-op for REVIEW
         # and teaches redaction the scope. Pinned by test so the change shows.
-        self.mark_pii_mode = self.pixel_mode in (PixelMode.MARK,
-                                                 PixelMode.REVIEW)
-        self.detect_all_text = self.pixel_scope is PixelScope.ALL_TEXT
+        self.mark_pii_mode = self.pixel_mode is PixelMode.MARK
+        # Reporting follows the wider of the two. `detect_all_text` lists
+        # every OCR box without widening what is acted on -- which is what it
+        # has always meant -- and an ALL_TEXT scope implies it, because a run
+        # obscuring every text region wants every region listed.
+        self.detect_all_text = (
+            detect_all_text or self.pixel_scope is PixelScope.ALL_TEXT
+        )
         self.enable_ocr = enable_ocr and self.pixel_mode is not PixelMode.OFF
         self.ocr_all_frames = ocr_all_frames
         self.smart_frame_sampling = smart_frame_sampling
@@ -833,6 +840,29 @@ class DICOMProcessor:
 
         return True
 
+    def _commit_pixels(self, dcm: Dataset, array, *, changed: bool) -> bool:
+        """Write *array* back to the dataset -- unless this run only reports.
+
+        7d-ii. The one place a modified frame becomes a modified file, so
+        ``review`` has a single thing to refuse rather than four branch tails
+        to remember. Every branch used to end in ``dcm.PixelData = ...``,
+        which is why "report without touching the pixels" had nowhere to live.
+
+        Returns True when the dataset was modified, which is what the caller
+        passes on as ``pixel_modified`` -- and therefore what decides whether
+        the file gets decompressed (defect #23).
+        """
+        if not changed:
+            return False
+        if self.pixel_mode is PixelMode.REVIEW:
+            logger.info(
+                "pixel_mode=review: regions were found and recorded; the "
+                "pixel data is left unchanged"
+            )
+            return False
+        dcm.PixelData = array.tobytes()
+        return True
+
     def _apply_tag_based_boxes(self, dcm: Dataset, audit: FileAuditLog) -> bool:
         """Draw custom bounding boxes on the image based on DICOM header tags.
 
@@ -1088,17 +1118,23 @@ class DICOMProcessor:
                 # hits the pre-classified fast path for every box.
                 PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
 
-                marked_frame, detected_pii = PixelRedactor.draw_boxes_on_pii(
-                    frame,
-                    text_boxes,
-                    self.pii_detector,
-                    detect_all_text=self.detect_all_text,
-                    fill_context=image_fill_context(dcm, frame),
-                )
-                if fi is not None:
-                    final_array[fi] = marked_frame
+                if self.pixel_mode is PixelMode.REVIEW:
+                    # Report, do not draw. Selecting here rather than letting
+                    # draw_boxes_on_pii do it keeps one answer to "which
+                    # boxes" across all three actions.
+                    detected_pii = [b for b in text_boxes if b.pii_type]
                 else:
-                    final_array = marked_frame
+                    marked_frame, detected_pii = PixelRedactor.draw_boxes_on_pii(
+                        frame,
+                        text_boxes,
+                        self.pii_detector,
+                        scope=self.pixel_scope,
+                        fill_context=image_fill_context(dcm, frame),
+                    )
+                    if fi is not None:
+                        final_array[fi] = marked_frame
+                    else:
+                        final_array = marked_frame
 
                 log.add_detections(
                     text_boxes, frame_idx, pii_boxes=detected_pii
@@ -1117,11 +1153,8 @@ class DICOMProcessor:
             # it claims no redacted regions.
             log.write_to(audit, include_regions=False)
 
-            if not log.found_anything:
-                return False
-
-            dcm.PixelData = final_array.tobytes()
-            return True
+            return self._commit_pixels(
+                dcm, final_array, changed=log.found_anything)
 
         except Exception as e:
             logger.warning(f"Error during PII marking: {e}")
@@ -1161,7 +1194,8 @@ class DICOMProcessor:
             # Classify once, then redact in-place (no copy)
             PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
             redacted_boxes = PixelRedactor.redact_preclassified(
-                frame, text_boxes, fill_value=fill_value
+                frame, text_boxes, fill_value=fill_value,
+                scope=self.pixel_scope,
             )
             # frame is a view into final_array[fi], modified in-place
 
@@ -1170,11 +1204,7 @@ class DICOMProcessor:
 
         log.write_to(audit)
 
-        if not log.regions:
-            return False
-
-        dcm.PixelData = final_array.tobytes()
-        return True
+        return self._commit_pixels(dcm, final_array, changed=bool(log.regions))
 
     def _redact_by_segment(
         self,
@@ -1225,7 +1255,7 @@ class DICOMProcessor:
             for fi in frame_range:
                 redacted_boxes = PixelRedactor.redact_preclassified(
                     final_array[fi], text_boxes,
-                    fill_value=fill_value
+                    fill_value=fill_value, scope=self.pixel_scope,
                 )
                 log.add_regions(redacted_boxes, fi)
 
@@ -1236,11 +1266,7 @@ class DICOMProcessor:
 
         log.write_to(audit)
 
-        if not log.regions:
-            return False
-
-        dcm.PixelData = final_array.tobytes()
-        return True
+        return self._commit_pixels(dcm, final_array, changed=bool(log.regions))
 
     def _redact_from_frame_zero(
         self,
@@ -1273,7 +1299,8 @@ class DICOMProcessor:
         # Classify once, then redact in-place
         PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
         redacted_boxes = PixelRedactor.redact_preclassified(
-            ocr_array, text_boxes, fill_value=fill_value
+            ocr_array, text_boxes, fill_value=fill_value,
+            scope=self.pixel_scope,
         )
 
         if debug_ocr:
@@ -1297,7 +1324,7 @@ class DICOMProcessor:
             # stack.array is already owned (from dcm.pixel_array)
             for fi in range(1, stack.n_frames):
                 PixelRedactor.redact_preclassified(
-                    stack.array[fi], text_boxes,
+                    stack.array[fi], text_boxes, scope=self.pixel_scope,
                     fill_value=fill_value
                 )
             final_array = stack.array
@@ -1313,8 +1340,8 @@ class DICOMProcessor:
         log.add_detections(text_boxes, 0)
         log.write_to(audit)
 
-        dcm.PixelData = final_array.tobytes()
-        return True
+        return self._commit_pixels(dcm, final_array,
+                                   changed=bool(redacted_boxes))
 
 
     def _apply_pixel_redaction(
@@ -1353,7 +1380,10 @@ class DICOMProcessor:
                 return False
             stack = frames.FrameStack.of(original_array)
 
-            if self.mark_pii_mode:
+            # REVIEW shares this branch: it OCRs every selected frame
+            # and records, which is what a review is. What it does not
+            # do is draw -- see _commit_pixels and the guard below.
+            if self.pixel_mode in (PixelMode.REVIEW, PixelMode.MARK):
                 return self._scan_and_mark(
                     dcm, audit, stack, input_path, patient_tokens, debug_ocr
                 )

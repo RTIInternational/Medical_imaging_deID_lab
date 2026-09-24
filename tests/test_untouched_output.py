@@ -201,6 +201,34 @@ class TestModifiedPixelsStillGetDecompressed:
 
         assert bytes(read_back(payload).PixelData) == before
 
+    def test_a_redaction_run_that_finds_nothing_leaves_the_file_alone(self):
+        """#23's fourth route: OCR ran, found no PII, wrote nothing.
+
+        ``_commit_pixels`` must refuse an unchanged array. Without that guard
+        the branch reports ``pixel_modified=True``, the file is decompressed
+        for a change that did not happen, and a clean compressed study comes
+        out ~12x larger. Caught by a mutation, not by the corpus -- every
+        corpus differential runs with OCR off.
+        """
+        from conftest import StubOCR, StubPII, TextBox
+        from conftest import build_processor as bp
+
+        ds, _arr = _compressed()
+        before = bytes(ds.PixelData)
+
+        # Boxes OCR *found* but the classifier cleared. A stub returning no
+        # boxes at all returns earlier, before the guard this is about -- the
+        # first version of this test did that and the mutation survived it.
+        clean = [TextBox(x=0, y=0, width=6, height=4, text="HR 72")]
+        processor = bp(ocr=StubOCR(boxes=clean), pii=StubPII(),
+                       pixel_mode="redact")
+        audit, payload = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        out = read_back(payload)
+        assert bytes(out.PixelData) == before
+        assert out.file_meta.TransferSyntaxUID == RLELossless
+        assert audit.pixel_regions_redacted == []
+
     def test_requesting_compression_still_transcodes_an_untouched_file(self):
         """Nothing modified the pixels, but the caller asked for a re-encode."""
         ds = make_dataset(rows=16, cols=16)

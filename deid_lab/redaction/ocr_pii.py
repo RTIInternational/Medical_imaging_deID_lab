@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 
 from deid_lab.redaction.fill import resolve_for
-from deid_lab.types import FillColor
+from deid_lab.types import FillColor, PixelScope
 from deid_lab.utils.date_text import MONTH_NAME_DATE_RE
 import numpy as np
 
@@ -844,6 +844,7 @@ class PixelRedactor:
         thickness: int = 2,
         detect_all_text: bool = False,
         fill_context: Optional[dict] = None,
+        scope: Optional[PixelScope] = None,
     ) -> Tuple[np.ndarray, List[TextBox]]:
         """Outline detected text instead of redacting it.
 
@@ -890,6 +891,12 @@ class PixelRedactor:
 
         detected_pii: List[TextBox] = []
 
+        # 7d-ii: `scope` is the newer spelling and wins when given. The two
+        # say the same thing -- ALL_TEXT is detect_all_text=True -- so this is
+        # a rename, and `detect_all_text` stays for callers that predate it.
+        if scope is not None:
+            detect_all_text = PixelScope(scope) is PixelScope.ALL_TEXT
+
         for box in text_boxes:
             pii_type = box.pii_type or PixelRedactor.detect_box_pii(box, pii_detector)
             if pii_type:
@@ -927,6 +934,31 @@ class PixelRedactor:
         return marked_image, detected_pii
 
     @staticmethod
+    def select_boxes(
+        text_boxes: List[TextBox],
+        scope: Optional[PixelScope] = None,
+    ) -> List[TextBox]:
+        """Which boxes the pixel action applies to. Phase 7d-ii.
+
+        The one place that question is answered. It used to be answered in
+        three, differently: ``draw_boxes_on_pii`` took a ``detect_all_text``
+        argument, ``DetectionLog`` took another, and **redaction had none at
+        all** -- :meth:`redact_preclassified` simply tested ``box.pii_type``
+        inline, which is the whole reason "redact all text" did not exist as
+        a behaviour. There was no parameter to pass.
+
+        ``scope=None`` means :attr:`PixelScope.PII`, so a caller that has not
+        been updated keeps the old, narrower selection.
+
+        Boxes must already be classified -- see :meth:`classify_boxes`. An
+        unclassified box has ``pii_type is None`` and is therefore invisible
+        to ``PII`` scope, which is correct only if classification has run.
+        """
+        if scope is not None and PixelScope(scope) is PixelScope.ALL_TEXT:
+            return list(text_boxes)
+        return [box for box in text_boxes if box.pii_type]
+
+    @staticmethod
     def classify_boxes(
         text_boxes: List[TextBox],
         pii_detector: PIIDetector,
@@ -946,6 +978,7 @@ class PixelRedactor:
         image: np.ndarray,
         text_boxes: List[TextBox],
         fill_value: int = 0,
+        scope: Optional[PixelScope] = None,
     ) -> List[Tuple[int, int, int, int]]:
         """Redact boxes whose pii_type is already set.  Modifies *image* in-place.
 
@@ -964,18 +997,22 @@ class PixelRedactor:
         """
         redacted_boxes: List[Tuple[int, int, int, int]] = []
 
-        for box in text_boxes:
-            if box.pii_type:
-                x1 = max(0, box.x)
-                y1 = max(0, box.y)
-                x2 = min(image.shape[1], box.x + box.width)
-                y2 = min(image.shape[0], box.y + box.height)
+        # 7d-ii: the selection is a parameter. It used to be `if box.pii_type`
+        # written here, which is why redacting all text was not a behaviour
+        # the pipeline could be asked for -- there was nothing to ask.
+        for box in PixelRedactor.select_boxes(text_boxes, scope):
+            x1 = max(0, box.x)
+            y1 = max(0, box.y)
+            x2 = min(image.shape[1], box.x + box.width)
+            y2 = min(image.shape[0], box.y + box.height)
+            if x2 <= x1 or y2 <= y1:
+                continue
 
-                if len(image.shape) == 3:
-                    image[y1:y2, x1:x2, :] = fill_value
-                else:
-                    image[y1:y2, x1:x2] = fill_value
+            if len(image.shape) == 3:
+                image[y1:y2, x1:x2, :] = fill_value
+            else:
+                image[y1:y2, x1:x2] = fill_value
 
-                redacted_boxes.append((box.x, box.y, box.width, box.height))
+            redacted_boxes.append((box.x, box.y, box.width, box.height))
 
         return redacted_boxes
