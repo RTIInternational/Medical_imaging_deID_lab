@@ -1,0 +1,64 @@
+"""Batch triage: look at an unseen set of files before deciding how to redact it.
+
+Phase 6a. This package answers "what am I looking at, and would OCR catch it"
+for a batch nobody has inspected yet. It is the instrument for a decision the
+operator makes per layout: OCR and NLP, a pre-defined bounding box, or both.
+
+Three pieces, deliberately separate because they fail differently:
+
+- :mod:`~deid_lab.triage.grouping` turns a pile of paths into a handful of
+  layouts, from cheap header reads.
+- :mod:`~deid_lab.triage.render` draws what OCR read onto a viewable image,
+  labelled with what the classifier made of it.
+- :mod:`~deid_lab.triage.candidates` turns boxes on a picture into a
+  bounding-box rule that :func:`deid_lab.redaction.tag_based_boxes.load_rules_from_json`
+  can load.
+
+⚠️ **Nothing here can tell you PHI is gone.** Text the OCR never read is
+indistinguishable, to this code, from text that is not there -- which is
+exactly how a redaction run reports success while leaving a date of birth on
+the image. Every report keeps "read it" separate from "never read it", and the
+second category is the one for the eye. A tool that merges them is worse than
+no tool, because it looks like assurance.
+
+⚠️ **Read-only.** Nothing in this package writes a DICOM file, which is what
+keeps it outside the redaction contract: it can change without a
+byte-identical differential.
+"""
+from deid_lab.triage.candidates import (
+    BoxCandidate,
+    cluster_boxes,
+    rule_for_group,
+    write_rules_json,
+)
+from deid_lab.triage.grouping import (
+    DEFAULT_KEY_TAGS,
+    DEFAULT_REPORT_TAGS,
+    LayoutGroup,
+    LayoutKey,
+    group_by_layout,
+    read_layout_fields,
+)
+from deid_lab.triage.render import (
+    BoxAnnotation,
+    annotate_frame,
+    frame_for_display,
+    save_png,
+)
+
+__all__ = [
+    "BoxAnnotation",
+    "BoxCandidate",
+    "DEFAULT_KEY_TAGS",
+    "DEFAULT_REPORT_TAGS",
+    "LayoutGroup",
+    "LayoutKey",
+    "annotate_frame",
+    "cluster_boxes",
+    "frame_for_display",
+    "group_by_layout",
+    "read_layout_fields",
+    "rule_for_group",
+    "save_png",
+    "write_rules_json",
+]
