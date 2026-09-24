@@ -17,7 +17,8 @@ from pathlib import Path
 import pydicom
 
 from deid_lab.recipe.parser import RecipeParser
-from deid_lab.types import FillColor, HeaderMode, JobMetadata, FileAuditLog
+from deid_lab.types import (FillColor, HeaderMode, PixelMode, PixelScope,
+                            JobMetadata, FileAuditLog)
 from deid_lab.ids import (
     load_lookup_table,
     require_usable_table,
@@ -85,6 +86,8 @@ class BatchPipeline:
         use_builtin_patterns: bool = True,
         fill_color: FillColor = FillColor.WHITE,
         header_mode: HeaderMode = HeaderMode.REDACT,
+        pixel_mode: PixelMode = PixelMode.REDACT,
+        pixel_scope: PixelScope = PixelScope.PII,
     ):
         """
         Initialize batch pipeline.
@@ -196,6 +199,8 @@ class BatchPipeline:
             use_builtin_patterns=use_builtin_patterns,
             fill_color=fill_color,
             header_mode=header_mode,
+            pixel_mode=pixel_mode,
+            pixel_scope=pixel_scope,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         

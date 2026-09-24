@@ -20,7 +20,7 @@ import pytest
 
 from conftest import build_processor, dataset_bytes, make_dataset, recipe_with
 from deid_lab.runner.config import PIPELINE_FIELDS, RunConfig
-from deid_lab.types import HeaderMode, PixelMode
+from deid_lab.types import HeaderMode, PixelMode, PixelScope
 
 
 def config(tmp_path, **kw):
@@ -43,12 +43,20 @@ class TestTheLegacySpellingsMapExactly:
 
     @pytest.mark.parametrize("mode,enable_ocr,expected", [
         ("redact", True,  PixelMode.REDACT),
-        ("redact", False, PixelMode.OFF),
-        ("scan",   True,  PixelMode.REVIEW),
-        ("scan",   False, PixelMode.OFF),
+        ("redact", False, PixelMode.REDACT),   # box-only redaction
+        ("scan",   True,  PixelMode.MARK),
+        ("scan",   False, PixelMode.MARK),
     ])
-    def test_the_pixel_axis_is_derived(self, tmp_path, mode, enable_ocr,
-                                       expected):
+    def test_the_pixel_axis_is_derived_from_mode_alone(self, tmp_path, mode,
+                                                       enable_ocr, expected):
+        """``enable_ocr`` deliberately does not participate.
+
+        It says which *detector* runs, not what the run is *for*. The first
+        version of this derivation read ``enable_ocr=False`` as ``OFF``, which
+        made ``enable_ocr=False`` plus bounding-box rules -- the box-only
+        redaction path, the fallback for burned-in text OCR cannot reach --
+        draw nothing at all. Twenty-one tests caught it.
+        """
         cfg = config(tmp_path, mode=mode, enable_ocr=enable_ocr)
         assert cfg.pixel_mode is expected
 
@@ -57,13 +65,21 @@ class TestTheLegacySpellingsMapExactly:
     ])
     def test_mark_pii_mode_is_unchanged_for_every_one(self, tmp_path, mode,
                                                       enable_ocr):
-        """``mark_pii_mode`` used to read ``mode``; it now reads the axis.
+        """``mark_pii_mode`` used to be ``mode == "scan"``, full stop.
 
-        For a caller that passes no axis the two must agree, or a scan run
-        starts obscuring what it used to outline.
+        Note that ``enable_ocr`` never entered into it, which is the other
+        thing the first derivation got wrong: it made ``scan`` with OCR off
+        report ``mark_pii_mode=False`` where it had always been ``True``.
         """
         cfg = config(tmp_path, mode=mode, enable_ocr=enable_ocr)
-        assert cfg.mark_pii_mode == (mode == "scan" and enable_ocr)
+        assert cfg.mark_pii_mode == (mode == "scan")
+
+    @pytest.mark.parametrize("mode", ["scan", "redact"])
+    def test_ocr_stays_off_when_it_was_asked_to_be(self, tmp_path, mode):
+        """The axis must not switch a detector back on."""
+        cfg = config(tmp_path, mode=mode, enable_ocr=False)
+        assert cfg.enable_ocr is False
+        assert cfg.to_pipeline_kwargs()["enable_ocr"] is False
 
     @pytest.mark.parametrize("mode", ["scan", "redact"])
     def test_the_header_axis_defaults_to_redact(self, tmp_path, mode):
@@ -86,11 +102,16 @@ class TestTheAxesWinWhenGiven:
         cfg = config(tmp_path, mode="scan", pixel_mode=axis)
         assert cfg.pixel_mode is axis
 
-    def test_enable_ocr_is_rewritten_to_agree(self, tmp_path):
-        """One answer reaches the pipeline, never two that disagree."""
+    def test_off_is_the_one_axis_value_that_constrains_the_detector(self,
+                                                                    tmp_path):
+        """No pixel work at all means no OCR either -- and only that case."""
         assert config(tmp_path, pixel_mode="off").enable_ocr is False
-        assert config(tmp_path, pixel_mode="review").enable_ocr is True
-        assert config(tmp_path, pixel_mode="redact").enable_ocr is True
+        assert config(tmp_path, pixel_mode="off", enable_ocr=True).enable_ocr is False
+
+    @pytest.mark.parametrize("axis", ["review", "redact"])
+    def test_the_other_two_leave_the_detector_alone(self, tmp_path, axis):
+        assert config(tmp_path, pixel_mode=axis, enable_ocr=True).enable_ocr is True
+        assert config(tmp_path, pixel_mode=axis, enable_ocr=False).enable_ocr is False
 
     def test_a_string_is_accepted(self, tmp_path):
         """A notebook writes ``pixel_mode="review"``, not an enum import."""
@@ -103,17 +124,234 @@ class TestTheAxesWinWhenGiven:
         with pytest.raises(ValueError):
             config(tmp_path, pixel_mode=bad)
 
-    def test_a_contradiction_warns_rather_than_resolving_quietly(self, tmp_path):
-        with pytest.warns(DeprecationWarning, match="pixel_mode wins"):
-            cfg = config(tmp_path, enable_ocr=False, pixel_mode="redact")
-        assert cfg.pixel_mode is PixelMode.REDACT
-        assert cfg.enable_ocr is True
+    def test_an_axis_with_ocr_off_is_not_a_contradiction(self, tmp_path):
+        """It is the box-only redaction path, and it must not warn.
 
-    def test_agreement_does_not_warn(self, tmp_path):
+        An earlier version treated this as a conflict and warned, because it
+        thought ``enable_ocr`` expressed the axis. It expresses the detector.
+        """
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            config(tmp_path, enable_ocr=False, pixel_mode="off")
-            config(tmp_path, mode="scan", pixel_mode="review")
+            cfg = config(tmp_path, enable_ocr=False, pixel_mode="redact")
+        assert cfg.pixel_mode is PixelMode.REDACT
+        assert cfg.enable_ocr is False
+
+
+class TestTheScopeAxis:
+    """``pixel_scope`` is ``detect_all_text`` promoted to a dimension."""
+
+    @pytest.mark.parametrize("detect_all_text,expected", [
+        (False, PixelScope.PII),
+        (True,  PixelScope.ALL_TEXT),
+    ])
+    def test_it_is_derived_from_the_old_flag(self, tmp_path, detect_all_text,
+                                             expected):
+        cfg = config(tmp_path, detect_all_text=detect_all_text)
+        assert cfg.pixel_scope is expected
+
+    @pytest.mark.parametrize("scope,expected", [
+        ("pii", False), ("all_text", True),
+    ])
+    def test_the_old_flag_is_written_back_from_it(self, tmp_path, scope,
+                                                  expected):
+        """The pipeline still takes the boolean; the axis is the source."""
+        cfg = config(tmp_path, pixel_scope=scope)
+        assert cfg.detect_all_text is expected
+        assert cfg.to_pipeline_kwargs()["detect_all_text"] is expected
+
+    def test_the_axis_wins_over_the_old_flag(self, tmp_path):
+        cfg = config(tmp_path, detect_all_text=True, pixel_scope="pii")
+        assert cfg.pixel_scope is PixelScope.PII
+        assert cfg.detect_all_text is False
+
+    @pytest.mark.parametrize("bad", ["", "all", "ALL_TEXT ", "everything"])
+    def test_an_unknown_scope_is_refused(self, tmp_path, bad):
+        with pytest.raises(ValueError):
+            config(tmp_path, pixel_scope=bad)
+
+    def test_it_is_carried_to_the_pipeline(self, tmp_path):
+        kwargs = config(tmp_path, pixel_scope="all_text").to_pipeline_kwargs()
+        assert kwargs["pixel_scope"] is PixelScope.ALL_TEXT
+
+
+class TestTheSevenPixelBehaviours:
+    """The full matrix, named as the operator asked for it."""
+
+    @pytest.mark.parametrize("label,mode,scope", [
+        ("1 nothing",         "off",    None),
+        ("2 review all text", "review", "all_text"),
+        ("3 review pii",      "review", "pii"),
+        ("4 mark all text",   "mark",   "all_text"),
+        ("5 mark only pii",   "mark",   "pii"),
+        ("6 redact all text", "redact", "all_text"),
+        ("7 redact only pii", "redact", "pii"),
+    ])
+    def test_each_is_expressible(self, tmp_path, label, mode, scope):
+        kw = {"pixel_mode": mode}
+        if scope is not None:
+            kw["pixel_scope"] = scope
+        cfg = config(tmp_path, **kw)
+        assert cfg.pixel_mode.value == mode, label
+        if scope is not None:
+            assert cfg.pixel_scope.value == scope, label
+
+    def test_off_needs_no_scope(self, tmp_path):
+        """Scope is meaningless when nothing is acted on; it must not error."""
+        cfg = config(tmp_path, pixel_mode="off")
+        assert cfg.pixel_mode is PixelMode.OFF
+        assert cfg.enable_ocr is False
+
+
+class TestSevenDOneIsSurfaceOnly:
+    """⚠️ What 7d-i deliberately does **not** do yet.
+
+    These pin the interim state so 7d-ii's change is visible as a test edit
+    rather than a silent behaviour shift. Each one is expected to be rewritten
+    in 7d-ii; none of them should be deleted quietly.
+    """
+
+    def test_review_still_marks(self, tmp_path):
+        """``review`` carries the vocabulary but runs the marking path.
+
+        7d-ii makes the action a no-op so pixels are untouched. Until then a
+        review run outlines, exactly as scan always did.
+        """
+        processor = build_processor(enable_ocr=False, pixel_mode="review")
+        assert processor.mark_pii_mode is True, "still the marking path"
+        assert processor.pixel_mode is PixelMode.REVIEW, "but it knows better"
+
+    def test_mark_is_the_same_path(self, tmp_path):
+        processor = build_processor(enable_ocr=False, pixel_mode="mark")
+        assert processor.mark_pii_mode is True
+
+    def test_redact_is_not(self, tmp_path):
+        processor = build_processor(enable_ocr=False, pixel_mode="redact")
+        assert processor.mark_pii_mode is False
+
+    def test_scope_does_not_widen_redaction_yet(self, tmp_path):
+        """``redact`` + ``all_text`` still obscures PII only.
+
+        The scope reaches marking and the report, which is all
+        ``detect_all_text`` ever did. 7d-ii wires it into the redactor, which
+        is what makes behaviour 6 real.
+        """
+        processor = build_processor(enable_ocr=False, pixel_mode="redact",
+                                    pixel_scope="all_text")
+        assert processor.pixel_scope is PixelScope.ALL_TEXT
+        assert processor.detect_all_text is True, "reporting only, for now"
+
+
+class TestTagBoxesDrawOnlyUnderRedact:
+    """Manually defined boxes are a redaction mechanism.
+
+    :class:`BoxMode` defaults to ``FILLED``, and ``FILLED`` is what
+    ``triage.rule_for_group`` and ``triage.rules_from_recipe`` both emit -- so
+    a rule that fires obscures part of the image, which destroys the thing a
+    review is reviewing. Before 7d they were drawn under every mode, because
+    they hung off ``bounding_box_rules`` being supplied rather than off what
+    the run was for.
+    """
+
+    def _rule(self):
+        from deid_lab.types import BoundingBoxRule, BoxMode, Coordinate
+        return BoundingBoxRule(
+            name="corner", conditions=[],
+            boxes=[Coordinate(x=0, y=0, width=8, height=8)],
+            mode=BoxMode.FILLED)
+
+    #: A filled box writes 0 here, so the image must not already be 0 --
+    #: ``make_dataset`` produces all-zero pixels and the first version of
+    #: these tests passed for every mode because of it.
+    BACKGROUND = 200
+
+    def _run(self, pixel_mode):
+        import numpy as np
+
+        ds = make_dataset(rows=16, cols=16)
+        ds.PixelData = np.full((16, 16), self.BACKGROUND,
+                               dtype=np.uint8).tobytes()
+        processor = build_processor(
+            enable_ocr=False, pixel_mode=pixel_mode,
+            bounding_box_rules=[self._rule()])
+        return processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+    def test_redact_draws_them(self):
+        import io
+
+        import numpy as np
+        import pydicom
+
+        audit, payload = self._run("redact")
+        out = pydicom.dcmread(io.BytesIO(payload), force=True)
+        assert np.all(out.pixel_array[:8, :8] == 0), "the box was drawn"
+        assert np.all(out.pixel_array[8:, 8:] == self.BACKGROUND), (
+            "and only where the rule said")
+        assert audit.tag_based_boxes_drawn
+        assert audit.tag_based_boxes_skipped == ""
+
+    @pytest.mark.parametrize("mode", ["review", "mark", "off"])
+    def test_the_others_do_not(self, mode):
+        import io
+
+        import numpy as np
+        import pydicom
+
+        audit, payload = self._run(mode)
+        out = pydicom.dcmread(io.BytesIO(payload), force=True)
+        assert np.all(out.pixel_array == self.BACKGROUND), (
+            f"{mode} obscured pixels with a redaction rule"
+        )
+        assert not audit.tag_based_boxes_drawn
+
+    @pytest.mark.parametrize("mode", ["review", "mark", "off"])
+    def test_the_skip_is_recorded_rather_than_silent(self, mode):
+        """"Drew no boxes" and "did not try" must stay distinguishable.
+
+        The pair this project has repeatedly found merged.
+        """
+        audit, _payload = self._run(mode)
+        assert audit.tag_based_boxes_skipped == mode
+
+    def test_the_skip_reaches_the_audit_file(self, tmp_path):
+        from deid_lab.audit.logger import AuditLogger
+
+        audit, _payload = self._run("review")
+        row = AuditLogger(str(tmp_path))._audit_to_dict(audit)
+        assert row["tag_based_boxes_skipped"] == "review"
+
+    def test_a_run_with_no_rules_records_no_skip(self):
+        """The field must mean "rules existed and were not tried"."""
+        ds = make_dataset(rows=16, cols=16)
+        processor = build_processor(enable_ocr=False, pixel_mode="review")
+        audit, _payload = processor.process_bytes(dataset_bytes(ds), "u.dcm")
+        assert audit.tag_based_boxes_skipped == ""
+
+
+class TestOffDisablesTheDetectorInTheProcessorToo:
+    """``RunConfig`` is not the only way a processor gets built.
+
+    The notebook and ``tools/`` construct ``DICOMProcessor`` directly, so the
+    axis has to hold there as well -- a mutation that dropped this survived
+    because every test went through the config.
+    """
+
+    def test_off_wins_over_an_explicit_enable_ocr(self):
+        """Constructed directly, not through ``build_processor``.
+
+        That helper sets ``enable_ocr`` *after* construction so the stubs can
+        stand in for the models, which bypasses the reconciliation this is
+        about -- and made the first version of this test fail for a reason
+        that had nothing to do with the code.
+        """
+        from deid_lab.processors.dicom import DICOMProcessor
+        from deid_lab.types import Recipe
+
+        processor = DICOMProcessor(Recipe(), enable_ocr=True, pixel_mode="off")
+        assert processor.enable_ocr is False
+
+    @pytest.mark.parametrize("mode", ["review", "mark", "redact"])
+    def test_the_others_leave_it_alone(self, mode):
+        assert build_processor(enable_ocr=False, pixel_mode=mode).enable_ocr is False
 
 
 class TestTheFourCornersAreExpressible:
@@ -145,13 +383,19 @@ class TestTheCarrierStillCarries:
     def test_header_mode_is_a_pipeline_field(self):
         assert "header_mode" in PIPELINE_FIELDS
 
-    def test_pixel_mode_is_not(self):
-        """It has no pipeline parameter; it *derives* the two that exist.
+    def test_pixel_mode_is_one_too(self):
+        """It has to be: the processor cannot derive it from what it had.
 
-        Three parameters expressing one thing is how ``mode`` and
-        ``mark_pii_mode`` came to disagree in the first place.
+        The first attempt kept it out and rebuilt it from ``enable_ocr`` and
+        ``mark_pii_mode``. That works only while ``enable_ocr=False`` implies
+        "no pixel work" -- and it does not, because box-only redaction is
+        exactly that combination.
         """
-        assert "pixel_mode" not in PIPELINE_FIELDS
+        assert "pixel_mode" in PIPELINE_FIELDS
+
+    def test_mark_pii_mode_is_still_carried_beside_it(self):
+        """Kept, and kept in step -- the processor derives it from the axis."""
+        assert "mark_pii_mode" in PIPELINE_FIELDS
 
     def test_the_resolved_enum_is_what_gets_forwarded(self, tmp_path):
         kwargs = config(tmp_path, header_mode="review").to_pipeline_kwargs()
@@ -322,7 +566,7 @@ class TestTheCliReachesBothAxes:
         recipe = tmp_path / "r.dicom"
         recipe.write_text("FORMAT dicom\n\n%header\n\nBLANK InstitutionName\n",
                           encoding="utf-8")
-        (tmp_path / "in").mkdir()
+        (tmp_path / "in").mkdir(exist_ok=True)
         captured = {}
         real = cli.RunConfig
 
@@ -342,10 +586,38 @@ class TestTheCliReachesBothAxes:
         captured = self._invoke(tmp_path, monkeypatch, ["--header-mode", value])
         assert captured.get("header_mode") is HeaderMode(value)
 
-    @pytest.mark.parametrize("value", ["off", "review", "redact"])
+    @pytest.mark.parametrize("value", ["off", "review", "mark", "redact"])
     def test_pixel_mode_reaches_the_config(self, tmp_path, monkeypatch, value):
         captured = self._invoke(tmp_path, monkeypatch, ["--pixel-mode", value])
         assert captured.get("pixel_mode") is PixelMode(value)
+
+    @pytest.mark.parametrize("value", ["pii", "all_text"])
+    def test_pixel_scope_reaches_the_config(self, tmp_path, monkeypatch, value):
+        captured = self._invoke(tmp_path, monkeypatch, ["--pixel-scope", value])
+        assert captured.get("pixel_scope") is PixelScope(value)
+
+    def test_all_seven_behaviours_are_one_command_each(self, tmp_path,
+                                                       monkeypatch):
+        """The acceptance criterion, for the axis this phase added.
+
+        Every one of the seven has to be a single ``deid-lab`` invocation, or
+        the notebook will need logic the backend does not have.
+        """
+        seven = [
+            ["--pixel-mode", "off"],
+            ["--pixel-mode", "review", "--pixel-scope", "all_text"],
+            ["--pixel-mode", "review", "--pixel-scope", "pii"],
+            ["--pixel-mode", "mark", "--pixel-scope", "all_text"],
+            ["--pixel-mode", "mark", "--pixel-scope", "pii"],
+            ["--pixel-mode", "redact", "--pixel-scope", "all_text"],
+            ["--pixel-mode", "redact", "--pixel-scope", "pii"],
+        ]
+        seen = set()
+        for argv in seven:
+            captured = self._invoke(tmp_path, monkeypatch, argv)
+            assert captured, f"{argv} did not build a config"
+            seen.add((captured["pixel_mode"], captured.get("pixel_scope")))
+        assert len(seen) == 7, "each spelling must reach a distinct config"
 
     def test_neither_given_leaves_the_subcommand_in_charge(self, tmp_path,
                                                            monkeypatch):
@@ -354,6 +626,11 @@ class TestTheCliReachesBothAxes:
         assert captured.get("pixel_mode") is None
 
     def test_the_subcommand_then_decides(self, tmp_path):
-        """`scan` is a preset for --pixel-mode review, not a third axis."""
-        assert config(tmp_path, mode="scan").pixel_mode is PixelMode.REVIEW
+        """`scan` is a preset for --pixel-mode mark, not a third axis.
+
+        It marks rather than reviews: scan mode has always drawn outline
+        boxes into PixelData. ``review`` -- report without touching the
+        pixels -- is the behaviour 7d-ii adds, and no subcommand means it.
+        """
+        assert config(tmp_path, mode="scan").pixel_mode is PixelMode.MARK
         assert config(tmp_path, mode="redact").pixel_mode is PixelMode.REDACT

@@ -65,27 +65,76 @@ class HeaderMode(str, Enum):
 
 
 class PixelMode(str, Enum):
-    """What a run does to the pixel data. Phase 7d.
+    """What a run *does* with the text it finds in the pixels. Phase 7d.
 
-    Maps exactly onto the two switches it replaces, so every alias is a
-    rename rather than a behaviour change:
+    One of two dimensions; the other is :class:`PixelScope`, which says
+    *which* text. Together they give the seven behaviours an operator needs::
 
-    ==========  ======================================================
-    ``OFF``     ``enable_ocr=False``
-    ``REVIEW``  ``enable_ocr=True,  mark_pii_mode=True``  (old *scan*)
-    ``REDACT``  ``enable_ocr=True,  mark_pii_mode=False`` (old *redact*)
-    ==========  ======================================================
+        off                      1. nothing -- no OCR, no boxes, no report
+        review  x pii/all_text   2. and 3. report it, pixels untouched
+        mark    x pii/all_text   4. and 5. outline it, image still legible
+        redact  x pii/all_text   6. and 7. obscure it
 
-    ⚠️ **Tag-based bounding boxes are not on this axis.** They are drawn
-    whenever ``bounding_box_rules`` is supplied, under every mode, exactly as
-    before -- they are an input like a lookup table, not a mode. That means a
-    ``REVIEW`` run still obscures whatever those rules cover. It is today's
-    behaviour and 7d does not change it; making it an axis would be a second
-    decision bundled into a rename.
+    They were one dimension answered in four places. ``mark_pii_mode`` chose
+    mark-or-redact; ``detect_all_text`` chose the scope, but only for marking
+    and for the report; redaction scope was never a parameter at all --
+    ``redact_preclassified`` simply skipped boxes with no ``pii_type``, which
+    is why *redact all text* did not exist. And no branch could leave pixels
+    alone, because each ended in ``dcm.PixelData = ...``.
+
+    ⚠️ **In 7d-i, ``REVIEW`` still behaves as ``MARK``.** This step lands the
+    vocabulary and the surface with the pixel path untouched, so that the
+    alias mapping can be proved before behaviour moves. 7d-ii makes ``apply``
+    a no-op for ``REVIEW`` and teaches ``REDACT`` the scope.
+
+    **Tag-based bounding boxes draw only under ``REDACT``.** They are a
+    redaction mechanism: :class:`BoxMode` defaults to ``FILLED`` and that is
+    what ``triage.rule_for_group`` and ``triage.rules_from_recipe`` both emit,
+    so a rule that fires obscures part of the image -- which destroys the
+    thing a review is reviewing. Before 7d they hung off
+    ``bounding_box_rules`` being supplied rather than off what the run was
+    for, so a scan run obscured pixels. ``BoxMode.OUTLINE`` goes with them,
+    and that is a small real loss: it is the one tag-box use that marks
+    rather than redacts, though nothing in the project generates it.
+    A skipped pass is recorded in ``FileAuditLog.tag_based_boxes_skipped``, so
+    "drew no boxes" and "did not try" stay distinguishable.
+
+    ⚠️ ``enable_ocr`` is **not** this axis. It says which detector runs.
+    ``enable_ocr=False`` with bounding-box rules is box-only redaction -- the
+    fallback for burned-in text OCR cannot reach -- and is still a ``REDACT``
+    run. An earlier draft derived ``OFF`` from it and silently disabled that
+    path. Only ``OFF`` constrains the detector, because no pixel work at all
+    means no OCR either.
     """
     OFF = "off"
     REVIEW = "review"
+    MARK = "mark"
     REDACT = "redact"
+
+
+class PixelScope(str, Enum):
+    """*Which* text the pixel action applies to. Phase 7d.
+
+    ``PII``
+        Only regions the detector classified -- GLiNER, then the pattern
+        dictionary, then patient-tag matching. The default, and what every
+        run did before.
+    ``ALL_TEXT``
+        Every text region OCR found, classified or not.
+
+    This is the older ``detect_all_text``, promoted from a reporting switch to
+    the scope of the action. ⚠️ **That widens what a redaction run obscures**:
+    ``redact`` with ``ALL_TEXT`` blanks every text region on the image, not
+    only the PII. It is a wanted mode -- reading a batch where OCR is trusted
+    more than the classifier -- but it is not what ``--detect-all-text`` used
+    to do, so ``validate()`` says so before the run starts.
+
+    ⚠️ In 7d-i the widening is **not** wired into redaction yet; scope still
+    only affects marking and the report, exactly as ``detect_all_text`` did.
+    7d-ii connects it.
+    """
+    PII = "pii"
+    ALL_TEXT = "all_text"
 
 
 @dataclass
@@ -236,6 +285,11 @@ class FileAuditLog:
     tags_removed: List[str] = field(default_factory=list)
     pixel_regions_redacted: List[Dict[str, int]] = field(default_factory=list)
     tag_based_boxes_drawn: List[Dict[str, Any]] = field(default_factory=list)
+    #: Set to the pixel mode when bounding-box rules were supplied but not
+    #: evaluated, because they redact and the run did not (7d). Empty when
+    #: they ran, and when there were none -- so an empty
+    #: ``tag_based_boxes_drawn`` can be told apart from a skipped pass.
+    tag_based_boxes_skipped: str = ""
     detected_pii: List[Dict[str, Any]] = field(default_factory=list)
     detected_text: List[Dict[str, Any]] = field(default_factory=list)
     # Layout transitions discarded by smart sampling's min_segment_length.

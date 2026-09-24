@@ -20,6 +20,8 @@ from deid_lab.types import (
     BoundingBoxRule,
     FillColor,
     HeaderMode,
+    PixelMode,
+    PixelScope,
 )
 from deid_lab.ids import (
     IdResolution,
@@ -89,6 +91,8 @@ class DICOMProcessor:
         use_builtin_patterns: bool = True,
         fill_color: FillColor = FillColor.WHITE,
         header_mode: HeaderMode = HeaderMode.REDACT,
+        pixel_mode: Optional[PixelMode] = None,
+        pixel_scope: Optional[PixelScope] = None,
     ):
         """
         Initialize DICOM processor.
@@ -178,9 +182,34 @@ class DICOMProcessor:
         self.recipe = recipe
         self.fill_color = FillColor(fill_color)
         self.header_mode = HeaderMode(header_mode)
-        self.enable_ocr = enable_ocr
-        self.mark_pii_mode = mark_pii_mode
-        self.detect_all_text = detect_all_text
+
+        # The two pixel axes (7d). ``mark_pii_mode`` and ``detect_all_text``
+        # are the older spellings, so each derives its axis when the axis was
+        # not given -- one reconciliation, here, mirroring RunConfig's. They
+        # are then written back from the axis rather than left as independent
+        # switches that can disagree, which is how ``mode`` and
+        # ``mark_pii_mode`` drifted apart.
+        #
+        # ⚠️ ``enable_ocr`` does **not** derive the mode. It says which
+        # detector runs; ``enable_ocr=False`` with bounding-box rules is the
+        # box-only redaction path, which is still a redaction.
+        if pixel_mode is None:
+            pixel_mode = PixelMode.MARK if mark_pii_mode else PixelMode.REDACT
+        self.pixel_mode = PixelMode(pixel_mode)
+        if pixel_scope is None:
+            pixel_scope = (
+                PixelScope.ALL_TEXT if detect_all_text else PixelScope.PII
+            )
+        self.pixel_scope = PixelScope(pixel_scope)
+
+        # ⚠️ 7d-i only: REVIEW is carried but still acts as MARK, and the
+        # scope still reaches only marking and the report -- exactly what
+        # ``detect_all_text`` did. 7d-ii makes the action a no-op for REVIEW
+        # and teaches redaction the scope. Pinned by test so the change shows.
+        self.mark_pii_mode = self.pixel_mode in (PixelMode.MARK,
+                                                 PixelMode.REVIEW)
+        self.detect_all_text = self.pixel_scope is PixelScope.ALL_TEXT
+        self.enable_ocr = enable_ocr and self.pixel_mode is not PixelMode.OFF
         self.ocr_all_frames = ocr_all_frames
         self.smart_frame_sampling = smart_frame_sampling
         self.smart_sampling_config = smart_sampling_config or {}
@@ -215,7 +244,7 @@ class DICOMProcessor:
                 len(self.bounding_box_rules),
             )
 
-        if enable_ocr:
+        if self.enable_ocr:
             logger.info("✓ Initializing PII detector...")
             self.pii_detector = PIIDetector(
                 custom_patterns_path=custom_pii_patterns,
@@ -811,9 +840,33 @@ class DICOMProcessor:
         rule whose conditions match, the specified boxes are drawn on the pixel
         data in either ``filled`` (obscure) or ``outline`` mode.
 
+        **Only under ``pixel_mode=redact``.** These rules are a redaction
+        mechanism: ``FILLED`` is the default and is what
+        ``triage.rule_for_group`` and ``triage.rules_from_recipe`` both emit,
+        so a rule that fires obscures part of the image. Running them during a
+        review destroys the thing being reviewed. Before 7d they were drawn
+        under every mode, because they hung off ``bounding_box_rules`` being
+        supplied rather than off what the run was for.
+
+        ``BoxMode.OUTLINE`` goes with them. It is the one tag-box use that is
+        marking rather than redaction, but nothing in the project generates it
+        and ``tools/check_box_rules.py`` is what checks where boxes land.
+
+        The skip is logged and recorded in the audit rather than being silent,
+        because "no boxes were drawn" and "boxes were not attempted" are the
+        kind of pair this project has repeatedly found merged.
+
         Returns:
             True if pixel data was modified, False otherwise.
         """
+        if self.pixel_mode is not PixelMode.REDACT:
+            logger.info(
+                "pixel_mode=%s: %d bounding-box rule(s) not evaluated -- they "
+                "redact, and this run does not",
+                self.pixel_mode.value, len(self.bounding_box_rules or []),
+            )
+            audit.tag_based_boxes_skipped = self.pixel_mode.value
+            return False
         try:
             pixel_array = self._safe_pixel_array(dcm)
             if pixel_array is None or pixel_array.size == 0:

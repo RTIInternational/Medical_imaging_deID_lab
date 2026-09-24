@@ -75,6 +75,7 @@ class AuditLogger:
             # ⚠️ PHI when non-empty: original header values, recorded only
             # under header_mode=review. Empty on every ordinary run.
             "header_values": audit.header_values,
+            "tag_based_boxes_skipped": audit.tag_based_boxes_skipped,
             "id_resolution": audit.id_resolution,
             "processing_time_sec": audit.processing_time_sec,
             "errors": audit.errors,

@@ -21,7 +21,7 @@ from deid_lab.observer import TqdmObserver
 from deid_lab.runner import DeidRunner, RunConfig
 from deid_lab.runner import discovery, export, processing
 from deid_lab.audit.logger import ReportGenerator
-from deid_lab.types import FillColor, HeaderMode, PixelMode
+from deid_lab.types import FillColor, HeaderMode, PixelMode, PixelScope
 
 logger = logging.getLogger(__name__)
 
@@ -285,12 +285,22 @@ def _shared_options(fn):
                            "recipe's tag values -- these are PHI), or off. "
                            "Default: redact"),
         click.option("--pixel-mode",
-                      type=click.Choice(["off", "review", "redact"],
+                      type=click.Choice(["off", "review", "mark", "redact"],
                                         case_sensitive=False),
                       default=None,
-                      help="What to do to the pixels: redact (obscure PII), "
-                           "review (outline it, leaving the image legible), "
-                           "or off. Default: from the subcommand"),
+                      help="What to do with the text found in the pixels: "
+                           "redact (obscure it), mark (outline it, image "
+                           "still legible), review (report it, pixels "
+                           "untouched), or off. Default: from the "
+                           "subcommand -- scan marks, redact obscures"),
+        click.option("--pixel-scope",
+                      type=click.Choice(["pii", "all_text"],
+                                        case_sensitive=False),
+                      default=None,
+                      help="Which text --pixel-mode applies to: pii (only "
+                           "what the detector classified) or all_text "
+                           "(every region OCR found). Supersedes "
+                           "--detect-all-text. Default: pii"),
         click.option("--fill-color", type=click.Choice(["black", "white"],
                                                        case_sensitive=False),
                       default="white",
@@ -316,7 +326,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   replace_header_ids, replace_path_ids, smart_frame_sampling,
                   smart_sampling_config, enhanced_small_text,
                   ocr_enhanced_config, use_gliner, use_builtin_patterns,
-                  fill_color, header_mode, pixel_mode,
+                  fill_color, header_mode, pixel_mode, pixel_scope,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
@@ -390,6 +400,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         # None means 'derive from the subcommand'; RunConfig does that.
         header_mode=HeaderMode(header_mode) if header_mode else None,
         pixel_mode=PixelMode(pixel_mode) if pixel_mode else None,
+        pixel_scope=PixelScope(pixel_scope) if pixel_scope else None,
     )
 
     # ── Preflight ───────────────────────────────────────────

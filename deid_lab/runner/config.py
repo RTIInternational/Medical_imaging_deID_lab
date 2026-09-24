@@ -29,13 +29,12 @@ from __future__ import annotations
 
 import logging
 import os
-import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
 
 from deid_lab.findings import ERROR, INFO, WARN, Finding, Report
 from deid_lab.recipe.conformance import check_recipe
-from deid_lab.types import FillColor, HeaderMode, PixelMode
+from deid_lab.types import FillColor, HeaderMode, PixelMode, PixelScope
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +53,7 @@ PIPELINE_FIELDS: Tuple[str, ...] = (
     "smart_sampling_config", "match_patient_tags", "fuzzy_lookup",
     "skip_unmatched", "replace_header_ids", "enhanced_small_text",
     "ocr_enhanced_config", "use_gliner", "use_builtin_patterns", "fill_color",
-    "header_mode",
+    "header_mode", "pixel_mode", "pixel_scope",
 )
 
 #: Keys ``_detect_layout_transitions`` accepts. ``smart_sampling_config`` is
@@ -139,6 +138,7 @@ class RunConfig:
     # them and the defaults stay wherever they already were.
     header_mode: Optional[HeaderMode] = None
     pixel_mode: Optional[PixelMode] = None
+    pixel_scope: Optional[PixelScope] = None
 
     # ── output encoding ───────────────────────────────────────────────────
     compression: Optional[str] = None
@@ -159,39 +159,51 @@ class RunConfig:
 
     # ── the two axes ──────────────────────────────────────────────────────
     def _resolve_axes(self) -> None:
-        """Settle ``header_mode`` and ``pixel_mode``, however they were asked for.
+        """Settle the three axis fields, however the caller spelled them.
 
-        Three kinds of caller have to keep working:
+        Two kinds of caller have to keep working, and the rule is the same for
+        both: **an axis given explicitly wins; otherwise it is derived from the
+        older setting that used to express it.** The older setting is then
+        written back so the pipeline is handed one answer rather than two that
+        can disagree -- which is exactly how ``mode`` and ``mark_pii_mode``
+        drifted apart in the first place.
 
-        * one that passes neither axis -- every caller written before 7d. The
-          axes are derived from ``mode`` and ``enable_ocr``, which reproduces
-          that caller's behaviour exactly;
-        * one that passes the axes -- they win, and ``enable_ocr`` is written
-          back to agree so the pipeline receives one consistent answer;
-        * one that passes both and disagrees. That is a mistake worth saying
-          out loud rather than resolving quietly, so it warns.
+        ==================  ===============================================
+        ``pixel_mode``      from ``mode``: *scan* marked, *redact* obscured.
+                            (``mark_pii_mode`` is a property, never an input,
+                            so ``mode`` is the only older spelling there is.)
+        ``pixel_scope``     from ``detect_all_text``
+        ``header_mode``     no older setting -- header work was unconditional
+        ==================  ===============================================
 
-        ``mode`` stays: it names the subcommand, chooses the report wording,
-        and is not the same question as what the run does to pixels.
+        ``mode`` stays. It names the subcommand and chooses report wording,
+        which is not the same question as what the run does to pixels.
+
+        ⚠️ ``enable_ocr`` is deliberately **not** consulted. It says which
+        detector runs, not what the run is for: ``enable_ocr=False`` with
+        bounding-box rules is box-only redaction, the fallback for burned-in
+        text OCR cannot reach, and it is still a ``REDACT`` run. An earlier
+        draft derived ``OFF`` from it and disabled that path -- twenty-one
+        tests caught it. ``OFF`` is the one direction that does constrain the
+        detector, because no pixel work at all means no OCR either.
         """
-        legacy_pixel = (
-            PixelMode.OFF if not self.enable_ocr
-            else PixelMode.REVIEW if self.mode == "scan"
-            else PixelMode.REDACT
-        )
         if self.pixel_mode is None:
-            self.pixel_mode = legacy_pixel
+            self.pixel_mode = (
+                PixelMode.MARK if self.mode == "scan" else PixelMode.REDACT
+            )
         else:
             self.pixel_mode = PixelMode(self.pixel_mode)
-            if self.pixel_mode is not legacy_pixel and not self.enable_ocr:
-                warnings.warn(
-                    f"pixel_mode={self.pixel_mode.value!r} was given together "
-                    f"with enable_ocr=False, which says {legacy_pixel.value!r}. "
-                    f"pixel_mode wins; drop enable_ocr, which 7d supersedes.",
-                    DeprecationWarning, stacklevel=3,
-                )
-        # One answer for the pipeline, which still takes the two booleans.
-        self.enable_ocr = self.pixel_mode is not PixelMode.OFF
+        if self.pixel_mode is PixelMode.OFF:
+            self.enable_ocr = False
+
+        if self.pixel_scope is None:
+            self.pixel_scope = (
+                PixelScope.ALL_TEXT if self.detect_all_text else PixelScope.PII
+            )
+        else:
+            self.pixel_scope = PixelScope(self.pixel_scope)
+        # The pipeline still takes the boolean; the axis is the source.
+        self.detect_all_text = self.pixel_scope is PixelScope.ALL_TEXT
 
         self.header_mode = (
             HeaderMode.REDACT if self.header_mode is None
@@ -212,7 +224,7 @@ class RunConfig:
         derived from ``mode`` -- but a run can now mark pixels without the
         subcommand having been ``scan``.
         """
-        return self.pixel_mode is PixelMode.REVIEW
+        return self.pixel_mode is PixelMode.MARK
 
     @property
     def is_s3_input(self) -> bool:
