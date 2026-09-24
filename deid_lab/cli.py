@@ -21,6 +21,7 @@ from deid_lab.observer import TqdmObserver
 from deid_lab.runner import DeidRunner, RunConfig
 from deid_lab.runner import discovery, export, processing
 from deid_lab.audit.logger import ReportGenerator
+from deid_lab.types import FillColor
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,40 @@ class _ErrorTracker:
 # ────────────────────────────────────────────────────────────
 # Shared Click option decorators
 # ────────────────────────────────────────────────────────────
+class JsonObject(click.ParamType):
+    """A JSON object given inline on the command line.
+
+    ``smart_sampling_config`` and ``ocr_enhanced_config`` are small dicts of a
+    few keys. A file path -- the shape ``--custom-pii-patterns`` and
+    ``--bounding-box-rules`` use, because those are large -- would make the
+    command not self-contained, and this project's acceptance criterion is
+    that a whole run is expressible as *one* terminal command.
+
+    Only the JSON is validated here. Which *keys* are meaningful is
+    ``validate()``'s sixteenth check, which compares them against the real
+    function's signature, and it reports rather than raising -- a typo should
+    surface with the other preflight findings, not as a usage error.
+    """
+
+    name = "json"
+
+    def convert(self, value, param, ctx):
+        if value is None or isinstance(value, dict):
+            return value
+        try:
+            parsed = json.loads(value)
+        except ValueError as exc:
+            self.fail(f"not valid JSON: {exc}", param, ctx)
+        if not isinstance(parsed, dict):
+            self.fail(
+                f"expected a JSON object, got {type(parsed).__name__}. "
+                f'For example: \'{{"key": 1}}\'', param, ctx)
+        return parsed
+
+
+JSON_OBJECT = JsonObject()
+
+
 def _shared_options(fn):
     """Options common to both scan and redact commands."""
     decorators = [
@@ -197,6 +232,49 @@ def _shared_options(fn):
         click.option("--allow-overwrite/--no-allow-overwrite", default=False,
                       help="Acknowledge that output replaces input in place "
                            "(required when --output equals --input)"),
+
+        # ── The gap register, closed in 7b ──────────────────
+        # RunConfig could express all 27 pipeline settings and _run_pipeline
+        # forwarded them whole, but only 18 had options -- so these nine were
+        # reachable from a notebook and not from a terminal, and the project's
+        # acceptance criterion ("every notebook run expressible as one
+        # deid-lab command") was false by that margin.
+        #
+        # Every default below is the field's own default, so declaring them
+        # changes no behaviour. TestTheGapRegisterStaysClosed compares these
+        # names against PIPELINE_FIELDS so a field added later cannot quietly
+        # reopen the gap.
+        click.option("--replace-header-ids/--no-replace-header-ids", default=True,
+                      help="Rewrite PatientID in the header from the lookup "
+                           "table (default: on)"),
+        click.option("--replace-path-ids/--no-replace-path-ids", default=False,
+                      help="Rewrite the patient ID in output paths from the "
+                           "lookup table (default: off)"),
+        click.option("--smart-frame-sampling/--no-smart-frame-sampling", default=False,
+                      help="OCR only frames where the layout changes, rather "
+                           "than the first (default: off)"),
+        click.option("--smart-sampling-config", type=JSON_OBJECT, default=None,
+                      help='JSON object tuning smart sampling, e.g. '
+                           '\'{"pre_transition_frames": 1}\''),
+        click.option("--enhanced-small-text/--no-enhanced-small-text", default=False,
+                      help="Slower OCR pass that finds smaller text (default: off)"),
+        click.option("--ocr-enhanced-config", type=JSON_OBJECT, default=None,
+                      help="JSON object tuning the enhanced OCR pass "
+                           "(ignored unless --enhanced-small-text)"),
+        click.option("--use-gliner/--no-gliner", default=True,
+                      help="Use the GLiNER model to classify OCR text "
+                           "(default: on; the patterns run after it)"),
+        click.option("--use-builtin-patterns/--no-builtin-patterns", default=True,
+                      help="Seed the PII pattern dictionary with the small "
+                           "built-in example set. There is ONE dictionary -- "
+                           "these are defaults in it, not a separate class of "
+                           "pattern. Turn off for ultrasound, where the "
+                           "examples over-match measurements (default: on)"),
+        click.option("--fill-color", type=click.Choice(["black", "white"],
+                                                       case_sensitive=False),
+                      default="white",
+                      help="Colour redaction boxes are filled with, resolved "
+                           "into each image's own pixel space (default: white)"),
     ]
     for dec in reversed(decorators):
         fn = dec(fn)
@@ -214,6 +292,10 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   aws_access_key_id, aws_secret_access_key, aws_region,
                   exclude_dir, bounding_box_rules, ocr_all_frames,
                   match_patient_tags, fuzzy_lookup, skip_unmatched,
+                  replace_header_ids, replace_path_ids, smart_frame_sampling,
+                  smart_sampling_config, enhanced_small_text,
+                  ocr_enhanced_config, use_gliner, use_builtin_patterns,
+                  fill_color,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
@@ -274,6 +356,16 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         fuzzy_lookup=fuzzy_lookup,
         skip_unmatched=skip_unmatched,
         strict_recipe=strict,
+        # The nine the CLI could not reach until 7b.
+        replace_header_ids=replace_header_ids,
+        replace_path_ids=replace_path_ids,
+        smart_frame_sampling=smart_frame_sampling,
+        smart_sampling_config=smart_sampling_config,
+        enhanced_small_text=enhanced_small_text,
+        ocr_enhanced_config=ocr_enhanced_config,
+        use_gliner=use_gliner,
+        use_builtin_patterns=use_builtin_patterns,
+        fill_color=FillColor(fill_color),
     )
 
     # ── Preflight ───────────────────────────────────────────
