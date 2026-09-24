@@ -181,6 +181,59 @@ def rule_for_group(
     return rule
 
 
+def rules_from_recipe(recipe, *, only_with_coordinates: bool = True) -> List[Dict]:
+    """Convert a parsed recipe's coordinate-carrying rules to box-rule JSON.
+
+    For carrying the CTP template's regions across into the bounding-box path
+    without retyping 105 rectangles.
+
+    ⚠️ **Six of those 105 rules are narrowed by the parser's missing ``||``
+    support** and will convert with fewer alternatives than the recipe text
+    says. Measured, so the cost is known and small: the ``||`` forms cluster in
+    ``LABEL`` blocks that carry no coordinates -- ``Burned In Annotation`` among
+    them -- so 99 convert faithfully. ``recipe/conformance.py`` names the
+    affected rules; read those six against the recipe text by hand. This
+    function cannot detect the narrowing, because by the time it sees a rule
+    the alternatives are already gone.
+
+    The filter type is **not** carried over. A bounding-box rule draws boxes;
+    it has no whitelist/graylist/blacklist semantics, and pretending otherwise
+    would imply a precedence that nothing implements.
+    """
+    out: List[Dict] = []
+    for rule in getattr(recipe, "rules", []):
+        boxes = list(getattr(rule, "pixel_redaction", []) or [])
+        if only_with_coordinates and not boxes:
+            continue
+        conditions = [
+            [
+                {"operator": p.operator, "tag": p.tag_name,
+                 **({"value": p.value} if p.value is not None else {})}
+                for p in group
+            ]
+            for group in getattr(rule, "predicates", [])
+        ]
+        entry: Dict = {
+            "name": rule.label,
+            "conditions": conditions,
+            "boxes": [{"x": b.x, "y": b.y, "width": b.width, "height": b.height}
+                      for b in boxes],
+            "mode": "filled",
+            "color": [0, 0, 0],
+        }
+        if not conditions:
+            logger.warning(
+                "Recipe rule %r has no predicates; as a box rule it would match "
+                "every file.", rule.label)
+            entry["_warning"] = (
+                "NO CONDITIONS -- this rule would match every file. "
+                "Add conditions before use."
+            )
+        out.append(entry)
+    logger.info("Converted %d recipe rule(s) to bounding-box rules", len(out))
+    return out
+
+
 def write_rules_json(path, rules: Sequence[Dict]) -> str:
     """Write *rules* as the JSON array ``load_rules_from_json`` expects."""
     target = Path(path)

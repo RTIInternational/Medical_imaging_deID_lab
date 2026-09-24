@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 #: BGR, because that is what OpenCV draws in.
 COLOR_PII = (60, 60, 230)        # red
 COLOR_TEXT = (40, 190, 250)      # amber
+COLOR_RULE = (120, 230, 120)     # green -- a bounding-box rule's own region
 COLOR_HEADER_BG = (32, 32, 32)
 COLOR_HEADER_FG = (240, 240, 240)
 
@@ -182,6 +183,36 @@ def annotate_frame(
     _put_label(canvas, header, (6, int(_scaled(22, canvas, floor=16))),
                COLOR_HEADER_FG, scale, 1)
     return canvas
+
+
+def draw_rule_boxes(
+    canvas: np.ndarray,
+    boxes: Sequence,
+    *,
+    labels: Optional[Sequence[str]] = None,
+) -> np.ndarray:
+    """Outline bounding-box **rule** regions in green, over a copy of *canvas*.
+
+    Drawn over an annotated frame, this is what makes a near miss visible: the
+    green rectangle sits beside the amber text it was supposed to cover instead
+    of around it. That difference is invisible in any report and obvious in the
+    picture, which is the whole reason this function exists.
+
+    *boxes* must already be **resolved** -- call
+    :meth:`~deid_lab.types.Coordinate.resolve` first, or the green rectangle
+    will not be where the redaction goes.
+    """
+    out = canvas.copy()
+    scale = _scaled(0.42, out, floor=0.36)
+    thickness = max(2, int(_scaled(2.2, out, floor=2)))
+    for index, box in enumerate(boxes):
+        x, y = int(box.x), int(box.y)
+        cv2.rectangle(out, (x, y), (x + int(box.width), y + int(box.height)),
+                      COLOR_RULE, thickness)
+        label = labels[index] if labels and index < len(labels) else f"rule box {index + 1}"
+        _put_label(out, label, (x, y + int(box.height) + int(_scaled(18, out, floor=14))),
+                   COLOR_RULE, scale, 1)
+    return out
 
 
 def save_png(path, image: np.ndarray) -> str:

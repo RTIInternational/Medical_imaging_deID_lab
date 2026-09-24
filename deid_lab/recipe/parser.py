@@ -301,9 +301,26 @@ class RecipeParser:
         return None
 
     def _parse_coordinates(self, line: str) -> Optional[Coordinate]:
-        """Parse coordinate line (x, y, width, height)."""
+        """Parse coordinate line (x, y, width, height).
+
+        ⚠️ **x and y may be negative.** CTP defines the quadruple as left, top,
+        width, height, and states that a negative ``x`` spaces the region in
+        from the *right* edge and a negative ``y`` up from the *bottom*. That
+        is how a rule is written to survive one scanner producing the same
+        layout at two frame sizes.
+
+        Matching ``(\\d+)`` here was defect #17: the line simply did not match,
+        ``_parse_coordinates`` returned ``None``, the ``if coords:`` guard at
+        the call site skipped it, and **the rule kept matching with one region
+        fewer** -- silently, with the run reporting success. Sizes stay
+        unsigned; a negative width or height is not a CTP spelling of
+        anything, and :meth:`Coordinate.resolve` rejects it.
+        """
         # Match both 'coordinates' and 'ctpcoordinates'
-        match = re.search(r"(?:ctp)?coordinates\s+(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)", line)
+        match = re.search(
+            r"(?:ctp)?coordinates\s+(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(\d+)",
+            line,
+        )
         if match:
             x, y, w, h = map(int, match.groups())
             return Coordinate(x=x, y=y, width=w, height=h)

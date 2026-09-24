@@ -166,13 +166,28 @@ def draw_boxes(
     """
     result = image.copy()
     context = image_fill_context(dcm, result)
+    height, width = result.shape[0], result.shape[1]
 
     for rule in rules:
         for box in rule.boxes:
-            x1 = max(0, box.x)
-            y1 = max(0, box.y)
-            x2 = min(result.shape[1], box.x + box.width)
-            y2 = min(result.shape[0], box.y + box.height)
+            # Resolve before touching the array. Clamping with max()/min() and
+            # slicing the result was defect #21: a negative x -- CTP's
+            # right-edge anchor -- gave a negative right edge, numpy read it
+            # as an offset from the end, and a 40x30 box at the bottom right
+            # blanked two thirds of the image from the top left, silently.
+            resolved = box.resolve(width, height)
+            if resolved is None:
+                # WARNING, not DEBUG: a box that draws nothing is coverage the
+                # operator asked for and did not get.
+                logger.warning(
+                    "Rule %r: box (x=%d, y=%d, %dx%d) falls outside a %dx%d "
+                    "frame and was not drawn",
+                    rule.name, box.x, box.y, box.width, box.height, width, height,
+                )
+                continue
+
+            x1, y1 = resolved.x, resolved.y
+            x2, y2 = resolved.x + resolved.width, resolved.y + resolved.height
 
             if rule.mode == BoxMode.FILLED:
                 _fill_rect(result, x1, y1, x2, y2, rule.color, context)
@@ -184,27 +199,46 @@ def draw_boxes(
     return result
 
 
-def box_audit_entries(matched: list[BoundingBoxRule]) -> list[dict]:
+def box_audit_entries(
+    matched: list[BoundingBoxRule],
+    *,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+) -> list[dict]:
     """One audit dict per drawn box, in rule then box order.
 
     Shared by :func:`evaluate_and_draw` and
     ``DICOMProcessor._apply_tag_based_boxes``, which had identical copies of
-    this loop. The keys are read by ``audit/logger.py``, so they are a
+    this loop. The seven keys are read by ``audit/logger.py``, so they are a
     contract: don't reorder or rename without checking that writer.
+
+    ⚠️ **Pass the frame size.** With *width* and *height* the entries carry the
+    coordinates that were actually drawn, and a box falling outside the frame
+    is omitted -- because it was not drawn either. Without them the rule's own
+    numbers are recorded, which for an edge-anchored box (a negative ``x``,
+    CTP's right-edge anchor) describes a rectangle that exists nowhere. An
+    audit naming a region the run did not touch is worse than no audit: it is
+    the record someone checks when asking whether PHI was covered.
     """
-    return [
-        {
-            "rule_name": rule.name,
-            "mode": rule.mode.value,
-            "x": box.x,
-            "y": box.y,
-            "width": box.width,
-            "height": box.height,
-            "color": list(rule.color),
-        }
-        for rule in matched
-        for box in rule.boxes
-    ]
+    entries: list[dict] = []
+    for rule in matched:
+        for box in rule.boxes:
+            drawn = box
+            if width is not None and height is not None:
+                resolved = box.resolve(width, height)
+                if resolved is None:
+                    continue
+                drawn = resolved
+            entries.append({
+                "rule_name": rule.name,
+                "mode": rule.mode.value,
+                "x": drawn.x,
+                "y": drawn.y,
+                "width": drawn.width,
+                "height": drawn.height,
+                "color": list(rule.color),
+            })
+    return entries
 
 
 def evaluate_and_draw(
@@ -245,7 +279,8 @@ def evaluate_and_draw(
         return image, []
 
     modified = draw_boxes(image, matched, dcm)
-    audit_entries = box_audit_entries(matched)
+    audit_entries = box_audit_entries(
+        matched, width=image.shape[1], height=image.shape[0])
 
     logger.info(
         "Applied %d bounding-box rule(s), drew %d box(es)",

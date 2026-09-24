@@ -29,6 +29,7 @@ from deid_lab.triage.candidates import (
     BoxCandidate,
     cluster_boxes,
     rule_for_group,
+    rules_from_recipe,
     write_rules_json,
 )
 from deid_lab.triage.grouping import (
@@ -42,23 +43,38 @@ from deid_lab.triage.grouping import (
 from deid_lab.triage.render import (
     BoxAnnotation,
     annotate_frame,
+    draw_rule_boxes,
     frame_for_display,
     save_png,
+)
+from deid_lab.triage.validate import (
+    BoxCoverage,
+    CoverageReport,
+    RuleCoverage,
+    check_rule_coverage,
+    format_report,
 )
 
 __all__ = [
     "BoxAnnotation",
     "BoxCandidate",
+    "BoxCoverage",
+    "CoverageReport",
     "DEFAULT_KEY_TAGS",
     "DEFAULT_REPORT_TAGS",
     "LayoutGroup",
     "LayoutKey",
+    "RuleCoverage",
     "annotate_frame",
+    "check_rule_coverage",
     "cluster_boxes",
+    "draw_rule_boxes",
+    "format_report",
     "frame_for_display",
     "group_by_layout",
     "read_layout_fields",
     "rule_for_group",
+    "rules_from_recipe",
     "save_png",
     "write_rules_json",
 ]

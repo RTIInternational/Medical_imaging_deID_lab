@@ -744,7 +744,12 @@ class DICOMProcessor:
             else:
                 final = draw_boxes(pixel_array, matched, dcm)
 
-            audit_entries = box_audit_entries(matched)
+            # The frame's own size, so the audit records what was drawn rather
+            # than what the rule asked for. They differ whenever a box is
+            # edge-anchored or clipped -- see box_audit_entries.
+            sample = stack.sample
+            audit_entries = box_audit_entries(
+                matched, width=sample.shape[1], height=sample.shape[0])
 
             dcm.PixelData = final.tobytes()
             audit.tag_based_boxes_drawn = audit_entries

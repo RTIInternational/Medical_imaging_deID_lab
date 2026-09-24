@@ -221,13 +221,39 @@ class TestDrawBoxesGeometry:
         assert result[:, 0:2].max() == 0, "nothing left"
         assert result[:, 6:].max() == 0, "nothing right"
 
-    def test_box_is_clipped_to_the_image_bounds(self):
+    def test_oversized_box_is_clipped_to_the_image_bounds(self):
+        image = np.zeros((10, 10), dtype=np.uint8)
+        result = draw_boxes(
+            image, [rule(boxes=((0, 0, 100, 100),), color=(255, 255, 255))]
+        )
+
+        assert (result != 0).all(), "clipped to the whole image, no IndexError"
+
+    def test_negative_origin_is_an_edge_anchor_not_a_clamp(self):
+        """Rewritten in Phase 6b: this asserted the old meaning of a negative.
+
+        It used to pass ``(-5, -5, 100, 100)`` and expect the whole 10x10 image
+        to fill, on the reading that a negative coordinate clamps to zero. CTP
+        defines it as an anchor to the far edge -- ``-5`` is five pixels in
+        from the right -- so the box starts at (5, 5) and only the bottom-right
+        quadrant is covered.
+
+        The old reading was not merely a different convention, it was
+        defect #21: ``max(0, x)`` with ``min(w, x + width)`` produced a
+        *negative* right edge whenever the box was small, and numpy read that
+        as an offset from the end. On a 200x100 frame the CTP box
+        ``(-50, -60, 40, 30)`` blanked 13,300 pixels from the top left instead
+        of 1,200 at the bottom right. This case happened to survive it because
+        ``width=100`` is larger than the image.
+        """
         image = np.zeros((10, 10), dtype=np.uint8)
         result = draw_boxes(
             image, [rule(boxes=((-5, -5, 100, 100),), color=(255, 255, 255))]
         )
 
-        assert (result != 0).all(), "clipped to the whole image, no IndexError"
+        assert (result[5:, 5:] != 0).all(), "the anchored corner is filled"
+        assert result[:5, :].max() == 0, "nothing above it"
+        assert result[:, :5].max() == 0, "nothing left of it"
 
     def test_outline_mode_leaves_the_interior_alone(self):
         image = np.zeros((40, 40), dtype=np.uint8)

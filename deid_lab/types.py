@@ -35,11 +35,57 @@ class BoxMode(str, Enum):
 
 @dataclass
 class Coordinate:
-    """Rectangle coordinates (x, y, width, height)."""
+    """Rectangle coordinates (x, y, width, height).
+
+    ``x`` and ``y`` may be **negative**, which is MIRC CTP's way of anchoring a
+    region to the far edge: a negative ``x`` spaces the region in from the
+    *right* side of the image and a negative ``y`` up from the *bottom*. That
+    is the size-independent spelling of a box, and the only one that survives a
+    scanner producing the same layout at two frame sizes.
+
+    Nothing may use ``x``/``y`` as array indices directly. Call
+    :meth:`resolve` first.
+    """
     x: int
     y: int
     width: int
     height: int
+
+    def resolve(self, width: int, height: int) -> Optional["Coordinate"]:
+        """Return this box in absolute pixels for a *width* × *height* frame.
+
+        Resolves CTP's negative anchoring, then clips to the frame. Returns
+        ``None`` when nothing is left inside it -- a box entirely off the
+        image, or one given a non-positive size.
+
+        ⚠️ **This is not cosmetic.** Before Phase 6b the drawing path used
+        ``max(0, x)`` and ``min(w, x + width)`` and then sliced with the
+        result, so a negative ``x`` produced a *negative* right edge and numpy
+        read it as an offset from the end. Measured on a 200×100 image, the
+        CTP box ``(-50, -60, 40, 50)`` -- 2,000 pixels at the bottom right --
+        blanked **13,300 pixels starting at the top left**, silently. Defect
+        #21. A rule written the documented way destroyed most of the image and
+        reported success.
+        """
+        if self.width <= 0 or self.height <= 0:
+            return None
+
+        left = self.x if self.x >= 0 else width + self.x
+        top = self.y if self.y >= 0 else height + self.y
+
+        x0 = max(0, left)
+        y0 = max(0, top)
+        x1 = min(width, left + self.width)
+        y1 = min(height, top + self.height)
+
+        if x1 <= x0 or y1 <= y0:
+            return None
+        return Coordinate(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
+
+    @property
+    def is_edge_anchored(self) -> bool:
+        """True when this box is expressed relative to the right or bottom."""
+        return self.x < 0 or self.y < 0
 
 
 @dataclass
