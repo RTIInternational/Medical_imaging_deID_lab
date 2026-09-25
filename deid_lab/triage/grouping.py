@@ -131,6 +131,29 @@ _DERIVED: Dict[str, Callable[[Dataset], str]] = {
 }
 
 
+#: Fields computed *from* the dataset rather than read out of it.
+#:
+#: ⚠️ They have answers for an **empty** dataset -- ``PixelKind`` is
+#: ``non-image`` and ``FrameKind`` is ``single`` when there is nothing there at
+#: all. So "did this parse yield anything?" cannot be asked of them: a header
+#: that read zero elements still reports two fields. Anything testing whether a
+#: read succeeded must look at the non-derived fields, which come from real
+#: header elements and are ``MISSING`` when absent.
+DERIVED_FIELDS = frozenset(_DERIVED)
+
+
+def has_header_evidence(fields: Dict[str, str]) -> bool:
+    """Did this read actually find a header, or only compute defaults?
+
+    True when at least one *non-derived* field is present. Used to decide
+    whether a truncated range read needs widening, and whether a file counts
+    as readable at all.
+    """
+    return any(value != _MISSING
+               for name, value in fields.items()
+               if name not in DERIVED_FIELDS)
+
+
 def _read_field(ds: Dataset, name: str) -> str:
     reader = _DERIVED.get(name)
     if reader is not None:
@@ -267,17 +290,33 @@ def group_by_layout(
     *,
     key_tags: Sequence[str] = DEFAULT_KEY_TAGS,
     report_tags: Sequence[str] = DEFAULT_REPORT_TAGS,
+    reader=None,
 ) -> List[LayoutGroup]:
     """Group *paths* by layout, largest group first.
 
     Ties break on the key label so the ordering is stable across runs -- the
     same reason :meth:`LayoutGroup.sample` is deterministic.
+
+    ⚠️ **Pass a *reader* for anything that is not a local path.** Without one
+    each name is handed to ``pydicom.dcmread`` directly, which is right for a
+    filesystem and silently wrong for S3 keys: every read fails, every field
+    falls back to ``MISSING``, and the whole batch collapses into one group
+    labelled with nothing. That is **defect #22** -- no error, no warning, and
+    a report saying ``12,483 file(s) -> 1 layout(s)``.
+
+    *reader* is ``name -> Dataset | None``. See
+    :func:`deid_lab.triage.survey.s3_header_reader`, which fetches the header
+    by range request rather than downloading the object.
     """
     all_tags = list(dict.fromkeys(list(key_tags) + list(report_tags)))
     groups: Dict[LayoutKey, LayoutGroup] = {}
 
+    degenerate = 0
     for path in paths:
-        fields = read_layout_fields(path, tags=all_tags)
+        source = reader(path) if reader is not None else path
+        fields = read_layout_fields(source, tags=all_tags)
+        if all(value == _MISSING for value in fields.values()):
+            degenerate += 1
         key = LayoutKey(tuple((name, fields[name]) for name in key_tags))
         group = groups.get(key)
         if group is None:
@@ -298,6 +337,15 @@ def group_by_layout(
             for name, values in group.variations.items()
             if values != [_MISSING]
         }
-    logger.info("Grouped %d file(s) into %d layout(s)",
-                sum(g.size for g in ordered), len(ordered))
+    total = sum(g.size for g in ordered)
+    logger.info("Grouped %d file(s) into %d layout(s)", total, len(ordered))
+    if degenerate:
+        # Saying it is the whole point. A survey that cannot read its files
+        # and reports one tidy group is worse than one that fails.
+        logger.warning(
+            "%d of %d file(s) yielded no header fields at all and are grouped "
+            "together as one unreadable layout. If these are S3 keys or any "
+            "other non-path name, pass reader= -- see defect #22.",
+            degenerate, total,
+        )
     return ordered

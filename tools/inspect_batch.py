@@ -97,6 +97,10 @@ from deid_lab.triage import (                               # noqa: E402
     save_png,
     write_rules_json,
 )
+from deid_lab.triage.survey import (                        # noqa: E402
+    local_header_reader,
+    s3_header_reader,
+)
 from deid_lab.utils.output_guard import (                   # noqa: E402
     OutputInsideRepositoryError,
     refuse_if_in_git_repo,
@@ -128,7 +132,12 @@ def _discover(where):
             body = client.get_object(Bucket=bucket, Key=key)["Body"].read()
             return pydicom.dcmread(BytesIO(body), force=True)
 
-        return load, sorted(loose), f"s3://{bucket}/{prefix}"
+        # Headers come by range request, not by downloading the object:
+        # grouping a batch of multi-frame ultrasound the other way pulls
+        # hundreds of gigabytes to read a few tags. `load` stays for the
+        # sampled files whose pixels we actually need.
+        return (load, sorted(loose), f"s3://{bucket}/{prefix}",
+                s3_header_reader(client, bucket))
 
     from deid_lab.runner.discovery import discover_local_files
 
@@ -136,7 +145,8 @@ def _discover(where):
     print(f"  {len(dicom):,} DICOM file(s), {len(archives):,} archive(s)")
     if archives:
         print("  NOTE: archives are not opened by this tool.")
-    return (lambda p: pydicom.dcmread(p, force=True)), sorted(dicom), str(where)
+    return ((lambda p: pydicom.dcmread(p, force=True)), sorted(dicom),
+            str(where), local_header_reader())
 
 
 def _frames(dcm):
@@ -162,13 +172,16 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     print(f"Discovering {INPUT} ...")
-    load, names, label = _discover(INPUT)
+    load, names, label, header_reader = _discover(INPUT)
     if not names:
         print("  nothing to inspect")
         return
 
     print("\nGrouping by layout (headers only) ...")
-    groups = group_by_layout(names)
+    # ⚠️ reader= is not optional for S3. Without it every key is handed to a
+    # local dcmread, every field falls back to (none), and the batch collapses
+    # into one group -- defect #22, which this tool is how anyone would hit.
+    groups = group_by_layout(names, reader=header_reader)
     print(f"  {len(names):,} file(s) -> {len(groups)} layout(s)\n")
     for i, group in enumerate(groups, 1):
         print(f"  [{i}] {group.size:>5} file(s)  {group.key.label}")
