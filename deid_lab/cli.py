@@ -19,60 +19,32 @@ from deid_lab import __version__
 from deid_lab.logging_config import configure_logging
 from deid_lab.observer import TqdmObserver
 from deid_lab.runner import DeidRunner, RunConfig
-from deid_lab.runner import discovery, export, processing
+from deid_lab.runner import discovery
 from deid_lab.audit.logger import ReportGenerator
 from deid_lab.types import FillColor, HeaderMode, PixelMode, PixelScope
 
 logger = logging.getLogger(__name__)
 
 # ────────────────────────────────────────────────────────────
-# Helpers — moved into the library in Phase 4f
+# Helpers — moved into the library in Phase 4f, unaliased in 7k
 # ────────────────────────────────────────────────────────────
-# These were defined here. They are now in deid_lab.runner, because the runner
-# cannot import from a command-line surface that Phase 7 deletes. The private
-# names stay bound so the Phase 0b contract tests -- which call
-# cli._list_s3_objects and friends -- run unchanged against the moved code.
-_is_dicom_file = discovery.is_dicom_file
-_is_archive_file = discovery.is_archive_file
-_discover_local_files = discovery.discover_local_files
-_list_s3_objects = discovery.list_s3_objects
-_apply_filters_and_selection = discovery.apply_filters_and_selection
-
-_output_relative_key = processing.output_relative_key
-_process_s3_loose = processing.process_s3_loose
-_process_s3_archive = processing.process_s3_archive
-_process_local_dicom = processing.process_local_dicom
-_process_local_archive = processing.process_local_archive
-
-_export_csv = export.export_csv
-
+# Eleven helpers were defined here until Phase 4f moved them into
+# deid_lab.runner, because the runner cannot import from a command-line
+# surface. They stayed bound to their old private names -- _list_s3_objects
+# and friends -- so Phase 0b's 58 contract tests ran completely unchanged
+# against the relocated code, which is the evidence that the move preserved
+# behaviour.
+#
+# 7k removed them. That evidence is in the history; what the aliases did
+# afterwards was let 52 test call sites keep addressing library functions
+# through the CLI. Those call sites now name discovery/processing/export
+# directly. See tests/test_runner.py::TestTheCliIsOnlyASurface, which pins
+# both halves: the aliases are gone and the functions are not.
+#
+# ⚠️ ARCHIVE_EXTENSIONS is the one re-export left. It is public, so removing
+# it is a frozen-API break rather than a rename, and nothing reads it --
+# a Phase 9 decision, not a 7k one.
 ARCHIVE_EXTENSIONS = discovery.ARCHIVE_EXTENSIONS
-
-
-
-
-
-
-
-
-
-
-# ────────────────────────────────────────────────────────────
-# Helpers — streaming processors
-# ────────────────────────────────────────────────────────────
-
-
-
-
-
-
-
-
-
-
-# ────────────────────────────────────────────────────────────
-# Helpers — file selection & filtering
-# ────────────────────────────────────────────────────────────
 
 
 # ────────────────────────────────────────────────────────────

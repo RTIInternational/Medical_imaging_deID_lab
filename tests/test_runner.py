@@ -526,45 +526,119 @@ class TestTheZeroBContractThroughTheRunner:
 
 
 # ───────────────────────────────────────────────────────────────────────────
-class TestTheCliStillPointsAtTheseFunctions:
-    """The aliases are load-bearing: Phase 0b's 58 tests call them by name."""
+#: What ``cli.py`` re-exported from 4f until 7k, so the tests written in
+#: Phase 0b could keep calling ``cli._list_s3_objects`` against code that had
+#: moved. The move was the point; the aliases were the scaffolding that let it
+#: be proved behaviour-preserving, and they outlived their proof.
+RETIRED_CLI_ALIASES = (
+    ("_is_dicom_file", "discovery", "is_dicom_file"),
+    ("_is_archive_file", "discovery", "is_archive_file"),
+    ("_discover_local_files", "discovery", "discover_local_files"),
+    ("_list_s3_objects", "discovery", "list_s3_objects"),
+    ("_apply_filters_and_selection", "discovery", "apply_filters_and_selection"),
+    ("_output_relative_key", "processing", "output_relative_key"),
+    ("_process_s3_loose", "processing", "process_s3_loose"),
+    ("_process_s3_archive", "processing", "process_s3_archive"),
+    ("_process_local_dicom", "processing", "process_local_dicom"),
+    ("_process_local_archive", "processing", "process_local_archive"),
+    ("_export_csv", "export", "export_csv"),
+)
 
-    def test_every_alias_is_the_library_function(self):
+
+class TestTheCliIsOnlyASurface:
+    """7k. ``cli.py`` holds option declarations and dispatch, nothing else.
+
+    Phase 4f moved eleven helpers into ``deid_lab.runner`` and kept them bound
+    to their old private names here, so Phase 0b's 58 contract tests ran
+    **completely unchanged** against the relocated code -- which is the
+    evidence that the move preserved behaviour. That evidence has been in the
+    history for three phases; what the aliases did after that was let 52 test
+    call sites keep addressing library functions through a command-line
+    module.
+
+    ⚠️ **They were re-exports, not wrappers, and no test ever patched one.**
+    So retiring them is a rename at the call sites and nothing else -- checked
+    before doing it, because an alias used as a ``monkeypatch`` target would
+    have made this a behaviour change: patching ``cli._list_s3_objects`` does
+    not affect a caller that reached ``discovery.list_s3_objects`` directly.
+    """
+
+    @pytest.mark.parametrize("alias,module,_name", RETIRED_CLI_ALIASES,
+                             ids=[a for a, _, _ in RETIRED_CLI_ALIASES])
+    def test_the_alias_is_gone(self, alias, module, _name):
         from deid_lab import cli
-        from deid_lab.runner import discovery, export, processing
 
-        assert cli._is_dicom_file is discovery.is_dicom_file
-        assert cli._is_archive_file is discovery.is_archive_file
-        assert cli._discover_local_files is discovery.discover_local_files
-        assert cli._list_s3_objects is discovery.list_s3_objects
-        assert (cli._apply_filters_and_selection
-                is discovery.apply_filters_and_selection)
-        assert cli._output_relative_key is processing.output_relative_key
-        assert cli._process_s3_loose is processing.process_s3_loose
-        assert cli._process_s3_archive is processing.process_s3_archive
-        assert cli._process_local_dicom is processing.process_local_dicom
-        assert cli._process_local_archive is processing.process_local_archive
-        assert cli._export_csv is export.export_csv
+        assert not hasattr(cli, alias), (
+            f"cli.{alias} is back. It belongs to deid_lab.runner.{module}; "
+            f"reaching it through the CLI is what 7k removed."
+        )
 
-    def test_the_cli_no_longer_defines_them(self):
-        """An alias shadowed by a re-added definition would be silent."""
+    @pytest.mark.parametrize("_alias,module,name", RETIRED_CLI_ALIASES,
+                             ids=[n for _, _, n in RETIRED_CLI_ALIASES])
+    def test_the_library_function_is_still_there(self, _alias, module, name):
+        """The other half. "Gone from cli" must not become "gone".
+
+        ⚠️ **Redundant today, and kept deliberately.** A mutation replacing
+        this body with ``assert True`` **survived**: every one of the eleven
+        has an in-library caller the suite exercises, so deleting one breaks
+        something else first. Three of them -- ``is_dicom_file``,
+        ``is_archive_file`` and ``process_local_dicom`` -- have no direct call
+        site in ``tests/`` at all and are reached only through
+        ``discover_local_files`` and the runner, which is exactly as true
+        before 7k as after it: their only previous mention was the alias
+        identity assertion this replaced.
+
+        It stays because it is what makes the assertion above mean something.
+        ``test_the_alias_is_gone`` passes just as happily if the function was
+        deleted outright, and "the coupling is gone because the feature is"
+        is not the outcome 7k wanted.
+        """
+        import importlib
+
+        assert callable(getattr(
+            importlib.import_module(f"deid_lab.runner.{module}"), name))
+
+    def test_the_cli_defines_none_of_them(self):
+        """A re-added definition, rather than a re-added alias, is as bad."""
         import ast
         import inspect
 
         from deid_lab import cli
 
-        defined = {
-            n.name for n in ast.parse(
-                inspect.getsource(cli)).body
-            if isinstance(n, ast.FunctionDef)
-        }
-        moved = {"_is_dicom_file", "_is_archive_file", "_discover_local_files",
-                 "_list_s3_objects", "_apply_filters_and_selection",
-                 "_output_relative_key", "_process_s3_loose",
-                 "_process_s3_archive", "_process_local_dicom",
-                 "_process_local_archive", "_export_csv"}
+        tree = ast.parse(inspect.getsource(cli))
+        defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+        retired = {a for a, _, _ in RETIRED_CLI_ALIASES}
+        assert not (defined & retired), f"redefined in cli.py: {defined & retired}"
 
-        assert not (defined & moved), f"redefined in cli.py: {defined & moved}"
+    def test_no_test_reaches_a_private_name_on_the_cli(self):
+        """The reason the aliases survived: 52 call sites addressed them.
+
+        A new test written against ``cli._something`` would recreate the
+        coupling one line at a time, and each line looks harmless.
+
+        ⚠️ **By AST, not by grep.** The first version searched the text and
+        found three hits in this very class -- the docstrings above, which
+        name the retired aliases in order to explain them. A guard that
+        cannot be described without tripping itself is a guard nobody keeps.
+        """
+        import ast
+        import pathlib
+
+        offenders = []
+        for path in sorted(pathlib.Path(__file__).resolve().parent
+                           .glob("test_*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Attribute)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id in ("cli", "cli_mod")
+                        and node.attr.startswith("_")):
+                    offenders.append(f"{path.name}:{node.lineno} "
+                                     f"{node.value.id}.{node.attr}")
+        assert not offenders, (
+            f"reaching into the CLI's privates at {offenders}; call the "
+            f"library function instead"
+        )
 
     def test_the_cli_reports_an_empty_selection_and_stops(self, recipe,
                                                           tmp_path):

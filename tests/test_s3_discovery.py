@@ -42,8 +42,8 @@ import pytest
 from moto import mock_aws
 
 from conftest import dataset_bytes, make_dataset
-from deid_lab import cli
 from deid_lab.pipeline.batch import BatchPipeline
+from deid_lab.runner import discovery, processing
 from deid_lab.types import FileAuditLog
 from deid_lab.utils.dicom_detection import (
     DICOM_EXTENSIONS,
@@ -64,7 +64,7 @@ def dicom_bytes() -> bytes:
     return dataset_bytes(make_dataset(rows=8, cols=8))
 
 
-# The resolution flags ``cli._output_relative_key`` reads off the pipeline,
+# The resolution flags ``processing.output_relative_key`` reads off the pipeline,
 # with the same defaults ``BatchPipeline`` gives them.  Kept as a dict so the
 # guard below can check both the names and the defaults in one place.
 RESOLUTION_FLAGS = {
@@ -345,7 +345,7 @@ class TestLocalDiscovery:
 
     def test_cli_discovery_separates_archives(self, tmp_path):
         self._tree(tmp_path)
-        dicoms, archives = cli._discover_local_files(str(tmp_path))
+        dicoms, archives = discovery.discover_local_files(str(tmp_path))
 
         assert [os.path.basename(a) for a in archives] == ["archive.zip"]
         assert "scan.dcm" in {os.path.basename(d) for d in dicoms}
@@ -361,7 +361,7 @@ class TestLocalDiscovery:
         ``BatchPipeline`` always passed the full path and got this right.
         """
         self._tree(tmp_path)
-        dicoms, _ = cli._discover_local_files(str(tmp_path))
+        dicoms, _ = discovery.discover_local_files(str(tmp_path))
 
         assert "IMG00412123" in {os.path.basename(d) for d in dicoms}
 
@@ -381,7 +381,7 @@ class TestLocalDiscovery:
         (elsewhere / "IMG00412123").write_bytes(b"not dicom at all")
         monkeypatch.chdir(elsewhere)
 
-        dicoms, _ = cli._discover_local_files(str(tmp_path))
+        dicoms, _ = discovery.discover_local_files(str(tmp_path))
 
         found = {os.path.basename(d) for d in dicoms}
         assert "IMG00412123" in found
@@ -412,7 +412,7 @@ class TestLocalDiscovery:
         archive = self._zip(tmp_path / "study.zip")
         pipeline = StubPipeline()
 
-        audits = cli._process_local_archive(
+        audits = processing.process_local_archive(
             str(archive), pipeline, str(tmp_path / "out"), "scan")
 
         processed = {os.path.basename(a.file_path) for a in audits}
@@ -426,7 +426,7 @@ class TestLocalDiscovery:
         put(s3, key, archive.read_bytes())
         pipeline = StubPipeline()
 
-        audits = cli._process_s3_archive(
+        audits = processing.process_s3_archive(
             BUCKET, key, pipeline, s3, f"s3://{BUCKET}/deID/out/", "scan")
 
         processed = {os.path.basename(a.file_path) for a in audits}
@@ -451,7 +451,7 @@ class TestS3Listing:
 
     def test_splits_loose_dicom_from_archives(self, s3):
         self._populate(s3)
-        loose, archives, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, archives, _ = discovery.list_s3_objects(BUCKET, self.PREFIX, None, s3)
 
         assert sorted(os.path.basename(k) for k in loose) == [
             "0575_138_106.dcm", "0575_138_28.dcm", "1.2.840.113619.2.55",
@@ -460,7 +460,7 @@ class TestS3Listing:
 
     def test_non_dicom_and_folder_markers_are_skipped(self, s3):
         self._populate(s3)
-        loose, archives, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, archives, _ = discovery.list_s3_objects(BUCKET, self.PREFIX, None, s3)
         every = loose + archives
 
         assert not any(k.endswith("/") for k in every)
@@ -468,14 +468,14 @@ class TestS3Listing:
 
     def test_prefix_scopes_the_listing(self, s3):
         self._populate(s3)
-        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, _, _ = discovery.list_s3_objects(BUCKET, self.PREFIX, None, s3)
 
         assert all(k.startswith(self.PREFIX) for k in loose)
         assert not any("other/" in k for k in loose)
 
     def test_exclude_dir_removes_a_subtree(self, s3):
         self._populate(s3)
-        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, "Visit_1", s3)
+        loose, _, _ = discovery.list_s3_objects(BUCKET, self.PREFIX, "Visit_1", s3)
 
         assert not any("Visit_1" in k for k in loose)
         assert any("1.2.840" in k for k in loose), "sibling subtree survives"
@@ -489,7 +489,7 @@ class TestS3Listing:
         RunConfig.validate() must catch in Phase 4.
         """
         self._populate(s3)
-        loose, archives, _ = cli._list_s3_objects(BUCKET, self.PREFIX, "deID", s3)
+        loose, archives, _ = discovery.list_s3_objects(BUCKET, self.PREFIX, "deID", s3)
 
         assert loose == [] and archives == []
 
@@ -512,7 +512,7 @@ class TestS3Listing:
         (tmp_path / "NOTES00412123").write_bytes(dicom_bytes())
         monkeypatch.chdir(tmp_path)
 
-        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, _, _ = discovery.list_s3_objects(BUCKET, self.PREFIX, None, s3)
 
         assert not any(k.endswith("NOTES00412123") for k in loose), (
             "classified from the decoy on disk, not from the object"
@@ -529,7 +529,7 @@ class TestS3Listing:
         """
         for i in range(1001):
             put(s3, f"{self.PREFIX}bulk/img{i:05d}.dcm", b"x")
-        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX + "bulk/", None, s3)
+        loose, _, _ = discovery.list_s3_objects(BUCKET, self.PREFIX + "bulk/", None, s3)
 
         assert len(loose) == 1001, "paginator must follow continuation tokens"
 
@@ -542,7 +542,7 @@ class TestS3Listing:
         unrecognised key and keeps those carrying DICM at offset 128.
         """
         put(s3, self.PREFIX + "21/IMG00412123", dicom_bytes())
-        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, _, _ = discovery.list_s3_objects(BUCKET, self.PREFIX, None, s3)
 
         assert any(k.endswith("IMG00412123") for k in loose)
 
@@ -566,7 +566,7 @@ class TestS3Listing:
 
         s3.get_object = recording_get
         try:
-            loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+            loose, _, _ = discovery.list_s3_objects(BUCKET, self.PREFIX, None, s3)
         finally:
             s3.get_object = real_get
 
@@ -575,7 +575,7 @@ class TestS3Listing:
 
     def test_a_non_dicom_key_survives_the_probe_as_skipped(self, s3):
         put(s3, self.PREFIX + "21/README", b"plain text, no preamble")
-        loose, _, skipped = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, _, skipped = discovery.list_s3_objects(BUCKET, self.PREFIX, None, s3)
 
         assert not any(k.endswith("README") for k in loose)
         assert skipped == 1
@@ -598,7 +598,7 @@ class TestS3Listing:
 
         s3.get_object = failing_get
         try:
-            loose, _, skipped = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+            loose, _, skipped = discovery.list_s3_objects(BUCKET, self.PREFIX, None, s3)
         finally:
             s3.get_object = real_get
 
@@ -613,7 +613,7 @@ class TestS3Listing:
         real_get = s3.get_object
         s3.get_object = lambda **kw: (calls.append(kw), real_get(**kw))[1]
         try:
-            loose, _, skipped = cli._list_s3_objects(
+            loose, _, skipped = discovery.list_s3_objects(
                 BUCKET, self.PREFIX, None, s3, probe_magic=False)
         finally:
             s3.get_object = real_get
@@ -630,7 +630,7 @@ class TestS3Listing:
         could equally mean a wrong prefix, a wrong filter or a disabled probe.
         """
         self._populate(s3)
-        loose, archives, skipped = cli._list_s3_objects(
+        loose, archives, skipped = discovery.list_s3_objects(
             BUCKET, self.PREFIX, None, s3)
 
         # _populate's only unrecognised key under the prefix is notes.txt;
@@ -659,7 +659,7 @@ class TestS3Listing:
             put(s3, probed, dicom_bytes())
             expected += [named, probed]
 
-        loose, _, _ = cli._list_s3_objects(BUCKET, self.PREFIX, None, s3)
+        loose, _, _ = discovery.list_s3_objects(BUCKET, self.PREFIX, None, s3)
 
         assert loose == sorted(expected)
         assert loose == sorted(loose), "sorted, so selection by index is stable"
@@ -685,7 +685,7 @@ class TestOutputKeyMapping:
         put(s3, key, dicom_bytes())
         pipeline = StubPipeline()
 
-        cli._process_s3_loose(
+        processing.process_s3_loose(
             BUCKET, key, pipeline, s3, self.OUT_PREFIX, "scan",
             input_prefix=self.IN_PREFIX,
         )
@@ -700,7 +700,7 @@ class TestOutputKeyMapping:
         put(s3, key, dicom_bytes())
         pipeline = StubPipeline()
 
-        cli._process_s3_loose(
+        processing.process_s3_loose(
             BUCKET, key, pipeline, s3, self.OUT_PREFIX, "scan",
             input_prefix=self.IN_PREFIX,
         )
@@ -712,7 +712,7 @@ class TestOutputKeyMapping:
         put(s3, key, dicom_bytes())
         pipeline = StubPipeline()
 
-        cli._process_s3_loose(BUCKET, key, pipeline, s3, self.OUT_PREFIX, "scan")
+        processing.process_s3_loose(BUCKET, key, pipeline, s3, self.OUT_PREFIX, "scan")
 
         assert pipeline.source_paths == [key], "still a key, never the URI"
 
@@ -722,7 +722,7 @@ class TestOutputKeyMapping:
         put(s3, key, dicom_bytes())
         pipeline = StubPipeline()
 
-        audit = cli._process_s3_loose(BUCKET, key, pipeline, s3, None, "scan")
+        audit = processing.process_s3_loose(BUCKET, key, pipeline, s3, None, "scan")
 
         assert audit.file_path == f"s3://{BUCKET}/{key}"
         assert pipeline.calls, "the file was still processed"
@@ -747,7 +747,7 @@ class TestOutputKeyMapping:
         put(s3, key, dicom_bytes())
         pipeline = StubPipeline()
 
-        cli._process_s3_loose(
+        processing.process_s3_loose(
             BUCKET, key, pipeline, s3, self.OUT_PREFIX, "scan",
             input_prefix=self.IN_PREFIX,
         )
@@ -770,7 +770,7 @@ class TestOutputKeyMapping:
         key = self.IN_PREFIX + "21/Visit_1/img.dcm"
         put(s3, key, dicom_bytes())
 
-        cli._process_s3_loose(
+        processing.process_s3_loose(
             BUCKET, key, StubPipeline(), s3, self.OUT_PREFIX, "redact")
 
         written = [o["Key"] for o in s3.list_objects_v2(
@@ -787,7 +787,7 @@ class TestOutputKeyMapping:
         for patient in ("21", "22"):
             key = f"{self.IN_PREFIX}{patient}/Visit_1/IMG001.dcm"
             put(s3, key, dicom_bytes())
-            cli._process_s3_loose(
+            processing.process_s3_loose(
                 BUCKET, key, StubPipeline(), s3, self.OUT_PREFIX, "redact",
                 input_prefix=self.IN_PREFIX,
             )
@@ -812,7 +812,7 @@ class TestOutputKeyMapping:
         key = self.IN_PREFIX + "21/Visit_1/img.dcm"
         put(s3, key, dicom_bytes())
 
-        cli._process_s3_loose(
+        processing.process_s3_loose(
             BUCKET, key, StubPipeline(), s3, self.OUT_PREFIX, "redact",
             input_prefix=self.IN_PREFIX,
         )
@@ -831,7 +831,7 @@ class TestOutputKeyMapping:
         key = self.IN_PREFIX + "21/Visit_1/img.dcm"
         put(s3, key, dicom_bytes())
 
-        cli._process_s3_loose(
+        processing.process_s3_loose(
             BUCKET, key, StubPipeline(), s3, f"s3://{BUCKET}/{self.IN_PREFIX}",
             "redact", input_prefix=self.IN_PREFIX,
         )
@@ -848,7 +848,7 @@ class TestOutputKeyMapping:
         put(s3, key, dataset_bytes(make_dataset(
             rows=8, cols=8, patient_id=patient_id)))
 
-        cli._process_s3_loose(
+        processing.process_s3_loose(
             BUCKET, key, StubPipeline(**flags), s3, self.OUT_PREFIX, "redact",
             input_prefix=self.IN_PREFIX,
         )
@@ -908,7 +908,7 @@ class TestOutputKeyMapping:
         key = self.IN_PREFIX + "0575/Visit_1/img.dcm"
         put(s3, key, dicom_bytes())
 
-        audit = cli._process_s3_loose(
+        audit = processing.process_s3_loose(
             BUCKET, key, StubPipeline(skips=True), s3, self.OUT_PREFIX,
             "redact", input_prefix=self.IN_PREFIX,
         )
@@ -941,7 +941,7 @@ class TestOutputKeyMapping:
         put(s3, key, dataset_bytes(make_dataset(
             rows=8, cols=8, patient_id="0575")))
 
-        cli._process_s3_loose(
+        processing.process_s3_loose(
             BUCKET, key, StubPipeline(
                 lookup_table_dict={"0575": "BLIND_0001"},
                 replace_path_ids=True,
@@ -954,7 +954,7 @@ class TestOutputKeyMapping:
 
     def test_a_read_failure_returns_a_failed_audit_not_an_exception(self, s3):
         """A missing key is absorbed into the audit so a batch run continues."""
-        audit = cli._process_s3_loose(
+        audit = processing.process_s3_loose(
             BUCKET, self.IN_PREFIX + "missing.dcm", StubPipeline(), s3,
             self.OUT_PREFIX, "redact")
 
@@ -975,17 +975,17 @@ class TestFilterAndSelection:
     ]
 
     def test_no_filters_returns_everything(self):
-        out = cli._apply_filters_and_selection(
+        out = discovery.apply_filters_and_selection(
             list(self.POOL), (), True, 0, None, None)
         assert out == self.POOL
 
     def test_require_all_terms(self):
-        out = cli._apply_filters_and_selection(
+        out = discovery.apply_filters_and_selection(
             list(self.POOL), ("SER00168", "IMG00021"), True, 0, None, None)
         assert out == ["VISIT01/21/SER00168/IMG00021.dcm"]
 
     def test_require_any_term(self):
-        out = cli._apply_filters_and_selection(
+        out = discovery.apply_filters_and_selection(
             list(self.POOL), ("SER00170", "IMG00022"), False, 0, None, None)
         assert out == [
             "VISIT01/21/SER00168/IMG00022.dcm",
@@ -993,27 +993,27 @@ class TestFilterAndSelection:
         ]
 
     def test_filters_are_case_insensitive(self):
-        out = cli._apply_filters_and_selection(
+        out = discovery.apply_filters_and_selection(
             list(self.POOL), ("ser00168",), True, 0, None, None)
         assert len(out) == 2
 
     def test_start_index_and_max_files_window(self):
-        out = cli._apply_filters_and_selection(
+        out = discovery.apply_filters_and_selection(
             list(self.POOL), (), True, 1, 2, None)
         assert out == self.POOL[1:3]
 
     def test_file_indices_override_the_window(self):
-        out = cli._apply_filters_and_selection(
+        out = discovery.apply_filters_and_selection(
             list(self.POOL), (), True, 99, 1, "0,3")
         assert out == [self.POOL[0], self.POOL[3]]
 
     def test_out_of_range_indices_are_dropped_silently(self):
-        out = cli._apply_filters_and_selection(
+        out = discovery.apply_filters_and_selection(
             list(self.POOL), (), True, 0, None, "0,99")
         assert out == [self.POOL[0]]
 
     def test_filters_apply_before_selection(self):
         """Indices address the filtered pool, not the original."""
-        out = cli._apply_filters_and_selection(
+        out = discovery.apply_filters_and_selection(
             list(self.POOL), ("VISIT01",), True, 0, None, "2")
         assert out == ["VISIT01/22/SER00169/IMG00021.dcm"]
