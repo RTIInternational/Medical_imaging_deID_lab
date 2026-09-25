@@ -98,7 +98,7 @@ def main():
     
     print("\nFor full usage, run:")
     print("  python -m deid_lab --help")
-    print("  python examples/archive_processing.py --help")
+    print("  python -m deid_lab redact --help")
 
 if __name__ == "__main__":
     main()

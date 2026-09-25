@@ -201,7 +201,7 @@ deid-lab report \
 ### See Also: Custom PII Regex Workflow
 
 - Custom regex documentation: [README → Custom Regex PII Patterns](../README.md#custom-regex-pii-patterns)
-- Toggle-based Python example: [examples/pipeline_all_features_toggle.py](examples/pipeline_all_features_toggle.py)
+- Toggle-based Python example: [examples/archive/pipeline_all_features_toggle.py](examples/archive/pipeline_all_features_toggle.py) — **retired**; its block of module-level toggles is what `RunConfig` replaced
 - Pattern template generator: [examples/generate_custom_pii_patterns_template.py](examples/generate_custom_pii_patterns_template.py)
 - Starter pattern files:
   - [examples/custom_pii_patterns.example.json](examples/custom_pii_patterns.example.json)

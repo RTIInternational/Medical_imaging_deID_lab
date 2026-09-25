@@ -12,8 +12,11 @@ raises on every display update. Without :class:`SafeObserver` that kills a
 de-identification run partway through, with a traceback about a progress bar.
 
 **The default is still a terminal bar.** ``run_job`` has six call sites in
-``cloud_parallel_example.ipynb`` and one in ``examples/archive_processing.py``
-that get a bar today and pass no observer, so ``None`` cannot mean silence.
+``cloud_parallel_example.ipynb`` and one in
+``examples/archive/archive_processing.py`` that get a bar today and pass no
+observer, so ``None`` cannot mean silence. (Both are retired as of 7j's
+archiving; the guarantee stands on its own and the call sites are the evidence
+for why it was written.)
 """
 from __future__ import annotations
 
