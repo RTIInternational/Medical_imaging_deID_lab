@@ -71,6 +71,18 @@ dev = [
     "mypy>=1.0.0",
     "sphinx>=7.0.0",
     "sphinx-rtd-theme>=1.3.0",
+    # examples/configure_and_run.ipynb displays its review renders inline, and
+    # tests/test_configuration_notebook.py executes that notebook's imports.
+    "matplotlib>=3.7.0",
+]
+
+# What examples/configure_and_run.ipynb needs beyond the library itself.
+# It was previously assumed: matplotlib happened to be installed here and was
+# declared nowhere, so the notebook worked on this machine and on no other.
+notebook = [
+    "matplotlib>=3.7.0",
+    "ipykernel>=6.25.0",
+    "notebook>=7.0.0",
 ]
 
 [project.scripts]

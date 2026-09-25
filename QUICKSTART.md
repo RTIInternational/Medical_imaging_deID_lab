@@ -43,6 +43,30 @@ deid-lab --version
 python examples/quickstart.py
 ```
 
+## The notebook
+
+**[`examples/configure_and_run.ipynb`](examples/configure_and_run.ipynb) is
+the source of truth for how a run is configured.** One cell holds every
+setting; the rest of the notebook reads that cell and nothing else.
+
+It works in the order you actually want: group the batch by layout from one
+cheap header read per file, review the headers, review the pixels on a sample
+of each layout with every detection drawn on the frame, and only then run the
+whole batch. The sample is read by the same OCR engine and classifier the run
+will use, so what you look at is what will happen.
+
+```bash
+pip install -e ".[notebook]"
+jupyter notebook examples/configure_and_run.ipynb
+```
+
+⚠️ **Its outputs are PHI** — original tag values, and pictures of burned-in
+patient banners. Clear all outputs before saving the file, and point
+`REVIEW_DIR` outside any git repository.
+
+Every notebook under `examples/archive/` is retired. Each carried its own copy
+of the pipeline and they had drifted from each other and from the library.
+
 ## Basic Usage
 
 ### Command Line
@@ -201,6 +225,7 @@ deid-lab report \
 ### See Also: Custom PII Regex Workflow
 
 - Custom regex documentation: [README → Custom Regex PII Patterns](../README.md#custom-regex-pii-patterns)
+- Configuration notebook: [examples/configure_and_run.ipynb](examples/configure_and_run.ipynb) — the supported way to set `custom_pii_patterns` alongside everything else
 - Toggle-based Python example: [examples/archive/pipeline_all_features_toggle.py](examples/archive/pipeline_all_features_toggle.py) — **retired**; its block of module-level toggles is what `RunConfig` replaced
 - Pattern template generator: [examples/generate_custom_pii_patterns_template.py](examples/generate_custom_pii_patterns_template.py)
 - Starter pattern files:

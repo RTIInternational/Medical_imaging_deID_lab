@@ -52,6 +52,7 @@ much else.
 from __future__ import annotations
 
 import logging
+import os
 from collections import Counter
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -284,6 +285,8 @@ def group_rows(
 def tags_from_recipe(recipe) -> List[str]:
     """Which header tags a review should report, from the recipe itself.
 
+    Takes a parsed ``Recipe`` **or the path to one**, which it parses.
+
     "The headers we care about" is a question the recipe has already answered:
     every BLANK and REPLACE names one. ``PatientID`` and ``PatientName`` are
     added because the production recipe omits them *deliberately* -- the
@@ -292,9 +295,28 @@ def tags_from_recipe(recipe) -> List[str]:
 
     Asking the recipe rather than keeping a second list is the same choice
     ``_record_header_values`` makes, for the same reason: two lists drift.
+
+    ⚠️ **A path used to be accepted silently and answer wrongly.** The body
+    was ``getattr(recipe, "header_actions", [])``, so a string has no header
+    actions, the default fires, and the function returns exactly
+    ``["PatientID", "PatientName"]`` -- a two-tag review, no error, no
+    warning, and a plausible-looking result. ``cfg.recipe_path`` is the
+    obvious thing to reach for; accepting it is better than tolerating it,
+    and anything that is neither now raises rather than under-reporting.
     """
+    if isinstance(recipe, (str, os.PathLike)):
+        from deid_lab.recipe.parser import RecipeParser
+
+        recipe = RecipeParser().parse(str(recipe))
+    if not hasattr(recipe, "header_actions"):
+        raise TypeError(
+            f"tags_from_recipe wants a Recipe or a path to one, not "
+            f"{type(recipe).__name__}. Without header actions it can only "
+            f"report PatientID and PatientName, which would look like an "
+            f"answer."
+        )
     names = ["PatientID", "PatientName"]
-    names += [action.tag_name for action in getattr(recipe, "header_actions", [])]
+    names += [action.tag_name for action in recipe.header_actions]
     return list(dict.fromkeys(names))
 
 

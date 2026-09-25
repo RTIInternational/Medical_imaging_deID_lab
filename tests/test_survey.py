@@ -424,6 +424,60 @@ class TestTagsFromRecipe:
         assert tags == ["PatientID", "PatientName"]
 
 
+class TestARecipePathIsAccepted:
+    """7i. ``cfg.recipe_path`` is the obvious thing to reach for.
+
+    The body was ``getattr(recipe, "header_actions", [])``, so a *string* has
+    no header actions, the default fires, and the function returns exactly
+    ``["PatientID", "PatientName"]`` -- a two-tag review, no error, no
+    warning, and a result that looks like an answer. Accepting the path is
+    better than tolerating it; anything that is neither now raises.
+    """
+
+    def _written(self, tmp_path, *tags):
+        lines = ["%header"] + [f"BLANK {t}" for t in tags]
+        path = tmp_path / "r.dicom"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def test_a_path_string_is_parsed(self, tmp_path):
+        path = self._written(tmp_path, "InstitutionName", "StudyDate")
+        assert tags_from_recipe(str(path)) == [
+            "PatientID", "PatientName", "InstitutionName", "StudyDate"]
+
+    def test_a_pathlib_path_is_parsed(self, tmp_path):
+        path = self._written(tmp_path, "InstitutionName")
+        assert tags_from_recipe(path) == [
+            "PatientID", "PatientName", "InstitutionName"]
+
+    def test_a_path_and_its_parsed_recipe_agree(self, tmp_path):
+        """The two spellings must not be two answers."""
+        from deid_lab.recipe.parser import RecipeParser
+
+        path = self._written(tmp_path, "InstitutionName", "StudyDate")
+        assert tags_from_recipe(path) == tags_from_recipe(
+            RecipeParser().parse(str(path)))
+
+    def test_the_silent_two_tag_answer_is_gone(self, tmp_path):
+        """The regression itself: a real recipe path must not give the pair."""
+        path = self._written(tmp_path, "InstitutionName")
+        assert tags_from_recipe(str(path)) != ["PatientID", "PatientName"]
+
+    @pytest.mark.parametrize("junk", [None, 42, {"header_actions": []}, []])
+    def test_something_that_is_neither_raises(self, junk):
+        """Under-reporting is the failure; raising is how it stops.
+
+        A dict *looks* like a recipe and has no ``header_actions`` attribute,
+        which is precisely the shape that used to answer with the pair.
+        """
+        with pytest.raises(TypeError, match="Recipe or a path"):
+            tags_from_recipe(junk)
+
+    def test_a_missing_file_raises_from_the_parser(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            tags_from_recipe(str(tmp_path / "nope.dicom"))
+
+
 class TestFormatValues:
     def _values(self, n_distinct):
         rows = [SurveyRow(name=str(i), fields={"T": f"v{i}"})
