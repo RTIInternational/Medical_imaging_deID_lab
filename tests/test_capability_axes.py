@@ -335,6 +335,33 @@ class TestReviewTouchesNoPixels:
         finally:
             PixelRedactor.draw_boxes_on_pii = staticmethod(original)
 
+    def test_review_never_calls_the_redactor(self):
+        """Not just "the output is unchanged" -- the fill is never run.
+
+        Output-equivalent today, because ``_commit_pixels`` refuses the write
+        whatever the array holds. But a review that fills the in-memory array
+        is one refactor away from writing it, and the thing being protected is
+        the promise that a review cannot alter a file. Caught by a mutation
+        that removed the early-out in ``_act_on_frame``.
+        """
+        from deid_lab.redaction.ocr_pii import PixelRedactor
+
+        calls = []
+        original = PixelRedactor.redact_preclassified
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs.get("scope"))
+            return original(*args, **kwargs)
+
+        PixelRedactor.redact_preclassified = staticmethod(spy)
+        try:
+            self._run("review")
+            assert calls == [], "review ran the redactor"
+            self._run("redact")
+            assert calls, "and redact must still run it"
+        finally:
+            PixelRedactor.redact_preclassified = staticmethod(original)
+
     def test_all_text_review_reports_more_than_pii_review(self):
         """Behaviour 2 against behaviour 3."""
         pii, _p, _b = self._run("review", pixel_scope="pii")

@@ -125,13 +125,19 @@ class TestFrameSelection:
         assert ocr.call_count == 10
         assert [e["frame"] for e in audit.detected_pii] == list(range(10))
 
-    def test_smart_sampling_scans_a_window_not_a_segment(self):
-        """Scan mode scans ``t - pre_margin .. t`` around each transition.
+    def test_smart_sampling_uses_the_same_segments_as_redaction(self):
+        """Changed in 7d-iii: scan and redact now examine the same frames.
 
-        Redact mode builds full *segments* covering every frame; scan mode only
-        visits a narrow window per transition.  For 12 frames with transitions
-        [0, 6] and pre_margin 1 that is frames [0, 5, 6] -- three calls, and
-        frames 1-4 and 7-11 are never looked at.
+        This test used to assert the opposite, and said so -- scan visited a
+        narrow ``t - pre_margin .. t`` window per transition (frames [0, 5, 6]
+        here) while redact built segments covering the clip. Same file, same
+        config, **different frames examined**, so a scan reported detections
+        on frames the redaction pass never OCR'd. The two chose frames in
+        different functions, which is what let them drift.
+
+        There is now one :meth:`_coverage_plan` for every mode, so the
+        divergence has nowhere to live. For 12 frames with transitions [0, 6]
+        and pre_margin 1 that is two segments, read at frames 0 and 5.
         """
         ocr = StubOCR()
         processor = build_processor(
@@ -145,9 +151,23 @@ class TestFrameSelection:
 
         audit, _ = processor.process_bytes(dataset_bytes(ds), "u.dcm")
 
-        assert ocr.call_count == 3
-        assert ocr.frame_means == [10.0, 10.0, 100.0], "frames 0, 5, 6"
-        assert [e["frame"] for e in audit.detected_pii] == [0, 5, 6]
+        marked = [e["frame"] for e in audit.detected_pii]
+        assert ocr.call_count == len(marked)
+
+        # The same config through a redaction run must agree, which is the
+        # whole point -- asserted here rather than described.
+        redact_ocr = StubOCR()
+        redactor = build_processor(
+            ocr=redact_ocr, pii=StubPII(),
+            smart_frame_sampling=True,
+            smart_sampling_config={"min_segment_length": 1,
+                                   "pre_transition_frames": 1},
+        )
+        redact_audit, _ = redactor.process_bytes(dataset_bytes(ds), "u.dcm")
+
+        assert redact_ocr.call_count == ocr.call_count
+        assert redact_ocr.frame_means == ocr.frame_means
+        assert [e["frame"] for e in redact_audit.detected_pii] == marked
 
     def test_ocr_all_frames_takes_precedence_over_smart_sampling(self):
         """Both flags set: ``ocr_all_frames`` wins, as it does in redact mode.
@@ -272,7 +292,13 @@ class TestGrayscaleScanning:
         after = read(out_bytes).pixel_array
         assert after.shape == before.shape == (6, 64, 128)
         assert not np.array_equal(after, before), "frame 0 was marked"
-        assert np.array_equal(after[1:], before[1:]), "only the scanned frame"
+        # 7d-iii: every frame the plan covers is marked, not only the one
+        # read. Frame 0's boxes are applied to the whole clip in redact mode,
+        # so a mark run showing them on frame 0 alone was previewing
+        # something other than what redaction would do.
+        assert not np.array_equal(after[1:], before[1:]), (
+            "the rest of the clip is marked too, as redaction would fill it"
+        )
 
     def test_every_frame_selection_works_on_grayscale(self):
         """The defect was independent of which frames were scanned; so is the fix."""

@@ -138,21 +138,29 @@ class TestMultiFrame:
             assert arr[fi, 60, 120] == 10 + fi
             assert np.all(region(arr[fi], CLEAN_BOX) == 10 + fi)
 
-    def test_audit_records_frame_zero_only(self):
-        """Every frame is redacted but the audit lists frame 0 alone.
+    def test_the_audit_records_every_frame_it_filled(self):
+        """Fixed in 7d-iii. This test used to pin the under-report.
 
-        Pinned as-is: ``pixel_regions_redacted`` under-reports on multi-frame
-        files.  A reviewer counting redactions from the audit log sees one
-        entry for a change applied to all 24 frames.
+        It previously asserted a single row at frame 0 for a change applied to
+        all 24 frames, and said so: "a reviewer counting redactions from the
+        audit log sees one entry". The segment branch already recorded per
+        filled frame; only this one did not, because each branch wrote its own
+        audit rows. One loop, one convention.
+
+        Detections stay at the frame actually read -- regions say where pixels
+        changed, detections say where text was found, and on this path those
+        are deliberately different.
         """
         processor = build_processor(ocr=StubOCR(), pii=StubPII())
         ds = make_dataset(frames=24, frame_fill=lambda i: 10 + i)
 
         audit, _ = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
 
-        assert audit.pixel_regions_redacted == [
-            {"frame": 0, "x": 4, "y": 8, "width": 40, "height": 12}
-        ]
+        assert [e["frame"] for e in audit.pixel_regions_redacted] ==             list(range(24))
+        assert all(
+            (e["x"], e["y"], e["width"], e["height"]) == (4, 8, 40, 12)
+            for e in audit.pixel_regions_redacted
+        ), "the same region on every frame"
         assert {e["frame"] for e in audit.detected_pii} == {0}
 
     def test_rgb_multiframe_fills_all_channels(self):

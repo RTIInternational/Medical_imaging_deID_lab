@@ -229,6 +229,29 @@ class TestModifiedPixelsStillGetDecompressed:
         assert out.file_meta.TransferSyntaxUID == RLELossless
         assert audit.pixel_regions_redacted == []
 
+    def test_a_mark_run_that_selects_nothing_leaves_the_file_alone(self):
+        """#23's fifth route, through marking.
+
+        ``draw_boxes_on_pii`` returns a copy whether or not it drew anything.
+        Assigning that copy back reports ``pixel_modified=True``, so a
+        compressed file with no PII in scope is decompressed for a change that
+        did not happen. ``_act_on_frame`` checks the selection first.
+        """
+        from conftest import StubOCR, StubPII, TextBox
+        from conftest import build_processor as bp
+
+        ds, _arr = _compressed()
+        before = bytes(ds.PixelData)
+
+        clean = [TextBox(x=0, y=0, width=6, height=4, text="HR 72")]
+        processor = bp(ocr=StubOCR(boxes=clean), pii=StubPII(),
+                       pixel_mode="mark")
+        _audit, payload = processor.process_bytes(dataset_bytes(ds), "unit.dcm")
+
+        out = read_back(payload)
+        assert bytes(out.PixelData) == before
+        assert out.file_meta.TransferSyntaxUID == RLELossless
+
     def test_requesting_compression_still_transcodes_an_untouched_file(self):
         """Nothing modified the pixels, but the caller asked for a re-encode."""
         ds = make_dataset(rows=16, cols=16)

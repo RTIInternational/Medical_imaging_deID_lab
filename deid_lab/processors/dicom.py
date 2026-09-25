@@ -1058,155 +1058,107 @@ class DICOMProcessor:
                 )
         return text_boxes
 
-    def _scan_and_mark(
+    # ── one coverage plan, one loop ──────────────────────────────────────
+    #
+    # Phase 7d-iii. These replace four branches -- _scan_and_mark,
+    # _redact_every_frame, _redact_by_segment and _redact_from_frame_zero --
+    # which differed in three ways and agreed on everything else. Each chose
+    # its own frames, each acted on them, each recorded what it did.
+    #
+    # Two defects lived in that duplication, both pinned as-is rather than
+    # fixed, because fixing either in one branch would have widened the gap
+    # with the others:
+    #
+    #   * **scan/redact parity.** _scan_and_mark chose frames with
+    #     ``frames.scan_windows`` and _redact_by_segment with
+    #     ``frames.redaction_segments``. Same file, same config, different
+    #     frames examined -- so a scan reported detections on frames the
+    #     redaction pass never OCR'd. One policy leaves it nowhere to live.
+    #   * **the frame-zero audit under-report.** _redact_from_frame_zero
+    #     overwrote every frame and recorded one region row at frame 0, so a
+    #     reviewer counting redactions from the audit saw one entry for a
+    #     change applied to all 24. _redact_by_segment already recorded per
+    #     applied frame; now everything does.
+
+    def _coverage_plan(
         self,
-        dcm: Dataset,
-        audit: FileAuditLog,
         stack: frames.FrameStack,
-        input_path: str,
-        patient_tokens: Optional[dict],
-        debug_ocr: bool,
-    ) -> bool:
-        """Scan mode: outline PII instead of overwriting it.
-
-        The only branch that does not redact, so it records no regions and
-        writes output whenever it found *anything* -- PII or, with
-        ``detect_all_text``, any text at all.
-        """
-        # Scanning / marking mode: OCR frames and draw boxes on
-        # detected PII, aggregating findings into the audit log.
-        # When ocr_all_frames is True (or single-frame), scan every
-        # frame; when False, scan only frame 0.
-        try:
-            log = DetectionLog(detect_all_text=self.detect_all_text)
-            final_array = stack.array.copy()
-
-            if stack.multi_frame and self.ocr_all_frames:
-                frames_to_scan = range(stack.n_frames)
-            elif stack.multi_frame and self.smart_frame_sampling and stack.n_frames > 1:
-                transitions, pre_margin = frames.transitions_and_margin(
-                    stack.array,
-                    self.smart_sampling_config,
-                    audit.transitions_dropped,
-                )
-                # A window per transition, not a segment: scan mode
-                # reports what it saw and does not have to cover the
-                # clip. See frames.py -- redact mode differs here, and
-                # Phase 7 aligns them.
-                frames_to_scan = frames.scan_windows(
-                    transitions, pre_margin
-                )
-            elif stack.multi_frame:
-                frames_to_scan = [0]
-            else:
-                frames_to_scan = [None]
-            for fi in frames_to_scan:
-                frame = final_array[fi] if fi is not None else final_array
-                frame_idx = fi if fi is not None else 0
-
-                text_boxes = self._ocr_frame(
-                    frame,
-                    patient_tokens=patient_tokens,
-                    input_path=input_path,
-                    frame_index=frame_idx,
-                    debug=debug_ocr,
-                )
-                if not text_boxes:
-                    continue
-
-                # Classify once before drawing so draw_boxes_on_pii
-                # hits the pre-classified fast path for every box.
-                PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
-
-                if self.pixel_mode is PixelMode.REVIEW:
-                    # Report, do not draw. Selecting here rather than letting
-                    # draw_boxes_on_pii do it keeps one answer to "which
-                    # boxes" across all three actions.
-                    detected_pii = [b for b in text_boxes if b.pii_type]
-                else:
-                    marked_frame, detected_pii = PixelRedactor.draw_boxes_on_pii(
-                        frame,
-                        text_boxes,
-                        self.pii_detector,
-                        scope=self.pixel_scope,
-                        fill_context=image_fill_context(dcm, frame),
-                    )
-                    if fi is not None:
-                        final_array[fi] = marked_frame
-                    else:
-                        final_array = marked_frame
-
-                log.add_detections(
-                    text_boxes, frame_idx, pii_boxes=detected_pii
-                )
-
-                if debug_ocr:
-                    for box in detected_pii:
-                        logger.debug(
-                            "OCR box: text='%s' frame=%d x=%d y=%d w=%d h=%d pii=%s",
-                            box.text, frame_idx,
-                            box.x, box.y, box.width, box.height,
-                            box.pii_type,
-                        )
-
-            # Scan mode marks pixels rather than overwriting them, so
-            # it claims no redacted regions.
-            log.write_to(audit, include_regions=False)
-
-            return self._commit_pixels(
-                dcm, final_array, changed=log.found_anything)
-
-        except Exception as e:
-            logger.warning(f"Error during PII marking: {e}")
-            return False
-
-    def _redact_every_frame(
-        self,
-        dcm: Dataset,
         audit: FileAuditLog,
-        stack: frames.FrameStack,
-        input_path: str,
-        patient_tokens: Optional[dict],
-        debug_ocr: bool,
-        fill_value,
-    ) -> bool:
-        """``ocr_all_frames``: OCR and redact each frame independently.
+    ) -> list:
+        """Which frames to OCR, and which frames each result covers.
 
-        The thorough and slow option. Every frame gets its own boxes, so
-        per-frame text is caught -- and the audit records a region per frame.
+        Returns ``[(frame_to_ocr, frames_it_covers), ...]``. The whole of the
+        frame-selection policy, for every mode -- which is what makes scan and
+        redact agree by construction rather than by remembering to.
+
+        The three strategies are unchanged; only the fact that one function
+        owns them is new:
+
+        ``ocr_all_frames``
+            every frame OCR'd, each covering only itself. Thorough and slow.
+        ``smart_frame_sampling``
+            one frame per detected layout, its result covering that layout's
+            whole segment. Redaction has to reach frames it never OCR'd or
+            their burned-in text survives, which is why segments cover the
+            clip -- see :func:`deid_lab.processors.frames.redaction_segments`.
+        otherwise
+            frame 0, covering the clip.
         """
-        # --- Per-frame OCR redaction ---
-        log = DetectionLog(detect_all_text=self.detect_all_text)
-        final_array = stack.array.copy()
+        if not stack.multi_frame:
+            return [(0, (0,))]
+        if self.ocr_all_frames:
+            return [(index, (index,)) for index in range(stack.n_frames)]
+        if self.smart_frame_sampling and stack.n_frames > 1:
+            transitions, pre_margin = frames.transitions_and_margin(
+                stack.array,
+                self.smart_sampling_config,
+                audit.transitions_dropped,
+            )
+            return list(frames.redaction_segments(
+                transitions, pre_margin, stack.n_frames))
+        return [(0, range(stack.n_frames))]
 
-        for fi in range(stack.n_frames):
-            frame = final_array[fi]
-            text_boxes = self._ocr_frame(
+    def _act_on_frame(self, frame, text_boxes, dcm, fill_value):
+        """Apply this run's pixel mode to one frame.
+
+        Returns ``(replacement_frame_or_None, redacted_regions)``. A
+        replacement is returned rather than written because marking produces a
+        copy while redaction fills in place, and the caller is the only thing
+        that knows where the frame came from.
+
+        Selection goes through :meth:`PixelRedactor.select_boxes` for both
+        actions, so "which boxes" has one answer across all three modes.
+        """
+        if self.pixel_mode is PixelMode.REVIEW:
+            return None, []
+
+        if self.pixel_mode is PixelMode.MARK:
+            # Nothing selected means nothing drawn, and a frame that was not
+            # drawn on must not be written back: a copy assigned for no
+            # change still reports pixel_modified=True, which decompresses
+            # the file (defect #23).
+            if not PixelRedactor.select_boxes(text_boxes, self.pixel_scope):
+                return None, []
+            marked, _detected = PixelRedactor.draw_boxes_on_pii(
                 frame,
-                patient_tokens=patient_tokens,
-                input_path=input_path,
-                frame_index=fi,
-                debug=debug_ocr,
-            )
-            if not text_boxes:
-                continue
-
-            # Classify once, then redact in-place (no copy)
-            PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
-            redacted_boxes = PixelRedactor.redact_preclassified(
-                frame, text_boxes, fill_value=fill_value,
+                text_boxes,
+                self.pii_detector,
                 scope=self.pixel_scope,
+                fill_context=image_fill_context(dcm, frame),
             )
-            # frame is a view into final_array[fi], modified in-place
+            return marked, []
 
-            log.add_regions(redacted_boxes, fi)
-            log.add_detections(text_boxes, fi)
+        regions = PixelRedactor.redact_preclassified(
+            frame, text_boxes, fill_value=fill_value, scope=self.pixel_scope,
+        )
+        return None, regions
 
-        log.write_to(audit)
+    @staticmethod
+    def _frame_at(array, index: int, multi_frame: bool):
+        """One frame of *array*, or the whole thing when it is not a cine."""
+        return array[index] if multi_frame else array
 
-        return self._commit_pixels(dcm, final_array, changed=bool(log.regions))
-
-    def _redact_by_segment(
+    def _apply_pixel_work(
         self,
         dcm: Dataset,
         audit: FileAuditLog,
@@ -1216,133 +1168,74 @@ class DICOMProcessor:
         debug_ocr: bool,
         fill_value,
     ) -> bool:
-        """``smart_frame_sampling``: OCR one frame per layout, cover the rest.
+        """OCR the planned frames, act on what they cover, record it.
 
-        Regions are recorded at every frame overwritten; detections at the
-        frame actually OCR'd. See ``frames.redaction_segments``.
+        ``stack.array`` is used directly rather than copied. It comes from
+        ``dcm.pixel_array``, which pydicom decodes fresh, so it is already
+        owned -- two of the four branches this replaces said so and the other
+        two copied anyway. The corpus differential is what settles it.
         """
-        # --- Smart frame sampling: OCR transition frames only ---
-        transitions, pre_margin = frames.transitions_and_margin(
-            stack.array,
-            self.smart_sampling_config,
-            audit.transitions_dropped,
-        )
-        # Contiguous segments covering every frame: redaction has
-        # to reach frames it never OCR'd, or their burned-in text
-        # survives. Scan mode uses a narrower window instead.
-        segments = frames.redaction_segments(
-            transitions, pre_margin, stack.n_frames
-        )
-
         log = DetectionLog(detect_all_text=self.detect_all_text)
-        # stack.array is already owned (from dcm.pixel_array);
-        # redact_preclassified modifies in-place, no copy needed.
         final_array = stack.array
+        touched = False
 
-        for rep_frame, frame_range in segments:
+        for representative, covered in self._coverage_plan(stack, audit):
             text_boxes = self._ocr_frame(
-                final_array[rep_frame],
+                self._frame_at(final_array, representative, stack.multi_frame),
                 patient_tokens=patient_tokens,
                 input_path=input_path,
-                frame_index=rep_frame,
+                frame_index=representative if stack.multi_frame else None,
                 debug=debug_ocr,
             )
             if not text_boxes:
+                # A fast path, not a behaviour: with no boxes, classify is a
+                # no-op, _act_on_frame selects nothing and add_detections
+                # records nothing. Mutation testing confirms removing this
+                # changes no output -- kept because skipping a frame's worth
+                # of work is worth one line. Same reasoning as the redundant
+                # guards in DetectionLog.write_to.
                 continue
 
-            # Classify once for this segment, then apply to all frames
+            # Once per plan entry, not once per covered frame: the boxes are
+            # the same for every frame the entry covers, and classification
+            # is the expensive half.
             PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
-            for fi in frame_range:
-                redacted_boxes = PixelRedactor.redact_preclassified(
-                    final_array[fi], text_boxes,
-                    fill_value=fill_value, scope=self.pixel_scope,
+
+            for index in covered:
+                replacement, regions = self._act_on_frame(
+                    self._frame_at(final_array, index, stack.multi_frame),
+                    text_boxes, dcm, fill_value,
                 )
-                log.add_regions(redacted_boxes, fi)
+                if replacement is not None:
+                    if stack.multi_frame:
+                        final_array[index] = replacement
+                    else:
+                        final_array = replacement
+                    touched = True
+                if regions:
+                    touched = True
+                    log.add_regions(regions, index)
 
-            # Regions are recorded at the frames they overwrote;
-            # detections at the one frame that was actually OCR'd.
-            # Two different indices, deliberately.
-            log.add_detections(text_boxes, rep_frame)
+            # Regions are recorded at the frames they touched; detections at
+            # the one frame that was actually read. Two different indices, on
+            # purpose.
+            log.add_detections(text_boxes, representative)
 
-        log.write_to(audit)
+            if debug_ocr:
+                for box in text_boxes:
+                    logger.debug(
+                        "OCR box: text='%s' frame=%d x=%d y=%d w=%d h=%d pii=%s",
+                        box.text, representative,
+                        box.x, box.y, box.width, box.height, box.pii_type,
+                    )
 
-        return self._commit_pixels(dcm, final_array, changed=bool(log.regions))
+        # ``pixel_regions_redacted`` means regions *obscured*. Marking outlines
+        # and review touches nothing, so neither claims any -- which is what
+        # the old scan branch meant by include_regions=False.
+        log.write_to(
+            audit, include_regions=self.pixel_mode is PixelMode.REDACT)
 
-    def _redact_from_frame_zero(
-        self,
-        dcm: Dataset,
-        audit: FileAuditLog,
-        stack: frames.FrameStack,
-        input_path: str,
-        patient_tokens: Optional[dict],
-        debug_ocr: bool,
-        fill_value,
-    ) -> bool:
-        """The default: OCR frame 0, apply its boxes to every frame.
-
-        One OCR pass for the whole clip, so the audit records one region row
-        at frame 0 even though every frame was overwritten.
-        """
-        # --- Frame-0 OCR, apply to all frames ---
-        ocr_array = stack.array[0] if stack.multi_frame else stack.array
-
-        text_boxes = self._ocr_frame(
-            ocr_array,
-            patient_tokens=patient_tokens,
-            input_path=input_path,
-            frame_index=None,
-            debug=debug_ocr,
-        )
-        if not text_boxes:
-            return False
-
-        # Classify once, then redact in-place
-        PixelRedactor.classify_boxes(text_boxes, self.pii_detector)
-        redacted_boxes = PixelRedactor.redact_preclassified(
-            ocr_array, text_boxes, fill_value=fill_value,
-            scope=self.pixel_scope,
-        )
-
-        if debug_ocr:
-            for box in text_boxes:
-                logger.debug(
-                    "OCR box: text='%s' x=%d y=%d w=%d h=%d pii=%s",
-                    box.text,
-                    box.x,
-                    box.y,
-                    box.width,
-                    box.height,
-                    box.pii_type,
-                )
-            logger.debug(
-                "OCR debug for %s: %d boxes redacted",
-                input_path,
-                len(redacted_boxes),
-            )
-
-        if stack.multi_frame:
-            # stack.array is already owned (from dcm.pixel_array)
-            for fi in range(1, stack.n_frames):
-                PixelRedactor.redact_preclassified(
-                    stack.array[fi], text_boxes, scope=self.pixel_scope,
-                    fill_value=fill_value
-                )
-            final_array = stack.array
-        else:
-            final_array = stack.array
-
-        # One row at frame 0 even though every frame was
-        # overwritten with these boxes: the OCR happened once, and
-        # the audit records where it happened. The other two
-        # redaction branches record per applied frame.
-        log = DetectionLog(detect_all_text=self.detect_all_text)
-        log.add_regions(redacted_boxes, 0)
-        log.add_detections(text_boxes, 0)
-        log.write_to(audit)
-
-        return self._commit_pixels(dcm, final_array,
-                                   changed=bool(redacted_boxes))
-
+        return self._commit_pixels(dcm, final_array, changed=touched)
 
     def _apply_pixel_redaction(
         self,
@@ -1380,30 +1273,20 @@ class DICOMProcessor:
                 return False
             stack = frames.FrameStack.of(original_array)
 
-            # REVIEW shares this branch: it OCRs every selected frame
-            # and records, which is what a review is. What it does not
-            # do is draw -- see _commit_pixels and the guard below.
-            if self.pixel_mode in (PixelMode.REVIEW, PixelMode.MARK):
-                return self._scan_and_mark(
-                    dcm, audit, stack, input_path, patient_tokens, debug_ocr
-                )
-
             # Resolve the fill in this image's own pixel space.  dtype alone
             # is not enough: MONOCHROME1 inverts the scale, YBR white is
             # (max, mid, mid) rather than all-channels-max, and BitsStored may
-            # be narrower than the container.
+            # be narrower than the container.  Resolved for every mode now,
+            # though only REDACT uses it -- one line beats a second branch.
             fill_value = resolve_fill(
                 self.fill_color, **image_fill_context(dcm, stack.sample)
             )
 
-            if self.ocr_all_frames and stack.multi_frame:
-                branch = self._redact_every_frame
-            elif (self.smart_frame_sampling and stack.multi_frame
-                    and stack.n_frames > 1):
-                branch = self._redact_by_segment
-            else:
-                branch = self._redact_from_frame_zero
-            return branch(
+            # 7d-iii: no branch here. Which frames is _coverage_plan's
+            # question and what to do with them is _act_on_frame's, so the
+            # mode no longer chooses a code path -- which is what stopped
+            # scan and redact examining different frames.
+            return self._apply_pixel_work(
                 dcm, audit, stack, input_path, patient_tokens, debug_ocr,
                 fill_value,
             )

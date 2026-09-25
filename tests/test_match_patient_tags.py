@@ -227,7 +227,9 @@ class TestRedactionIntegration:
 
         audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "u.dcm")
 
-        assert len(audit.pixel_regions_redacted) == 1
+        # 7d-iii: one row per frame filled, not one for the whole clip.
+        # See test_pixel_redaction_frame0's audit test for why that changed.
+        assert len(audit.pixel_regions_redacted) == 4
         assert audit.pixel_regions_redacted[0] == {
             "frame": 0, "x": 4, "y": 8, "width": 40, "height": 12
         }
