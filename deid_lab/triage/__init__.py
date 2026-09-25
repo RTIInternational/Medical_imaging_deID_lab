@@ -47,6 +47,14 @@ from deid_lab.triage.render import (
     frame_for_display,
     save_png,
 )
+from deid_lab.triage.review import (
+    FrameReview,
+    GroupReview,
+    TriageReview,
+    format_review,
+    review_batch,
+    write_review,
+)
 from deid_lab.triage.survey import (
     SurveyRow,
     dataset_from_bytes,
@@ -79,14 +87,18 @@ __all__ = [
     "DEFAULT_REPORT_TAGS",
     "draw_rule_boxes",
     "format_report",
+    "format_review",
     "format_values",
     "frame_for_display",
+    "FrameReview",
     "group_by_layout",
     "group_rows",
+    "GroupReview",
     "LayoutGroup",
     "LayoutKey",
     "local_header_reader",
     "read_layout_fields",
+    "review_batch",
     "rule_for_group",
     "RuleCoverage",
     "rules_from_recipe",
@@ -95,6 +107,8 @@ __all__ = [
     "survey_headers",
     "SurveyRow",
     "tags_from_recipe",
+    "TriageReview",
     "values_by_tag",
+    "write_review",
     "write_rules_json",
 ]

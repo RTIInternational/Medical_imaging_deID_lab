@@ -37,13 +37,9 @@ Requirements: deid_lab, opencv, pydicom (+ boto3 for s3://)
 Usage:        python inspect_batch.py
 """
 
-import csv
 import sys
-import time
 from io import BytesIO
-from pathlib import Path
 
-import numpy as np
 import pydicom
 
 # ============================================================
@@ -87,15 +83,11 @@ PROBE_MAGIC = True
 
 # ============================================================
 
-from deid_lab.triage import (                               # noqa: E402
-    BoxAnnotation,
-    annotate_frame,
-    cluster_boxes,
-    frame_for_display,
-    group_by_layout,
-    rule_for_group,
-    save_png,
-    write_rules_json,
+from deid_lab.triage import group_by_layout                 # noqa: E402
+from deid_lab.triage.review import (                        # noqa: E402
+    format_review,
+    review_batch,
+    write_review,
 )
 from deid_lab.triage.survey import (                        # noqa: E402
     local_header_reader,
@@ -106,10 +98,6 @@ from deid_lab.utils.output_guard import (                   # noqa: E402
     refuse_if_in_git_repo,
 )
 
-CSV_COLUMNS = [
-    "group", "file", "frame", "rows", "cols", "n_frames",
-    "x", "y", "width", "height", "text", "pii_type", "verdict",
-]
 
 
 def _discover(where):
@@ -149,15 +137,6 @@ def _discover(where):
             str(where), local_header_reader())
 
 
-def _frames(dcm):
-    """Yield ``(index, frame)`` for FRAMES_PER_FILE, plus the total count."""
-    array = dcm.pixel_array
-    multi = array.ndim == 4 or (array.ndim == 3 and array.shape[-1] not in (3, 4))
-    n_frames = array.shape[0] if multi else 1
-    for index in FRAMES_PER_FILE:
-        if index >= n_frames:
-            continue
-        yield index, (array[index] if multi else array), n_frames
 
 
 def main():
@@ -191,12 +170,8 @@ def main():
                 print(f"            varies: {tag} = {shown}")
     print()
 
-    if MAX_GROUPS:
-        groups = groups[:MAX_GROUPS]
-
     print("Loading OCR and the PII classifier ...")
-    from deid_lab.processors.dicom import DICOMProcessor
-    from deid_lab.redaction.ocr_pii import OCREngine, PIIDetector, PixelRedactor
+    from deid_lab.redaction.ocr_pii import OCREngine, PIIDetector
 
     engine_kwargs = {"use_gpu": USE_GPU, "enhanced_small_text": ENHANCED_SMALL_TEXT}
     if ENHANCED_SMALL_TEXT and ENHANCED_CONFIG:
@@ -207,122 +182,44 @@ def main():
     print(f"  enhanced small text: {ENHANCED_SMALL_TEXT}")
     print(f"  match patient tags : {MATCH_PATIENT_TAGS}\n")
 
-    n_boxes, rules = 0, []
-    csv_path = out / "triage.csv"
-    with open(csv_path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS, extrasaction="ignore")
-        writer.writeheader()
+    def progress(kind, **info):
+        """Print as the pass proceeds. The library decides nothing about this."""
+        if kind == "group_start":
+            print(f"[{info['position']}/{info['total']}] "
+                  f"{info['group'].key.label}")
+        elif kind == "group_skipped":
+            print(f"     skipped: {info['reason']}\n")
+        elif kind == "file_error":
+            exc = info["error"]
+            print(f"     ERROR {info['name']}: {type(exc).__name__}: "
+                  f"{str(exc)[:90]}")
+        elif kind == "frame_done":
+            f = info["frame"]
+            print(f"     {f.short:<24} frame {f.frame_index:<4} "
+                  f"{len(f.annotations):>3} boxes  "
+                  f"{len(f.would_redact):>3} would redact  "
+                  f"{len(f.left_on_image):>3} left on image  {f.seconds:.1f}s")
+        elif kind == "candidates":
+            print(f"     -> {len(info['candidates'])} candidate box(es) "
+                  f"from {info['regions']} unclassified region(s)\n")
 
-        for gi, group in enumerate(groups, 1):
-            gname = f"group{gi:02d}"
-            print(f"[{gi}/{len(groups)}] {group.key.label}")
+    review = review_batch(
+        groups, load, engine, detector,
+        samples_per_group=SAMPLES_PER_GROUP,
+        frames_per_file=FRAMES_PER_FILE,
+        max_groups=MAX_GROUPS,
+        match_patient_tags=MATCH_PATIENT_TAGS,
+        propose_boxes=PROPOSE_BOXES,
+        cluster_gap=CLUSTER_GAP,
+        on_event=progress,
+    )
 
-            if not group.key.has_pixels:
-                # A DICOMDIR, a structured report, a presentation state. Real
-                # DICOM with nothing to look at -- and common in an exported
-                # study, so this is an ordinary outcome, not an error.
-                print(f"     skipped: {group.size} file(s) with no pixel data\n")
-                continue
-
-            sample = group.sample(SAMPLES_PER_GROUP)
-            group_boxes, group_texts = [], []
-
-            for name in sample:
-                try:
-                    dcm = load(name)
-                except Exception as exc:                    # noqa: BLE001
-                    print(f"     ERROR reading {name}: {type(exc).__name__}: {exc}")
-                    continue
-                short = Path(str(name)).name
-                try:
-                    frames = list(_frames(dcm))
-                except Exception as exc:                    # noqa: BLE001
-                    # One undecodable file must not end a survey of thousands.
-                    # YBR_FULL_422 with full-size pixel data does this, and so
-                    # does any file whose transfer syntax has no plugin here.
-                    print(f"     ERROR decoding {short}: {type(exc).__name__}: "
-                          f"{str(exc)[:90]}")
-                    continue
-                for index, frame, n_frames in frames:
-                    started = time.time()
-                    if frame.dtype != np.uint8:
-                        from deid_lab.processors.pixels import normalize_to_uint8
-                        ocr_frame = normalize_to_uint8(frame)
-                    else:
-                        ocr_frame = frame
-                    boxes = engine.extract_text_boxes(ocr_frame)
-                    if MATCH_PATIENT_TAGS:
-                        # The same two calls the processor makes, in the same
-                        # order: tag matching pre-sets pii_type, then the
-                        # classifier fills in whatever is still None.
-                        tokens = DICOMProcessor._extract_patient_tokens(dcm)
-                        DICOMProcessor._apply_patient_tag_matching(boxes, tokens)
-                    PixelRedactor.classify_boxes(boxes, detector)
-                    elapsed = time.time() - started
-
-                    annotations = [BoxAnnotation.from_text_box(b) for b in boxes]
-                    display = frame_for_display(frame, dcm)
-                    title = f"{gname}  {short}  frame {index}"
-                    stem = out / gname / f"{Path(short).stem}_f{index}"
-                    save_png(f"{stem}.png",
-                             annotate_frame(display, annotations, title=title))
-                    # A form screen runs to 85 boxes and the labels then cover
-                    # the image they describe. The unlabelled copy is the one
-                    # to scan for "where is the PHI"; the labelled one answers
-                    # "what did it think that was".
-                    save_png(f"{stem}_plain.png",
-                             annotate_frame(display, annotations, title=title,
-                                            label_text=False))
-
-                    n_pii = sum(1 for a in annotations if a.is_pii)
-                    n_left = len(annotations) - n_pii
-                    print(f"     {short:<24} frame {index:<4} "
-                          f"{len(boxes):>3} boxes  "
-                          f"{n_pii:>3} would redact  "
-                          f"{n_left:>3} left on image  {elapsed:.1f}s")
-
-                    for ann in annotations:
-                        n_boxes += 1
-                        writer.writerow({
-                            "group": gname, "file": str(name), "frame": index,
-                            "rows": dcm.get("Rows", ""), "cols": dcm.get("Columns", ""),
-                            "n_frames": n_frames,
-                            "x": ann.x, "y": ann.y,
-                            "width": ann.width, "height": ann.height,
-                            "text": ann.text, "pii_type": ann.pii_type or "",
-                            "verdict": "would-redact" if ann.is_pii else "left-on-image",
-                        })
-                        if not ann.is_pii and ann.text.strip():
-                            group_boxes.append(ann)
-                            group_texts.append(ann.text)
-                    handle.flush()
-
-            if PROPOSE_BOXES and group_boxes:
-                candidates = cluster_boxes(group_boxes, gap=CLUSTER_GAP,
-                                           texts=group_texts)
-                rules.append(rule_for_group(
-                    f"{gname} {group.key.label}",
-                    group.key.as_dict(),
-                    candidates,
-                ))
-                print(f"     -> {len(candidates)} candidate box(es) "
-                      f"from {len(group_boxes)} unclassified region(s)")
-            print()
-
-    if rules:
-        write_rules_json(out / "candidate_boxes.json", rules)
-
-    print("=" * 70)
-    print(f"  {n_boxes:,} text box(es) recorded  ->  {csv_path}")
-    print(f"  renders                             ->  {out}")
-    if rules:
-        print(f"  {len(rules)} candidate rule(s)                ->  "
-              f"{out / 'candidate_boxes.json'}")
+    written = write_review(review, out)
     print()
-    print("  Read the AMBER boxes first: OCR read them and the classifier said")
-    print("  nothing, so a redaction run leaves them on the image.")
-    print("  Then look for text the renders do NOT box at all -- that is what")
-    print("  OCR never read, and no report here can list it.")
+    print(format_review(review))
+    print()
+    for what, where in written.items():
+        print(f"  {what:<8} -> {where}")
 
 
 if __name__ == "__main__":
