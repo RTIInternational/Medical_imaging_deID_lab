@@ -197,8 +197,12 @@ def resolve(observer: Optional[object], *, label: str = "Processing",
 
     ``None`` means "the default", which is a terminal bar -- the behaviour
     every existing caller of ``run_job`` already has, including six call sites
-    in ``cloud_parallel_example.ipynb``. Silence is asked for explicitly, with
-    ``NullObserver()`` or ``progress=False``.
+    in ``examples/archive/cloud_parallel_example.ipynb``. Silence is asked for
+    explicitly, with ``NullObserver()`` or ``progress=False``.
+
+    Those call sites are retired as of 7j, and the guarantee outlives them:
+    ``examples/configure_and_run.ipynb`` passes no observer either, and gets
+    a bar for the same reason.
 
     Anything else is wrapped in :class:`SafeObserver`. Including our own
     renderers: ``tqdm`` writing to a closed stream raises like anything else.

@@ -23,17 +23,27 @@ Each failure names a backend gap rather than a style violation:
 ``logging-plumbing``         ``setLevel`` / ``addHandler`` / ``.handlers``.
                              ``configure_logging`` is the supported entry.
 
-Why an allow-list rather than a clean sheet
--------------------------------------------
-All twelve current notebooks fail this, by **46 violations**. They are being
-retired: one new notebook becomes the source of truth for configuring the
-pipeline, and the rest are archived. Writing the guard *first* is what makes
-that list shrink visibly instead of being re-litigated per notebook.
+The allow-list, and why it is now empty
+---------------------------------------
+When this guard was written in 7a, all twelve notebooks failed it by **46
+violations**, and :data:`ALLOWED_FOR_NOW` recorded each one so the number
+could only fall. 7i added the notebook that replaces them —
+``configure_and_run.ipynb``, the first here to pass with no entry at all — and
+**7j archived the twelve, taking the list to zero by moving files rather than
+by editing this one**, which was the point of writing it that way.
 
-⚠️ **The allow-list is a retirement list, not a standard.** Nothing may be
-added to it. A notebook moved under ``examples/archive/`` leaves this check
-entirely, so 7j's archiving empties the list by moving files rather than by
-editing this one.
+⚠️ **It was a retirement list, not a standard, and it is finished.** Nothing
+may be added to it: an entry excuses a notebook from a check that names a
+*backend gap*, and there are no gaps left to excuse. A new notebook that fails
+one of these is evidence of a missing library function — close the gap.
+
+⚠️ **An empty list makes several tests below vacuous**, which is expected and
+is why :class:`TestTheRatchetItself` exists. Those run on constructed inputs
+and keep working with no live notebook at all; the parametrized ones over
+``ALLOWED_FOR_NOW`` now generate nothing. That was already true in spirit
+before 7j — every notebook's violations *equalled* its allow-list, so both
+subtractions were empty over the real corpus and two mutations reversing them
+survived.
 
 ⚠️ Read code cells with ``utf-8-sig``: two of these notebooks carry a BOM, and
 ``json.loads`` on ``utf-8`` raises rather than failing a check -- an error that
@@ -142,54 +152,14 @@ def live_notebooks() -> list[pathlib.Path]:
 
 
 # ───────────────────────────────────────────────────────────────────────────
-# The retirement list. Measured, not guessed. It may only shrink.
+# The retirement list. Measured, not guessed. It reached zero in 7j and stays
+# there: an entry excuses a notebook from a check that names a backend gap.
 # ───────────────────────────────────────────────────────────────────────────
-ALLOWED_FOR_NOW: dict[str, set[str]] = {
-    "cloud_parallel_example.ipynb": {
-        "defines-functions", "imports:boto3", "imports:concurrent.futures",
-        "imports:tempfile",
-    },
-    "count_deid_dicoms.ipynb": {"defines-functions", "imports:boto3"},
-    "dicom_header_review.ipynb": {
-        "defines-functions", "imports:boto3", "imports:concurrent.futures",
-        "imports:tempfile",
-    },
-    "inspect_cow_files.ipynb": {"imports:boto3"},
-    "jupyter_pipeline_debugging.ipynb": {
-        "defines-classes", "defines-functions", "logging-plumbing",
-    },
-    "MDS_PDF_scanning.ipynb": {
-        "defines-functions", "imports:boto3", "logging-plumbing",
-    },
-    "single_frame_manual_redaction.ipynb": {
-        "defines-functions", "imports:boto3", "imports:concurrent.futures",
-        "logging-plumbing",
-    },
-    "Testing_agentic_ai_deid_lab_pixel_complete.ipynb": {
-        "defines-classes", "defines-functions", "imports:boto3",
-        "imports:concurrent.futures", "imports:tempfile",
-    },
-    "Testing_agentic_ai_deID_lab_redaction_archives.ipynb": {
-        "defines-classes", "defines-functions", "imports:boto3",
-        "imports:tempfile", "logging-plumbing",
-    },
-    "Testing_agentic_ai_deID_lab_redaction_direct_dicom.ipynb": {
-        "defines-classes", "defines-functions", "imports:boto3",
-        "imports:tempfile", "logging-plumbing",
-    },
-    "Testing_agentic_ai_deID_lab_scanning_archives.ipynb": {
-        "defines-classes", "defines-functions", "imports:boto3",
-        "imports:tempfile", "logging-plumbing",
-    },
-    "Testing_agentic_ai_deID_lab_scanning_direct_dicom.ipynb": {
-        "defines-classes", "defines-functions", "imports:boto3",
-        "imports:tempfile", "logging-plumbing",
-    },
-}
+ALLOWED_FOR_NOW: dict[str, set[str]] = {}
 
-#: What the list costs today. 7i adds a notebook that must not raise it;
-#: 7j archives the twelve and takes it to zero.
-TOTAL_ALLOWED = 46
+#: What the list costs today. It reached zero in 7j, when the twelve notebooks
+#: it covered were archived. It may not rise.
+TOTAL_ALLOWED = 0
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -205,8 +175,56 @@ class TestEveryLiveNotebookIsThin:
         )
 
 
+#: The twelve the list covered, archived in 7j. Named so that the outcome is
+#: pinned rather than implied by an empty dict -- two of the tests below are
+#: parametrized over ``ALLOWED_FOR_NOW`` and now generate nothing at all, and
+#: "no tests ran" is indistinguishable from "all tests passed".
+RETIRED_IN_7J = (
+    "cloud_parallel_example.ipynb",
+    "count_deid_dicoms.ipynb",
+    "dicom_header_review.ipynb",
+    "inspect_cow_files.ipynb",
+    "jupyter_pipeline_debugging.ipynb",
+    "MDS_PDF_scanning.ipynb",
+    "single_frame_manual_redaction.ipynb",
+    "Testing_agentic_ai_deid_lab_pixel_complete.ipynb",
+    "Testing_agentic_ai_deID_lab_redaction_archives.ipynb",
+    "Testing_agentic_ai_deID_lab_redaction_direct_dicom.ipynb",
+    "Testing_agentic_ai_deID_lab_scanning_archives.ipynb",
+    "Testing_agentic_ai_deID_lab_scanning_direct_dicom.ipynb",
+)
+
+
+class TestTheListIsEmpty:
+    """7j's outcome, asserted rather than left to an empty parametrization."""
+
+    def test_nothing_is_excused_at_all(self):
+        assert ALLOWED_FOR_NOW == {}, (
+            "an entry excuses a notebook from a check that names a backend "
+            "gap, and the gaps are closed. A notebook that fails one of these "
+            "is evidence of a missing library function -- close the gap."
+        )
+
+    @pytest.mark.parametrize("name", RETIRED_IN_7J)
+    def test_each_retired_notebook_is_archived_not_deleted(self, name):
+        """Moved, not removed: several are the origin of recorded defects."""
+        assert (EXAMPLES / "archive" / name).exists()
+
+    @pytest.mark.parametrize("name", RETIRED_IN_7J)
+    def test_no_retired_notebook_is_live_again(self, name):
+        assert name not in {p.name for p in live_notebooks()}
+
+    def test_the_replacement_is_live(self):
+        assert "configure_and_run.ipynb" in {p.name for p in live_notebooks()}
+
+
 class TestTheRetirementListOnlyShrinks:
-    """A stale entry is how an allow-list becomes permanent."""
+    """A stale entry is how an allow-list becomes permanent.
+
+    ⚠️ Both parametrizations below are **empty since 7j**, so these generate
+    no test items. They are kept because the moment anyone adds an entry they
+    start working again, which is the direction that needs guarding.
+    """
 
     @pytest.mark.parametrize("name", sorted(ALLOWED_FOR_NOW))
     def test_every_excused_notebook_still_exists(self, name):
