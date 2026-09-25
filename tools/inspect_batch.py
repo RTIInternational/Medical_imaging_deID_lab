@@ -38,9 +38,6 @@ Usage:        python inspect_batch.py
 """
 
 import sys
-from io import BytesIO
-
-import pydicom
 
 # ============================================================
 # CONFIGURATION - edit before running
@@ -83,60 +80,16 @@ PROBE_MAGIC = True
 
 # ============================================================
 
-from deid_lab.triage import group_by_layout                 # noqa: E402
+from deid_lab.triage import group_by_layout, open_batch     # noqa: E402
 from deid_lab.triage.review import (                        # noqa: E402
     format_review,
     review_batch,
     write_review,
 )
-from deid_lab.triage.survey import (                        # noqa: E402
-    local_header_reader,
-    s3_header_reader,
-)
 from deid_lab.utils.output_guard import (                   # noqa: E402
     OutputInsideRepositoryError,
     refuse_if_in_git_repo,
 )
-
-
-
-def _discover(where):
-    """Return ``(loader, names, label)`` for a local dir or an s3:// prefix."""
-    if str(where).startswith("s3://"):
-        import boto3
-        from deid_lab.runner.discovery import list_s3_objects
-
-        rest = str(where)[len("s3://"):]
-        bucket, _, prefix = rest.partition("/")
-        client = boto3.client("s3", region_name=AWS_REGION)
-        loose, archives, skipped = list_s3_objects(
-            bucket, prefix, EXCLUDE_DIR, client, probe_magic=PROBE_MAGIC)
-        print(f"  {len(loose):,} DICOM key(s), {len(archives):,} archive(s), "
-              f"{skipped:,} skipped as non-DICOM")
-        if archives:
-            print("  NOTE: archives are not opened by this tool.")
-
-        def load(key):
-            body = client.get_object(Bucket=bucket, Key=key)["Body"].read()
-            return pydicom.dcmread(BytesIO(body), force=True)
-
-        # Headers come by range request, not by downloading the object:
-        # grouping a batch of multi-frame ultrasound the other way pulls
-        # hundreds of gigabytes to read a few tags. `load` stays for the
-        # sampled files whose pixels we actually need.
-        return (load, sorted(loose), f"s3://{bucket}/{prefix}",
-                s3_header_reader(client, bucket))
-
-    from deid_lab.runner.discovery import discover_local_files
-
-    dicom, archives = discover_local_files(str(where))
-    print(f"  {len(dicom):,} DICOM file(s), {len(archives):,} archive(s)")
-    if archives:
-        print("  NOTE: archives are not opened by this tool.")
-    return ((lambda p: pydicom.dcmread(p, force=True)), sorted(dicom),
-            str(where), local_header_reader())
-
-
 
 
 def main():
@@ -151,8 +104,14 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     print(f"Discovering {INPUT} ...")
-    load, names, label, header_reader = _discover(INPUT)
-    if not names:
+    src = open_batch(INPUT, aws_region=AWS_REGION, exclude_dir=EXCLUDE_DIR,
+                     probe_magic=PROBE_MAGIC)
+    print(f"  {len(src.names):,} DICOM file(s), "
+          f"{len(src.archives):,} archive(s)"
+          + (f", {src.skipped:,} skipped as non-DICOM" if src.is_s3 else ""))
+    if src.archives:
+        print("  NOTE: archives are not opened by this tool.")
+    if not src.names:
         print("  nothing to inspect")
         return
 
@@ -160,8 +119,9 @@ def main():
     # ⚠️ reader= is not optional for S3. Without it every key is handed to a
     # local dcmread, every field falls back to (none), and the batch collapses
     # into one group -- defect #22, which this tool is how anyone would hit.
-    groups = group_by_layout(names, reader=header_reader)
-    print(f"  {len(names):,} file(s) -> {len(groups)} layout(s)\n")
+    # `open_batch` supplies the right one for the input it opened.
+    groups = group_by_layout(src.names, reader=src.header_reader)
+    print(f"  {len(src.names):,} file(s) -> {len(groups)} layout(s)\n")
     for i, group in enumerate(groups, 1):
         print(f"  [{i}] {group.size:>5} file(s)  {group.key.label}")
         for tag, values in group.variations.items():
@@ -204,7 +164,7 @@ def main():
                   f"from {info['regions']} unclassified region(s)\n")
 
     review = review_batch(
-        groups, load, engine, detector,
+        groups, src.load, engine, detector,
         samples_per_group=SAMPLES_PER_GROUP,
         frames_per_file=FRAMES_PER_FILE,
         max_groups=MAX_GROUPS,

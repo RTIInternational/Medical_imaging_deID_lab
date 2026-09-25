@@ -22,6 +22,54 @@ logger = logging.getLogger(__name__)
 ARCHIVE_EXTENSIONS = {".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz",
                       ".tbz2"}
 
+#: The scheme this package understands for remote input.
+S3_SCHEME = "s3://"
+
+
+def parse_s3_uri(uri: str) -> Tuple[str, str]:
+    """Split ``s3://bucket/prefix/`` into ``("bucket", "prefix/")``.
+
+    One place, because there were two and they disagreed. ``DeidRunner``
+    used ``uri.replace("s3://", "").split("/", 1)``, which strips the scheme
+    **wherever it occurs** -- an S3 key may contain any UTF-8, so a key with
+    ``s3://`` inside it came back mangled. Latent rather than observed, but
+    the correct spelling costs nothing.
+
+    An empty prefix is returned for a bare bucket, which is how both callers
+    already treated it.
+    """
+    if not uri.startswith(S3_SCHEME):
+        raise ValueError(f"Not an s3:// URI: {uri!r}")
+    bucket, _, prefix = uri[len(S3_SCHEME):].partition("/")
+    return bucket, prefix
+
+
+def make_s3_client(
+    *,
+    region: Optional[str] = None,
+    access_key: Optional[str] = None,
+    secret_key: Optional[str] = None,
+):
+    """Build a boto3 S3 client. The **only** place this package constructs one.
+
+    ``boto3`` is imported inside the function so that a local run never pays
+    for it -- and so that every other module here can keep taking a client as
+    a parameter, which is what lets their tests run without moto (see
+    :func:`deid_lab.utils.dicom_detection.probe_s3_keys`).
+
+    Empty strings are normalised to ``None`` so that an unset credential falls
+    through to boto3's own resolution -- environment, shared config, instance
+    role -- rather than being sent as a literal empty key.
+    """
+    import boto3
+
+    return boto3.client(
+        "s3",
+        region_name=region or None,
+        aws_access_key_id=access_key or None,
+        aws_secret_access_key=secret_key or None,
+    )
+
 
 def is_dicom_file(filepath: str) -> bool:
     """Check whether *filepath* is a DICOM file.

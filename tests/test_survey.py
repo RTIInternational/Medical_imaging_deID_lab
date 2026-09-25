@@ -113,21 +113,50 @@ class TestDefectTwentyTwo:
         assert len(groups) == 2
 
 
-class TestTheToolPassesAReader:
-    """``inspect_batch.py`` is how anyone would actually hit #22.
+class TestEveryCallerPassesAReader:
+    """The library being fixable is not the same as the callers being fixed.
 
-    The library being fixable is not the same as the caller being fixed, and
-    this tool is the one that handed S3 keys to a local ``dcmread``.
+    ``inspect_batch.py`` is how anyone would actually hit #22 -- it is the
+    tool that handed S3 keys to a local ``dcmread``. Since 7i-a it no longer
+    chooses a reader itself: :func:`deid_lab.triage.open_batch` returns one
+    alongside the names, so the two cannot be mismatched. What is guarded here
+    is that no caller falls back to the bare, local-only default.
+
+    That ``open_batch`` picks the *right* reader is
+    ``tests/test_batch_source.py``'s job, end to end through ``moto``.
     """
 
-    def test_it_asks_for_one_and_passes_it(self):
+    def _callers(self):
+        import pathlib as _p
+
+        root = _p.Path(__file__).resolve().parents[1]
+        return [p for p in (root / "tools").rglob("*.py")]
+
+    def test_the_triage_tool_passes_the_one_it_was_given(self):
         import pathlib as _p
 
         source = (_p.Path(__file__).resolve().parents[1]
                   / "tools" / "inspect_batch.py").read_text(encoding="utf-8")
-        assert "s3_header_reader" in source
-        assert "group_by_layout(names, reader=" in source
-        assert "group_by_layout(names)" not in source
+        assert "group_by_layout(src.names, reader=src.header_reader)" in source
+
+    def test_no_tool_calls_group_by_layout_without_a_reader(self):
+        """The bare call is the defect. By AST, so a line break cannot hide it."""
+        import ast
+
+        offenders = []
+        for path in self._callers():
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = getattr(node.func, "id", None) or getattr(
+                    node.func, "attr", None)
+                if name == "group_by_layout" and not any(
+                        kw.arg == "reader" for kw in node.keywords):
+                    offenders.append(f"{path.name}:{node.lineno}")
+        assert not offenders, (
+            f"group_by_layout with no reader= at {offenders}; on S3 keys "
+            f"every read fails silently and the batch collapses to one group"
+        )
 
 
 class TestRangeReads:

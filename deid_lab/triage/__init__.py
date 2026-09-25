@@ -4,15 +4,25 @@ Phase 6a. This package answers "what am I looking at, and would OCR catch it"
 for a batch nobody has inspected yet. It is the instrument for a decision the
 operator makes per layout: OCR and NLP, a pre-defined bounding box, or both.
 
-Three pieces, deliberately separate because they fail differently:
+The pieces are deliberately separate, because they fail differently:
 
+- :mod:`~deid_lab.triage.source` opens an input -- a local directory or an
+  ``s3://`` prefix -- and hands back the names, a cheap header reader and a
+  full loader (7i-a).
+- :mod:`~deid_lab.triage.survey` reads every header once, cheaply, and feeds
+  both reducers below (7g).
 - :mod:`~deid_lab.triage.grouping` turns a pile of paths into a handful of
-  layouts, from cheap header reads.
+  layouts, from those reads.
+- :mod:`~deid_lab.triage.review` samples the layouts, runs OCR and the
+  classifier, and reports what it found without writing anything (7h).
 - :mod:`~deid_lab.triage.render` draws what OCR read onto a viewable image,
   labelled with what the classifier made of it.
 - :mod:`~deid_lab.triage.candidates` turns boxes on a picture into a
   bounding-box rule that :func:`deid_lab.redaction.tag_based_boxes.load_rules_from_json`
   can load.
+- :mod:`~deid_lab.triage.validate` checks whether such a rule covers the text
+  it was drawn for -- a box that misses by twenty pixels looks exactly like
+  one that works.
 
 ⚠️ **Nothing here can tell you PHI is gone.** Text the OCR never read is
 indistinguishable, to this code, from text that is not there -- which is
@@ -55,6 +65,10 @@ from deid_lab.triage.review import (
     review_batch,
     write_review,
 )
+from deid_lab.triage.source import (
+    BatchSource,
+    open_batch,
+)
 from deid_lab.triage.survey import (
     SurveyRow,
     dataset_from_bytes,
@@ -76,6 +90,7 @@ from deid_lab.triage.validate import (
 
 __all__ = [
     "annotate_frame",
+    "BatchSource",
     "BoxAnnotation",
     "BoxCandidate",
     "BoxCoverage",
@@ -97,6 +112,7 @@ __all__ = [
     "LayoutGroup",
     "LayoutKey",
     "local_header_reader",
+    "open_batch",
     "read_layout_fields",
     "review_batch",
     "rule_for_group",

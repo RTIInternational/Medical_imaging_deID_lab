@@ -36,6 +36,8 @@ from deid_lab.runner.discovery import (
     apply_filters_and_selection,
     discover_local_files,
     list_s3_objects,
+    make_s3_client,
+    parse_s3_uri,
 )
 from deid_lab.runner.export import export_csv
 from deid_lab.runner.processing import (
@@ -169,19 +171,15 @@ class DeidRunner:
     def s3_client(self):
         """Created on first use, so a local run never touches boto3."""
         if self._s3_client is None:
-            import boto3
-
-            self._s3_client = boto3.client(
-                "s3",
-                region_name=self.config.aws_region,
-                aws_access_key_id=self.config.aws_access_key_id or None,
-                aws_secret_access_key=self.config.aws_secret_access_key or None,
+            self._s3_client = make_s3_client(
+                region=self.config.aws_region,
+                access_key=self.config.aws_access_key_id,
+                secret_key=self.config.aws_secret_access_key,
             )
         return self._s3_client
 
     def _split_uri(self) -> Tuple[str, str]:
-        parts = self.config.input_path.replace("s3://", "").split("/", 1)
-        return parts[0], (parts[1] if len(parts) > 1 else "")
+        return parse_s3_uri(self.config.input_path)
 
     # ── the three steps ──────────────────────────────────────────────────
     def discover(self) -> RunPlan:

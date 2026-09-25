@@ -1,0 +1,232 @@
+"""From an input location to the three things a triage pass needs.
+
+Phase 7i-a. 7h moved the triage *pass* into the package and left the
+*sourcing* behind: forty lines in ``tools/inspect_batch.py`` that turned a
+local directory or an ``s3://`` prefix into the names to look at, a cheap
+header reader for grouping, and a full loader for the files actually sampled.
+
+That is the one piece a notebook cannot do without and cannot inline. Building
+the S3 half by hand means ``import boto3`` in a cell, which
+``tests/test_notebook_thinness.py`` fails as ``imports:boto3`` -- and rightly,
+since it is how every notebook in this repo ended up with its own listing, its
+own probe order and its own key rewriting. So the notebook could not be thin
+until this existed.
+
+Three things, because they are fetched differently and a caller needs them at
+different moments::
+
+    src = open_batch("s3://bucket/prefix/")
+    groups = group_by_layout(src.names, reader=src.header_reader)   # cheap
+    review = review_batch(groups, src.load, engine, detector)       # sampled
+
+⚠️ **``header_reader`` and ``load`` are not interchangeable.** On S3 the
+reader uses range requests -- 4 KB for most files -- while ``load`` pulls the
+whole object. Grouping a batch of multi-frame ultrasound through ``load``
+downloads hundreds of gigabytes to read a few tags. The split is the whole
+reason :mod:`deid_lab.triage.survey` exists; see **defect #22** there.
+
+⚠️ **Nothing here prints.** The counts a driver wants to report -- archives
+found, keys skipped as non-DICOM -- are fields on :class:`BatchSource`, so a
+terminal tool and a notebook cell can each say it their own way. Same rule as
+:mod:`deid_lab.triage.review`.
+
+⚠️ **Read-only.** This opens an input; it never writes one.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass
+from io import BytesIO
+from typing import Callable, Optional, Tuple
+
+import pydicom
+from pydicom.dataset import Dataset
+
+from deid_lab.runner.discovery import (
+    S3_SCHEME,
+    discover_local_files,
+    list_s3_objects,
+    make_s3_client,
+    parse_s3_uri,
+)
+from deid_lab.triage.survey import local_header_reader, s3_header_reader
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["BatchSource", "open_batch"]
+
+
+@dataclass(frozen=True)
+class BatchSource:
+    """An opened batch: what is in it, and the two ways to read a file.
+
+    ``names`` are paths for a local input and keys for an S3 one; both
+    ``header_reader`` and ``load`` accept whichever kind this source holds, so
+    a caller never has to know which it got.
+    """
+
+    names: Tuple[str, ...]
+    header_reader: Callable[[str], Optional[Dataset]]
+    load: Callable[[str], Dataset]
+    label: str
+    #: Archives found alongside. **Not opened** -- triage looks at loose files;
+    #: reported so that "the batch is empty" and "the batch is forty zips" stay
+    #: different answers.
+    archives: Tuple[str, ...] = ()
+    #: Keys that survived name-based detection and the magic-byte probe and
+    #: were discarded. Zero for a local input. The count is the point: without
+    #: it a wrong prefix and an empty one look identical.
+    skipped: int = 0
+    is_s3: bool = False
+    bucket: Optional[str] = None
+    prefix: Optional[str] = None
+
+    @classmethod
+    def from_config(cls, cfg, *, s3_client=None) -> "BatchSource":
+        """Open the input a :class:`~deid_lab.runner.config.RunConfig` names.
+
+        The form a notebook uses: one config cell already answers every
+        question below, and re-typing five of its fields into ``open_batch``
+        is how two sources of one fact start.
+        """
+        return open_batch(
+            cfg.input_path,
+            s3_client=s3_client,
+            aws_region=cfg.aws_region,
+            aws_access_key_id=cfg.aws_access_key_id,
+            aws_secret_access_key=cfg.aws_secret_access_key,
+            exclude_dir=cfg.exclude_dir,
+            probe_magic=cfg.probe_magic,
+        )
+
+    def __len__(self) -> int:
+        return len(self.names)
+
+
+def open_batch(
+    where: str,
+    *,
+    s3_client=None,
+    aws_region: Optional[str] = "us-east-1",
+    aws_access_key_id: Optional[str] = None,
+    aws_secret_access_key: Optional[str] = None,
+    exclude_dir: Optional[str] = None,
+    probe_magic: bool = True,
+) -> BatchSource:
+    """Open *where* -- a local directory or an ``s3://bucket/prefix/`` -- for triage.
+
+    Discovery goes through the library's own, so extension-less DICOMs are
+    found exactly the way a real run finds them. That matters more than it
+    sounds: ``IMG00412123`` matches no extension and is the dominant filename
+    form in this data, so a hand-rolled ``glob("*.dcm")`` sees none of it.
+
+    *s3_client* is injectable, for a caller holding an assumed-role session or
+    a custom endpoint, and for tests under ``moto``. One is built from the
+    credentials otherwise.
+
+    **Names are sorted**, both branches. A triage pass gets repeated and
+    compared with the one before, and callers select by index -- an order that
+    depends on which range request returned first makes "sample three from
+    each layout" pick different files every run. ``list_s3_objects`` already
+    sorts for that reason; ``discover_local_files`` returns ``os.walk`` order,
+    so the sort is load-bearing on the local side.
+
+    Raises ``NotADirectoryError`` for a local path that is not a directory.
+    ``os.walk`` yields nothing for a path that does not exist, so without this
+    a typo reads as **an empty batch** -- a clean report over zero files, which
+    is the failure mode this whole package is written against.
+    """
+    where = str(where)
+    if where.startswith(S3_SCHEME):
+        return _open_s3(
+            where,
+            s3_client=s3_client,
+            aws_region=aws_region,
+            aws_access_key_id=aws_access_key_id,
+            aws_secret_access_key=aws_secret_access_key,
+            exclude_dir=exclude_dir,
+            probe_magic=probe_magic,
+        )
+    return _open_local(where)
+
+
+# ───────────────────────────────────────────────────────────────────────────
+def _open_local(where: str) -> BatchSource:
+    if not os.path.isdir(where):
+        raise NotADirectoryError(
+            f"Local input is not a directory: {where!r}. Pass a directory or "
+            f"an {S3_SCHEME}bucket/prefix/ URI."
+        )
+    dicom, archives = discover_local_files(where)
+    logger.info("Opened %s: %d DICOM file(s), %d archive(s)",
+                where, len(dicom), len(archives))
+    return BatchSource(
+        names=tuple(sorted(dicom)),
+        header_reader=local_header_reader(),
+        load=_local_loader(),
+        label=where,
+        archives=tuple(sorted(archives)),
+    )
+
+
+def _open_s3(
+    uri: str,
+    *,
+    s3_client,
+    aws_region: Optional[str],
+    aws_access_key_id: Optional[str],
+    aws_secret_access_key: Optional[str],
+    exclude_dir: Optional[str],
+    probe_magic: bool,
+) -> BatchSource:
+    bucket, prefix = parse_s3_uri(uri)
+    client = s3_client or make_s3_client(
+        region=aws_region,
+        access_key=aws_access_key_id,
+        secret_key=aws_secret_access_key,
+    )
+    loose, archives, skipped = list_s3_objects(
+        bucket, prefix, exclude_dir, client, probe_magic=probe_magic)
+    logger.info("Opened %s: %d key(s), %d archive(s), %d skipped as non-DICOM",
+                uri, len(loose), len(archives), skipped)
+    return BatchSource(
+        names=tuple(sorted(loose)),
+        header_reader=s3_header_reader(client, bucket),
+        load=_s3_loader(client, bucket),
+        label=uri,
+        archives=tuple(sorted(archives)),
+        skipped=skipped,
+        is_s3=True,
+        bucket=bucket,
+        prefix=prefix,
+    )
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# Loaders. Whole-object reads, for the files a sample actually opens.
+# ───────────────────────────────────────────────────────────────────────────
+def _local_loader() -> Callable[[str], Dataset]:
+    def load(path: str) -> Dataset:
+        return pydicom.dcmread(str(path), force=True)
+
+    return load
+
+
+def _s3_loader(client, bucket: str) -> Callable[[str], Dataset]:
+    """Pull a whole object and parse it.
+
+    ``force=True`` matches every other read in this package: a file with no
+    preamble is still a file worth looking at, and the caller decides what to
+    make of a parse that yields nothing. ⚠️ It also means this **never raises
+    on rubbish** -- eighteen bytes of ASCII come back as a ``FileDataset``
+    with one nonsense element -- so a caller must not read a successful return
+    as "this is DICOM". Sampling reaches ``pixel_array``, which does raise,
+    and ``review_batch`` catches that separately for exactly this reason.
+    """
+
+    def load(key: str) -> Dataset:
+        body = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        return pydicom.dcmread(BytesIO(body), force=True)
+
+    return load
