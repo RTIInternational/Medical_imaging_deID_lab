@@ -26,9 +26,12 @@ from __future__ import annotations
 import logging
 import os
 import time
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import List, Optional, Sequence, Tuple
 
+from deid_lab.audit.logger import AuditLogger
 from deid_lab.observer import RunProgress, resolve as resolve_observer
 from deid_lab.pipeline.batch import BatchPipeline
 from deid_lab.runner.config import RunConfig
@@ -46,7 +49,7 @@ from deid_lab.runner.processing import (
     process_s3_archive,
     process_s3_loose,
 )
-from deid_lab.types import FileAuditLog
+from deid_lab.types import FileAuditLog, JobMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +158,7 @@ class DeidRunner:
     """
 
     def __init__(self, config: RunConfig, *, observer=None, pipeline=None,
-                 s3_client=None):
+                 s3_client=None, audit_logger=None):
         self.config = config
         self.observer = resolve_observer(
             observer, label=config.mode.title(),
@@ -165,6 +168,7 @@ class DeidRunner:
         self.pipeline = pipeline or BatchPipeline(
             **config.to_pipeline_kwargs())
         self._s3_client = s3_client
+        self._audit_logger = audit_logger
 
     # ── S3 plumbing ──────────────────────────────────────────────────────
     @property
@@ -180,6 +184,34 @@ class DeidRunner:
 
     def _split_uri(self) -> Tuple[str, str]:
         return parse_s3_uri(self.config.input_path)
+
+    # ── the audit log ────────────────────────────────────────────────────
+    def _open_audit(self) -> Optional[AuditLogger]:
+        """The audit log for this run, or ``None`` when none was asked for.
+
+        **Defect #27.** ``cfg.audit`` was read by no code at all: Phase 4f
+        moved execution from ``BatchPipeline.run_job`` -- which takes an
+        ``audit_dir`` and writes ``audit.jsonl`` -- to this class, and the
+        plumbing did not come with it. ``deid-lab redact --audit /some/dir``
+        exited 0 and created nothing, not even the directory. The records
+        still existed on ``RunResult.audits``, so nothing was lost to a caller
+        holding the result; an operator who asked for the trail got silence.
+
+        ⚠️ **No default location, deliberately.** ``run_job`` falls back to
+        ``audit_dir or output_dir``, and that is why a mutation once put
+        ``audit.jsonl`` inside an output ZIP -- the file carries
+        ``detected_pii``, the burned-in text the run exists to remove, and the
+        archive's output directory is what travels to the recipient. Writing
+        an audit nobody asked for, into the deliverable, is a worse defect
+        than the one being fixed. ``validate()`` warns when ``audit`` is
+        inside ``output`` for the same reason.
+
+        Built on first use rather than in ``__init__`` so that constructing a
+        runner to inspect a plan does not create a directory.
+        """
+        if self._audit_logger is None and self.config.audit:
+            self._audit_logger = AuditLogger(self.config.audit)
+        return self._audit_logger
 
     # ── the three steps ──────────────────────────────────────────────────
     def discover(self) -> RunPlan:
@@ -243,6 +275,17 @@ class DeidRunner:
         # the condition gives two places for it to drift.
         s3_out = cfg.output if cfg.is_s3_output else None
 
+        audit_log = self._open_audit()
+        job = JobMetadata(
+            job_id=str(uuid.uuid4())[:8],
+            created_at=datetime.now(),
+            recipe_path=cfg.recipe_path,
+            input_dir=cfg.input_path,
+            output_dir=cfg.output or "",
+            status="running",
+            total_files=plan.total,
+        )
+
         progress = RunProgress(self.observer, plan.units(),
                                label=cfg.mode.title())
         try:
@@ -251,6 +294,14 @@ class DeidRunner:
                 try:
                     produced = self._process(kind, item, plan, s3_out)
                     audits.extend(produced)
+                    # ⚠️ Written per unit, not once at the end. A run of four
+                    # thousand that dies at three thousand must leave three
+                    # thousand records; an audit assembled after the loop
+                    # would leave none, which is the state the run is least
+                    # able to explain.
+                    if audit_log is not None:
+                        for record in produced:
+                            audit_log.log_file(record)
                     # An archive counts as one successful unit unless it
                     # raised: its member files report themselves, and marking
                     # the whole archive failed because one frame was odd would
@@ -261,10 +312,24 @@ class DeidRunner:
                 except Exception as exc:
                     ok = False
                     logger.exception("Failed on %s", item)
+                    job.errors.append(f"{item}: {exc}")
                     self._on_error(kind, item, exc)
                 progress.done(success=ok)
+            job.status = "completed"
+        except BaseException as exc:                        # noqa: BLE001
+            # The per-unit handler above absorbs ordinary failures, so
+            # reaching here means the loop itself came apart -- or the
+            # operator interrupted. Either way the job record should say so
+            # rather than claiming completion.
+            job.status = "failed"
+            job.errors.append(str(exc))
+            raise
         finally:
             progress.finish()
+            job.processed_files = sum(1 for a in audits if a.success)
+            job.failed_files = sum(1 for a in audits if not a.success)
+            if audit_log is not None:
+                audit_log.log_job(job)
 
         return RunResult(audits=audits, elapsed=time.time() - started,
                          plan=plan)

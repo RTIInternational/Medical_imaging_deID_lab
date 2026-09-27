@@ -426,6 +426,60 @@ def _the_run_does_something(cfg: RunConfig):
     )]
 
 
+def _audit_goes_somewhere_writable(cfg: RunConfig):
+    """Row 20 (#27). ``audit`` is a local directory, not an S3 prefix.
+
+    ``AuditLogger`` writes with ``pathlib`` and ``open``. Handed
+    ``s3://bucket/audit/`` it creates a **local directory literally named
+    ``s3:``** and writes there -- no error, and the operator looks in the
+    bucket. The input and output may be S3 URIs, so reaching for one here is
+    the obvious mistake to make.
+    """
+    if cfg.audit and str(cfg.audit).startswith("s3://"):
+        return [Finding(
+            "audit-cannot-be-an-s3-uri", ERROR,
+            f"audit={cfg.audit!r} is an S3 URI, and the audit log is written "
+            f"to the local filesystem -- this would create a directory named "
+            f"'s3:' beside the working directory",
+            remedy="Give audit a local directory and upload it afterwards.",
+        )]
+    return []
+
+
+def _audit_is_not_inside_the_output(cfg: RunConfig):
+    """Row 21 (#27). The audit carries PHI; the output is the deliverable.
+
+    ``audit.jsonl`` holds ``detected_pii`` -- the burned-in text the run
+    exists to remove -- and, under ``header_mode=review``, the original tag
+    values. The output directory is what gets packed and sent. A mutation in
+    Phase 5h put the audit inside an output ZIP exactly this way, and the
+    filesystem assertion covering it did not notice because the archive's
+    staging directory is deleted after packing.
+
+    A warning rather than an error: writing both to the same place is
+    legitimate when nothing is delivered from it, and only the operator knows.
+    """
+    if not cfg.audit or not cfg.output or cfg.is_s3_output:
+        return []
+    try:
+        audit = os.path.abspath(str(cfg.audit))
+        output = os.path.abspath(str(cfg.output))
+    except (OSError, ValueError):                           # pragma: no cover
+        return []
+    if os.path.normcase(audit) != os.path.normcase(output) and not \
+            os.path.normcase(audit).startswith(
+                os.path.normcase(output) + os.sep):
+        return []
+    return [Finding(
+        "audit-inside-output", WARN,
+        f"audit={cfg.audit!r} is inside output={cfg.output!r}, and "
+        f"audit.jsonl carries detected_pii -- every string OCR read off the "
+        f"images, plus the original tag values under header_mode=review",
+        remedy="Point audit somewhere outside the output tree; anything in "
+               "the output directory travels with the de-identified files.",
+    )]
+
+
 def _redacting_all_text_obscures_the_image(cfg: RunConfig):
     """Row 19 (7d-ii). ``redact`` + ``all_text`` blanks every text region.
 
@@ -774,4 +828,6 @@ _CHECKS = (
     _the_run_does_something,                        # 17 -- 7d, newly possible
     _header_review_records_phi,                     # 18 -- 7d
     _redacting_all_text_obscures_the_image,         # 19 -- 7d-ii
+    _audit_goes_somewhere_writable,                 # 20 -- defect #27
+    _audit_is_not_inside_the_output,                # 21 -- defect #27
 )
