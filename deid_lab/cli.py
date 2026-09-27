@@ -225,6 +225,17 @@ def _shared_options(fn):
         click.option("--smart-frame-sampling/--no-smart-frame-sampling", default=False,
                       help="OCR only frames where the layout changes, rather "
                            "than the first (default: off)"),
+        click.option("--frame-sampling",
+                      type=click.Choice(["first_frame", "all_frames", "smart"],
+                                        case_sensitive=False),
+                      default=None,
+                      help="Which frames of a multi-frame image to OCR: "
+                           "first_frame (frame 0, covering the clip), "
+                           "all_frames (every frame; thorough and slow), or "
+                           "smart (one per detected layout). Supersedes "
+                           "--ocr-all-frames and --smart-frame-sampling, "
+                           "which were never independent. Default: "
+                           "first_frame"),
         click.option("--smart-sampling-config", type=JSON_OBJECT, default=None,
                       help='JSON object tuning smart sampling, e.g. '
                            '\'{"pre_transition_frames": 1}\''),
@@ -299,6 +310,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   smart_sampling_config, enhanced_small_text,
                   ocr_enhanced_config, use_gliner, use_builtin_patterns,
                   fill_color, header_mode, pixel_mode, pixel_scope,
+                  frame_sampling,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
@@ -363,6 +375,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         replace_header_ids=replace_header_ids,
         replace_path_ids=replace_path_ids,
         smart_frame_sampling=smart_frame_sampling,
+        frame_sampling=frame_sampling,
         smart_sampling_config=smart_sampling_config,
         enhanced_small_text=enhanced_small_text,
         ocr_enhanced_config=ocr_enhanced_config,

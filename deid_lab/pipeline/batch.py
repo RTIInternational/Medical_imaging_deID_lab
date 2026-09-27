@@ -17,8 +17,8 @@ from pathlib import Path
 import pydicom
 
 from deid_lab.recipe.parser import RecipeParser
-from deid_lab.types import (FillColor, HeaderMode, PixelMode, PixelScope,
-                            JobMetadata, FileAuditLog)
+from deid_lab.types import (FillColor, FrameSampling, HeaderMode, PixelMode,
+                            PixelScope, JobMetadata, FileAuditLog)
 from deid_lab.ids import (
     load_lookup_table,
     require_usable_table,
@@ -86,8 +86,15 @@ class BatchPipeline:
         use_builtin_patterns: bool = True,
         fill_color: FillColor = FillColor.WHITE,
         header_mode: HeaderMode = HeaderMode.REDACT,
-        pixel_mode: PixelMode = PixelMode.REDACT,
-        pixel_scope: PixelScope = PixelScope.PII,
+        # ⚠️ The derived axes default to None, which means "work it
+        # out from the older settings" -- and None is what must be
+        # forwarded, because DICOMProcessor is where that derivation
+        # lives. Concrete defaults here silently overrode it: see
+        # defect #26 in CLAUDE.md. `header_mode` has no older setting
+        # to derive from, so it keeps a concrete default.
+        pixel_mode: Optional[PixelMode] = None,
+        pixel_scope: Optional[PixelScope] = None,
+        frame_sampling: Optional[FrameSampling] = None,
     ):
         """
         Initialize batch pipeline.
@@ -153,6 +160,7 @@ class BatchPipeline:
         self.detect_all_text = detect_all_text
         self.ocr_all_frames = ocr_all_frames
         self.smart_frame_sampling = smart_frame_sampling
+        self.frame_sampling = frame_sampling
         self.smart_sampling_config = smart_sampling_config
         self.bounding_box_rules = bounding_box_rules
         self.fuzzy_lookup = fuzzy_lookup
@@ -187,6 +195,7 @@ class BatchPipeline:
             detect_all_text=detect_all_text,
             ocr_all_frames=ocr_all_frames,
             smart_frame_sampling=smart_frame_sampling,
+            frame_sampling=frame_sampling,
             smart_sampling_config=smart_sampling_config,
             match_patient_tags=match_patient_tags,
             bounding_box_rules_path=bounding_box_rules,

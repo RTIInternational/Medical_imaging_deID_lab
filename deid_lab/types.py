@@ -137,6 +137,66 @@ class PixelScope(str, Enum):
     ALL_TEXT = "all_text"
 
 
+class FrameSampling(str, Enum):
+    """*Which frames* of a multi-frame image get OCR'd. Phase 7l.
+
+    ``FIRST_FRAME``
+        Frame 0 only, its result covering the whole clip. The default, and
+        what every run did before smart sampling existed.
+    ``ALL_FRAMES``
+        Every frame OCR'd, each covering only itself. Thorough and slow.
+    ``SMART``
+        One frame per detected layout, its result covering that layout's whole
+        segment. See :func:`deid_lab.processors.frames.redaction_segments`.
+
+    Single-frame images ignore this entirely; there is one frame and it is
+    read.
+
+    This replaces two booleans, ``ocr_all_frames`` and
+    ``smart_frame_sampling``, which between them expressed three states in
+    four combinations. ⚠️ **They were never independent**: ``ocr_all_frames``
+    won when both were set, so ``(True, True)`` and ``(True, False)`` were the
+    same run, and nothing said so at the call site. A caller who set both --
+    reasonably enough, wanting "thorough" -- got no smart sampling and no
+    indication of it.
+    """
+    FIRST_FRAME = "first_frame"
+    ALL_FRAMES = "all_frames"
+    SMART = "smart"
+
+    @classmethod
+    def from_legacy(cls, *, ocr_all_frames: bool,
+                    smart_frame_sampling: bool) -> "FrameSampling":
+        """The mapping the old precedence implied, in one place.
+
+        ``ocr_all_frames`` first, because that is the order
+        ``_coverage_plan`` tested them in and therefore the behaviour every
+        existing caller has.
+        """
+        if ocr_all_frames:
+            return cls.ALL_FRAMES
+        if smart_frame_sampling:
+            return cls.SMART
+        return cls.FIRST_FRAME
+
+    def as_legacy(self) -> Dict[str, bool]:
+        """The two booleans this is equivalent to.
+
+        Written back onto the config and the processor so nothing downstream
+        can read a stale pair that disagrees with the axis -- the failure
+        ``mode`` and ``mark_pii_mode`` had before 7d.
+
+        ⚠️ **Not a round-trip for ``(True, True)``**, which resolves to
+        ``ALL_FRAMES`` and writes back ``(True, False)``. The run is
+        unchanged, because the second flag was already dead in that
+        combination; what changes is that the config now *says* so.
+        """
+        return {
+            "ocr_all_frames": self is FrameSampling.ALL_FRAMES,
+            "smart_frame_sampling": self is FrameSampling.SMART,
+        }
+
+
 @dataclass
 class Coordinate:
     """Rectangle coordinates (x, y, width, height).

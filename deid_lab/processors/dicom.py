@@ -19,6 +19,7 @@ from deid_lab.types import (
     FileAuditLog,
     BoundingBoxRule,
     FillColor,
+    FrameSampling,
     HeaderMode,
     PixelMode,
     PixelScope,
@@ -93,6 +94,7 @@ class DICOMProcessor:
         header_mode: HeaderMode = HeaderMode.REDACT,
         pixel_mode: Optional[PixelMode] = None,
         pixel_scope: Optional[PixelScope] = None,
+        frame_sampling: Optional[FrameSampling] = None,
     ):
         """
         Initialize DICOM processor.
@@ -217,8 +219,18 @@ class DICOMProcessor:
             detect_all_text or self.pixel_scope is PixelScope.ALL_TEXT
         )
         self.enable_ocr = enable_ocr and self.pixel_mode is not PixelMode.OFF
-        self.ocr_all_frames = ocr_all_frames
-        self.smart_frame_sampling = smart_frame_sampling
+        # An axis given explicitly wins; otherwise it comes from the two
+        # booleans that used to express it (7l). They are then written back
+        # from the axis, so nothing downstream can read a pair that disagrees
+        # with it -- the way `mode` and `mark_pii_mode` drifted before 7d.
+        self.frame_sampling = (
+            FrameSampling(frame_sampling) if frame_sampling is not None
+            else FrameSampling.from_legacy(
+                ocr_all_frames=ocr_all_frames,
+                smart_frame_sampling=smart_frame_sampling)
+        )
+        for name, value in self.frame_sampling.as_legacy().items():
+            setattr(self, name, value)
         self.smart_sampling_config = smart_sampling_config or {}
         self.match_patient_tags = match_patient_tags
         self.fuzzy_lookup = fuzzy_lookup
@@ -1091,24 +1103,30 @@ class DICOMProcessor:
         frame-selection policy, for every mode -- which is what makes scan and
         redact agree by construction rather than by remembering to.
 
-        The three strategies are unchanged; only the fact that one function
-        owns them is new:
+        The three strategies are unchanged; what 7l changed is that they are
+        now selected by **one** field, :class:`~deid_lab.types.FrameSampling`,
+        rather than by two booleans with a precedence rule living here:
 
-        ``ocr_all_frames``
+        ``ALL_FRAMES``
             every frame OCR'd, each covering only itself. Thorough and slow.
-        ``smart_frame_sampling``
+        ``SMART``
             one frame per detected layout, its result covering that layout's
             whole segment. Redaction has to reach frames it never OCR'd or
             their burned-in text survives, which is why segments cover the
             clip -- see :func:`deid_lab.processors.frames.redaction_segments`.
-        otherwise
+        ``FIRST_FRAME``
             frame 0, covering the clip.
+
+        ⚠️ **This is the only place either setting is read.** Everything else
+        that carries them -- the config, the pipeline, the CLI -- is
+        forwarding. That is why the change is a translation in front of this
+        function rather than a rewrite of it.
         """
         if not stack.multi_frame:
             return [(0, (0,))]
-        if self.ocr_all_frames:
+        if self.frame_sampling is FrameSampling.ALL_FRAMES:
             return [(index, (index,)) for index in range(stack.n_frames)]
-        if self.smart_frame_sampling and stack.n_frames > 1:
+        if self.frame_sampling is FrameSampling.SMART and stack.n_frames > 1:
             transitions, pre_margin = frames.transitions_and_margin(
                 stack.array,
                 self.smart_sampling_config,

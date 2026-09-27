@@ -1,0 +1,314 @@
+"""Phase 7l -- the project's acceptance criterion, as a test.
+
+**Every notebook run is expressible as a single ``deid-lab`` command.** That
+has been the stated goal since Phase 0 and it has been checked, until now,
+only in pieces: ``test_cli_gap_register.py`` asserts every pipeline setting
+*has* an option, ``test_run_config.py`` asserts every default *matches*. Both
+are about declarations. Neither runs anything.
+
+What was missing is the end of the sentence -- that the two surfaces produce
+**the same run**. This file asserts it twice, at different costs:
+
+  * the CLI builds the config the notebook would write, field by field across
+    all of ``RunConfig``; and
+  * the two configs, actually executed over the same input, produce **equal
+    audits**.
+
+⚠️ **"Equal" cannot mean byte-equal, and the exception is load-bearing.**
+``processing_time_sec`` is wall-clock. Comparing it would make this test fail
+for a reason that has nothing to do with the surfaces agreeing -- which is
+worse than not having the test, because a flaky acceptance criterion gets
+muted. So one field is excluded, the exclusion is a named constant, and
+:class:`TestTheExclusionCannotGrow` asserts both that it holds exactly that
+one field and that **every other field of the audit is compared**. An
+exclusion list nobody guards is how a comparison quietly stops comparing.
+"""
+from __future__ import annotations
+
+import dataclasses
+import pathlib
+
+import pytest
+from click.testing import CliRunner
+
+from conftest import make_dataset, write_dataset
+from deid_lab import cli
+from deid_lab.audit.logger import AuditLogger
+from deid_lab.observer import NullObserver
+from deid_lab.runner import RunConfig
+from deid_lab.runner.runner import DeidRunner
+from deid_lab.types import FileAuditLog, FrameSampling, HeaderMode, PixelMode
+
+#: Audit fields that cannot be compared across two runs of the same config.
+#: ⚠️ Exactly one, and it must stay that way -- see the class below. Anything
+#: added here stops being checked by the acceptance criterion.
+VOLATILE_AUDIT_FIELDS = frozenset({"processing_time_sec"})
+
+RECIPE = """FORMAT dicom
+
+%header
+
+BLANK InstitutionName
+BLANK StudyDate
+REPLACE Manufacturer func:empty
+"""
+
+
+@pytest.fixture
+def batch(tmp_path):
+    """A recipe and three DICOMs, one of them a cine."""
+    recipe = tmp_path / "r.dicom"
+    recipe.write_text(RECIPE, encoding="utf-8")
+
+    source = tmp_path / "in"
+    source.mkdir()
+    for name, frames in (("a.dcm", 1), ("b.dcm", 1), ("cine.dcm", 4)):
+        ds = make_dataset(rows=16, cols=16, frames=frames)
+        ds.InstitutionName = "SOMEWHERE GENERAL"
+        ds.StudyDate = "20240101"
+        write_dataset(ds, source / name)
+    return recipe, source
+
+
+def keyed(audits) -> dict:
+    """Serialise audits and key them by basename.
+
+    Keyed rather than listed because the two runs need not discover in the
+    same order for the comparison to be meaningful, and a list comparison
+    would report an ordering difference as a content difference.
+
+    Serialised through ``AuditLogger._audit_to_dict`` -- the same function
+    that writes ``audit.jsonl`` -- so what is compared is the record an
+    operator would read, not the object's ``__dict__``.
+
+    ⚠️ **Read from memory, not from disk, and not by choice.** A local run
+    through ``DeidRunner`` writes no ``audit.jsonl`` at all: the audit-file
+    plumbing lives in ``BatchPipeline.run_job``, which this path does not use,
+    and ``cfg.audit`` is consumed by nothing (**defect #27**). Both surfaces
+    behave identically in that respect, which is why it does not break the
+    comparison -- but it is the reason this reads ``RunResult.audits``.
+    """
+    return {pathlib.Path(a.file_path).name: AuditLogger._audit_to_dict(a)
+            for a in audits}
+
+
+def comparable(record: dict) -> dict:
+    return {k: v for k, v in record.items() if k not in VOLATILE_AUDIT_FIELDS}
+
+
+# ───────────────────────────────────────────────────────────────────────────
+class TestTheExclusionCannotGrow:
+    """The guard on the guard. One field, and everything else compared."""
+
+    def test_only_the_clock_is_excluded(self):
+        assert VOLATILE_AUDIT_FIELDS == {"processing_time_sec"}, (
+            "every field added here stops being checked by the acceptance "
+            "criterion. A field that differs between two runs of the same "
+            "config is a finding, not a reason to exclude it."
+        )
+
+    def test_the_excluded_field_exists(self):
+        """A typo would exclude nothing and look like diligence."""
+        names = {f.name for f in dataclasses.fields(FileAuditLog)}
+        assert VOLATILE_AUDIT_FIELDS <= names
+
+    def test_every_other_audit_field_is_compared(self):
+        """Written against the serialiser, which is what the test reads.
+
+        ``_audit_to_dict`` is the shape on disk; a field present on
+        ``FileAuditLog`` but absent from it is a separate defect that
+        ``test_audit_surfacing.py`` already guards.
+        """
+        sample = AuditLogger._audit_to_dict(
+            FileAuditLog(file_path="p", file_type="dicom", input_hash="h"))
+        compared = set(comparable(sample))
+        assert compared == set(sample) - VOLATILE_AUDIT_FIELDS
+        assert len(compared) >= 18, (
+            f"only {len(compared)} audit fields compared; the criterion is "
+            f"meant to cover the whole record"
+        )
+
+
+class TestTheCommandLineBuildsTheConfigTheNotebookWrites:
+    """Declaration-level, and it covers all 43 fields at once."""
+
+    def _captured(self, monkeypatch, argv):
+        captured = {}
+        real = cli.RunConfig
+
+        def spy(**kwargs):
+            captured.update(kwargs)
+            return real(**kwargs)
+
+        monkeypatch.setattr(cli, "RunConfig", spy)
+        monkeypatch.setattr(cli, "DeidRunner", lambda *a, **k: None)
+        result = CliRunner().invoke(cli.cli, argv)
+        assert captured, f"the CLI built no config: {result.output}"
+        return real(**captured)
+
+    def test_the_two_configs_are_equal(self, batch, tmp_path, monkeypatch):
+        recipe, source = batch
+        out = tmp_path / "out"
+
+        from_cli = self._captured(monkeypatch, [
+            "redact",
+            "--recipe", str(recipe), "--input", str(source),
+            "--output", str(out), "--no-ocr",
+            "--frame-sampling", "smart",
+            "--header-mode", "redact",
+            "--pixel-mode", "redact",
+            "--pixel-scope", "pii",
+            "--fill-color", "black",
+            "--max-files", "2",
+            "--no-probe-magic",
+        ])
+        from_notebook = RunConfig(
+            recipe_path=str(recipe), input_path=str(source),
+            output=str(out), mode="redact", enable_ocr=False,
+            frame_sampling=FrameSampling.SMART,
+            header_mode=HeaderMode.REDACT,
+            pixel_mode=PixelMode.REDACT,
+            fill_color="black",
+            # The CLI option's default is the string "none"; the field's
+            # is None. `(compression or "none").lower()` makes them the
+            # same run, so this is spelled out rather than treated as a
+            # divergence.
+            compression="none",
+            max_files=2,
+            probe_magic=False,
+        )
+
+        differing = {
+            f.name: (getattr(from_cli, f.name), getattr(from_notebook, f.name))
+            for f in dataclasses.fields(RunConfig)
+            if getattr(from_cli, f.name) != getattr(from_notebook, f.name)
+        }
+        assert not differing, f"the two surfaces disagree: {differing}"
+
+    def test_frame_sampling_arrives_resolved(self, batch, tmp_path,
+                                             monkeypatch):
+        """7l's own field, through the option, onto the axis and the flags."""
+        recipe, source = batch
+        cfg = self._captured(monkeypatch, [
+            "redact", "--recipe", str(recipe), "--input", str(source),
+            "--output", str(tmp_path / "o"), "--no-ocr",
+            "--frame-sampling", "all_frames",
+        ])
+        assert cfg.frame_sampling is FrameSampling.ALL_FRAMES
+        assert cfg.ocr_all_frames is True
+        assert cfg.smart_frame_sampling is False
+
+    def test_the_axis_beats_the_legacy_flag(self, batch, tmp_path,
+                                            monkeypatch):
+        """Both given, and they disagree. The explicit one wins, as with 7d."""
+        recipe, source = batch
+        cfg = self._captured(monkeypatch, [
+            "redact", "--recipe", str(recipe), "--input", str(source),
+            "--output", str(tmp_path / "o"), "--no-ocr",
+            "--smart-frame-sampling",
+            "--frame-sampling", "first_frame",
+        ])
+        assert cfg.frame_sampling is FrameSampling.FIRST_FRAME
+        assert cfg.smart_frame_sampling is False
+
+
+class TestTheTwoSurfacesProduceTheSameRun:
+    """Execution-level. Declarations agreeing is not output agreeing."""
+
+    def _run_through_the_api(self, cfg) -> dict:
+        return keyed(DeidRunner(cfg, observer=NullObserver()).run().audits)
+
+    def _run_through_the_cli(self, monkeypatch, argv) -> dict:
+        """Invoke the real command and capture the audits it produced.
+
+        The CLI builds a ``_TrackingRunner`` subclass inside ``_run_pipeline``,
+        at call time, so patching ``cli.DeidRunner`` reaches it. Nothing about
+        the run is stubbed -- the same config, discovery, selection and
+        processing happen; the result is merely also handed back here.
+        """
+        captured = {}
+        real = cli.DeidRunner
+
+        class Spy(real):
+            def run(self, plan=None):
+                result = super().run(plan)
+                captured["audits"] = result.audits
+                return result
+
+        monkeypatch.setattr(cli, "DeidRunner", Spy)
+        result = CliRunner().invoke(cli.cli, argv)
+        assert result.exit_code == 0, result.output
+        assert "audits" in captured, f"the CLI never ran: {result.output}"
+        return keyed(captured["audits"])
+
+    @pytest.mark.parametrize("sampling", ["first_frame", "all_frames", "smart"])
+    def test_the_audits_are_equal(self, batch, tmp_path, monkeypatch,
+                                  sampling):
+        """The acceptance criterion, for each frame-sampling mode.
+
+        OCR is off: this is about the two *surfaces* agreeing, and loading a
+        detector would make the test slow without making it stronger. The
+        header work, the ID resolution, the output hashes and the frame
+        bookkeeping all still run.
+        """
+        recipe, source = batch
+        cli_out, api_out = tmp_path / "cli_out", tmp_path / "api_out"
+
+        from_cli = self._run_through_the_cli(monkeypatch, [
+            "redact", "--recipe", str(recipe), "--input", str(source),
+            "--output", str(cli_out), "--no-ocr",
+            "--frame-sampling", sampling,
+        ])
+
+        from_api = self._run_through_the_api(RunConfig(
+            recipe_path=str(recipe), input_path=str(source),
+            output=str(api_out), mode="redact", enable_ocr=False,
+            frame_sampling=sampling,
+        ))
+
+        assert set(from_cli) == set(from_api), "different files processed"
+        for name in sorted(from_cli):
+            assert comparable(from_cli[name]) == comparable(from_api[name]), (
+                f"{name} differs between the command line and the API"
+            )
+
+    def test_the_comparison_can_fail(self, batch, tmp_path):
+        """Otherwise "the audits are equal" might mean "nothing was compared".
+
+        Two runs that genuinely differ -- one blanking the headers, one
+        reviewing them -- must not compare equal. Without this the assertions
+        above would pass over two empty dictionaries.
+        """
+        recipe, source = batch
+        a, b = tmp_path / "a", tmp_path / "b"
+
+        redacted = self._run_through_the_api(RunConfig(
+            recipe_path=str(recipe), input_path=str(source), output=str(a),
+            mode="redact", enable_ocr=False, header_mode=HeaderMode.REDACT))
+        reviewed = self._run_through_the_api(RunConfig(
+            recipe_path=str(recipe), input_path=str(source), output=str(b),
+            mode="redact", enable_ocr=False, header_mode=HeaderMode.REVIEW))
+
+        assert set(redacted) == set(reviewed)
+        assert any(comparable(redacted[n]) != comparable(reviewed[n])
+                   for n in redacted), "the comparison detects nothing"
+
+    def test_the_clock_really_does_vary(self, batch, tmp_path):
+        """The reason for the exclusion, measured rather than assumed.
+
+        If ``processing_time_sec`` were stable there would be no need to
+        exclude it, and the exclusion would be unexamined slack in the
+        criterion. It is not stable; this records why.
+        """
+        recipe, source = batch
+        seen = set()
+        for i in range(2):
+            out = tmp_path / f"t{i}"
+            records = self._run_through_the_api(RunConfig(
+                recipe_path=str(recipe), input_path=str(source),
+                output=str(out), mode="redact", enable_ocr=False))
+            seen.update(r["processing_time_sec"] for r in records.values())
+        assert len(seen) > 1, (
+            "processing_time_sec was identical across runs; if that is "
+            "reliably true the exclusion is unnecessary"
+        )

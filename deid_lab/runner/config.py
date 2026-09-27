@@ -34,7 +34,8 @@ from typing import Any, Dict, Optional, Tuple
 
 from deid_lab.findings import ERROR, INFO, WARN, Finding, Report
 from deid_lab.recipe.conformance import check_recipe
-from deid_lab.types import FillColor, HeaderMode, PixelMode, PixelScope
+from deid_lab.types import (FillColor, FrameSampling, HeaderMode,
+                            PixelMode, PixelScope)
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ PIPELINE_FIELDS: Tuple[str, ...] = (
     "smart_sampling_config", "match_patient_tags", "fuzzy_lookup",
     "skip_unmatched", "replace_header_ids", "enhanced_small_text",
     "ocr_enhanced_config", "use_gliner", "use_builtin_patterns", "fill_color",
-    "header_mode", "pixel_mode", "pixel_scope",
+    "header_mode", "pixel_mode", "pixel_scope", "frame_sampling",
 )
 
 #: Keys ``_detect_layout_transitions`` accepts. ``smart_sampling_config`` is
@@ -139,6 +140,9 @@ class RunConfig:
     header_mode: Optional[HeaderMode] = None
     pixel_mode: Optional[PixelMode] = None
     pixel_scope: Optional[PixelScope] = None
+    #: Which frames of a multi-frame image get OCR'd (7l). ``None``
+    #: derives it from ``ocr_all_frames`` / ``smart_frame_sampling``.
+    frame_sampling: Optional[FrameSampling] = None
 
     # ── output encoding ───────────────────────────────────────────────────
     compression: Optional[str] = None
@@ -232,6 +236,25 @@ class RunConfig:
             HeaderMode.REDACT if self.header_mode is None
             else HeaderMode(self.header_mode)
         )
+
+        # ── which frames (7l) ─────────────────────────────────────────────
+        # The same shape as the three axes above: explicit wins, otherwise
+        # derive from the older settings, then write them back so the
+        # pipeline is handed one answer.
+        #
+        # ⚠️ `ocr_all_frames` and `smart_frame_sampling` were never
+        # independent -- `_coverage_plan` tested the first and returned, so
+        # `(True, True)` and `(True, False)` were the same run and nothing
+        # said so. `FrameSampling.from_legacy` keeps that precedence exactly;
+        # the write-back is what makes the dead flag visibly dead.
+        self.frame_sampling = (
+            FrameSampling(self.frame_sampling) if self.frame_sampling is not None
+            else FrameSampling.from_legacy(
+                ocr_all_frames=self.ocr_all_frames,
+                smart_frame_sampling=self.smart_frame_sampling)
+        )
+        for _name, _value in self.frame_sampling.as_legacy().items():
+            setattr(self, _name, _value)
 
     # ── derived ───────────────────────────────────────────────────────────
     @property
@@ -622,7 +645,8 @@ def _min_segment_length_is_not_dropping_transitions(cfg: RunConfig):
     """Row 12. A dropped transition means a layout that never gets OCR'd."""
     config = cfg.smart_sampling_config or {}
     value = config.get("min_segment_length", 1)
-    if cfg.smart_frame_sampling and isinstance(value, int) and value > 1:
+    if (cfg.frame_sampling is FrameSampling.SMART
+            and isinstance(value, int) and value > 1):
         return [Finding(
             "min-segment-length-drops-transitions", WARN,
             f"min_segment_length={value} discards genuine layout changes "

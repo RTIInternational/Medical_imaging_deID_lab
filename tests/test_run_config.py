@@ -22,9 +22,19 @@ import pytest
 
 from deid_lab.findings import ERROR, INFO, WARN, Finding, Report
 from deid_lab.pipeline.batch import BatchPipeline
+from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.runner import MODES, RunConfig
 from deid_lab.runner.config import PIPELINE_FIELDS, SMART_SAMPLING_KEYS
-from deid_lab.types import FillColor
+from deid_lab.types import (FillColor, FrameSampling, PixelMode,
+                            PixelScope)
+
+#: Pipeline parameters that are *derived* rather than carried: their
+#: default is ``None``, the sentinel meaning "read the older settings",
+#: and ``DICOMProcessor`` is the single place that reads them. Giving any
+#: of these a concrete default in ``BatchPipeline`` is defect #26 -- the
+#: derivation never runs, and the caller's older setting is ignored.
+#: ``header_mode`` is not here: it has no older setting to derive from.
+DERIVED_AXES = frozenset({"pixel_mode", "pixel_scope", "frame_sampling"})
 
 CLEAN_RECIPE = (
     "FORMAT dicom\n\n"
@@ -93,6 +103,13 @@ class TestCarrierFidelity:
         do something other than the same run configured directly -- and the
         one that matters most is ``replace_header_ids``, where False turns
         the lookup table into a cohort filter and rewrites nothing.
+
+        ⚠️ :data:`DERIVED_AXES` are exempt from the *equality* here and get a
+        stronger check of their own below. Their pipeline default is ``None``,
+        the sentinel meaning "work it out from the older settings", while
+        ``RunConfig`` hands over an already-resolved value. Requiring the two
+        to be equal is what produced **defect #26**: giving them concrete
+        defaults satisfied this assertion and killed the derivation.
         """
         kwargs = config(recipe).to_pipeline_kwargs()
         params = self._pipeline_params()
@@ -100,9 +117,50 @@ class TestCarrierFidelity:
         differing = {
             name: (params[name].default, kwargs[name])
             for name in params
-            if name != "recipe_path" and params[name].default != kwargs[name]
+            if name != "recipe_path" and name not in DERIVED_AXES
+            and params[name].default != kwargs[name]
         }
         assert not differing, f"defaults drifted: {differing}"
+
+    @pytest.mark.parametrize("axis", sorted(DERIVED_AXES))
+    def test_a_derived_axis_defaults_to_the_derive_sentinel(self, axis):
+        """``None``, and nothing else. See defect #26.
+
+        ``BatchPipeline`` forwards this parameter to ``DICOMProcessor``
+        unconditionally, and the processor is where "no axis given, so read
+        the older settings" lives. Any concrete default here arrives as an
+        explicit answer and the derivation never runs -- so
+        ``BatchPipeline(mark_pii_mode=True)`` redacted.
+        """
+        assert self._pipeline_params()[axis].default is None
+
+    @pytest.mark.parametrize("axis,legacy,expected", [
+        ("pixel_mode", {"mark_pii_mode": True}, PixelMode.MARK),
+        ("pixel_mode", {}, PixelMode.REDACT),
+        ("pixel_scope", {"detect_all_text": True, "mark_pii_mode": True},
+         PixelScope.ALL_TEXT),
+        ("pixel_scope", {}, PixelScope.PII),
+        ("frame_sampling", {"ocr_all_frames": True}, FrameSampling.ALL_FRAMES),
+        ("frame_sampling", {"smart_frame_sampling": True}, FrameSampling.SMART),
+        ("frame_sampling", {}, FrameSampling.FIRST_FRAME),
+    ])
+    def test_the_pipeline_derives_what_the_processor_derives(
+            self, recipe, axis, legacy, expected):
+        """Defect #26, end to end and in both directions.
+
+        The two constructors must agree for a caller who supplies only the
+        older setting. They did not: two of 7d's three axes were dead at the
+        ``BatchPipeline`` boundary, so a direct caller asking to **mark** PII
+        had the pixels destroyed instead.
+        """
+        through_pipeline = getattr(
+            BatchPipeline(recipe_path=recipe, enable_ocr=False,
+                          **legacy).dicom_processor, axis)
+        directly = getattr(
+            DICOMProcessor(recipe, enable_ocr=False, **legacy), axis)
+
+        assert through_pipeline is expected
+        assert directly is expected
 
     def test_a_config_actually_constructs_a_pipeline(self, recipe):
         """Introspection agreeing is not the same as the call working."""
