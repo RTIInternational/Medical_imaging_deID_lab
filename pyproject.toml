@@ -7,7 +7,11 @@ name = "deid-lab"
 version = "0.1.0"
 description = "Virtual lab for de-identification of medical imaging files (DICOM & NIfTI) using recipe-based rules, PaddleOCR, and GLiNER"
 readme = "README.md"
-requires-python = ">=3.9"
+# Measured in 9a, not assumed. pydicom>=3.0.2 resolves to exactly 3.0.2,
+# which itself requires >=3.10 -- so ">=3.9" was never installable and no CI
+# step could contradict it, because every step carried continue-on-error.
+# The ceiling is numpy<2.0: the last 1.x is 1.26.4, newest wheel tag cp312.
+requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
     {name = "Research Triangle Institute", email = "dev@rti.org"}
@@ -23,7 +27,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -74,6 +77,11 @@ dev = [
     # examples/configure_and_run.ipynb displays its review renders inline, and
     # tests/test_configuration_notebook.py executes that notebook's imports.
     "matplotlib>=3.7.0",
+    # tests/test_ci_gates.py reads the workflow files. pyyaml was already
+    # installed here as somebody's transitive dependency and declared
+    # nowhere -- the same shape as matplotlib above, which worked on this
+    # machine and on no other.
+    "pyyaml>=6.0",
 ]
 
 # What examples/configure_and_run.ipynb needs beyond the library itself.

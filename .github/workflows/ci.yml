@@ -1,3 +1,16 @@
+# CI for the PUBLIC repository.
+#
+# ⚠️ This file does NOT run on the private remote. GitHub reads .github/ only
+# at the repository root, and the private root is Zixin-agentic-ai-test/ with
+# the package one level down. This copy reaches a root position only after
+# `git filter-repo --subdirectory-filter deid_lab`. The private repo's own
+# workflow is at ../../.github/workflows/ci.yml and runs from a different
+# working directory. Keep the two in step; they are not interchangeable.
+#
+# The matrix here is wider than the private one because public repositories
+# get free Actions minutes, whereas a private repo bills Windows at 2x and
+# macOS at 10x.
+
 name: CI Testing
 
 on:
@@ -12,8 +25,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Measured against the dependency metadata, not the trove classifiers:
+        #   floor   3.10 -- pydicom>=3.0.2 resolves to exactly 3.0.2, which
+        #                   requires >=3.10, so the '3.9' this matrix used to
+        #                   list could never have installed.
+        #   ceiling 3.12 -- numpy<2.0 caps at 1.26.4, newest wheel tag cp312.
+        # macos-latest is arm64; paddlepaddle==3.1.0 ships no macOS x86_64
+        # wheel, so macos-13 would fail at install.
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ['3.9', '3.10', '3.11', '3.12']
+        python-version: ['3.10', '3.11', '3.12']
 
     steps:
     - name: Checkout code
@@ -23,35 +43,41 @@ jobs:
       uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
+        cache: pip
+        cache-dependency-path: pyproject.toml
 
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
         pip install -e ".[dev]"
 
-    - name: Lint with ruff
+    # ── Advisory steps ────────────────────────────────────────────────────
+    # These report and do not gate, and each says why. A check that cannot
+    # fail is worse than no check only when nobody has written down that it
+    # cannot fail -- so it is written down.
+    - name: Lint with ruff (advisory)
+      # ruff is not a declared dev dependency and the package has never been
+      # linted with it; the finding count is unknown.
       run: |
         pip install ruff
         ruff check deid_lab/
       continue-on-error: true
 
-    - name: Check formatting with black
-      run: |
-        pip install black
-        black --check deid_lab/
+    - name: Check formatting with black (advisory)
+      # 45 of 50 files would be reformatted. Adopting black is a single
+      # blame-ignored churn commit, deferred to 9e as a decision.
+      run: black --check deid_lab/
       continue-on-error: true
 
-    - name: Type check with mypy
-      run: |
-        pip install mypy
-        mypy deid_lab/ --ignore-missing-imports
+    - name: Type check with mypy (advisory)
+      # Never run; error count unknown.
+      run: mypy deid_lab/ --ignore-missing-imports
       continue-on-error: true
 
+    # ── The gate ──────────────────────────────────────────────────────────
+    # No continue-on-error. A failing test fails the build.
     - name: Run tests with pytest
-      run: |
-        pip install pytest pytest-cov
-        pytest tests/ --cov=deid_lab --cov-report=xml --cov-report=term
-      continue-on-error: true  # Remove this when tests are added
+      run: pytest -q --no-header --cov=deid_lab --cov-report=xml --cov-report=term
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v4
