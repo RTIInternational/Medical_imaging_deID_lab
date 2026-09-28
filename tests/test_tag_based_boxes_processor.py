@@ -1,18 +1,22 @@
 """The tag-based-box path ``DICOMProcessor`` actually uses (Phase 5a).
 
 ``tests/test_tag_based_boxes.py`` covers that module's public surface --
-``evaluate_rules``, ``draw_boxes``, ``evaluate_and_draw`` -- and covers it
+``evaluate_rules``, ``draw_boxes``, ``box_audit_entries`` -- and covers it
 well. It does not cover ``DICOMProcessor._apply_tag_based_boxes``, the 72-line
 method that production calls, and before this file nothing did:
 ``grep -l bounding_box_rules tests/`` returned nothing.
 
-That gap is how **bug #15** survived. ``evaluate_and_draw``'s docstring says
+That gap is how **bug #15** survived. ``evaluate_and_draw``'s docstring said
 "this is the main entry point used by :class:`DICOMProcessor`" and
-``DICOMProcessor`` does not call it -- ``_apply_tag_based_boxes`` re-implements
-its body inline. The inline copy calls ``draw_boxes(pixel_array, matched)``
-where ``evaluate_and_draw`` calls ``draw_boxes(image, matched, dcm)``, so the
-fill resolves with no photometric context. Bug #11's fix landed in the
+``DICOMProcessor`` never called it -- ``_apply_tag_based_boxes`` re-implements
+its body inline. The inline copy called ``draw_boxes(pixel_array, matched)``
+where ``evaluate_and_draw`` called ``draw_boxes(image, matched, dcm)``, so the
+fill resolved with no photometric context. Bug #11's fix landed in the
 well-tested function and never reached the one that runs.
+
+**9c deleted ``evaluate_and_draw``**, and the arithmetic is the point: every
+one of its five test references was a duplicate of something here, so the
+function with twenty tests and no callers cost nothing to remove.
 
 These tests are written against the processor's own entry points --
 ``process_bytes`` and ``process_file`` -- rather than by calling the private
@@ -307,24 +311,12 @@ class TestTheAudit:
             ("first", 0), ("first", 1), ("second", 2), ("second", 3),
         ]
 
-    def test_the_entries_match_evaluate_and_draws_exactly(self):
-        """The two builders are byte-identical copies of each other.
-
-        ``dicom.py`` and ``tag_based_boxes.py`` build the same seven-key dict in
-        the same loop. 5a collapses them into one helper; this asserts they
-        agree beforehand, so the collapse is provably not a rewrite.
-        """
-        from deid_lab.redaction.tag_based_boxes import evaluate_and_draw
-
-        ds = make_dataset(rows=16, cols=16)
-        rules = [rule(name="shared", boxes=((1, 2, 3, 4), (5, 6, 7, 8)))]
-
-        audit, _ = processor(*rules).process_bytes(
-            dataset_bytes(ds), "unit.dcm"
-        )
-        _image, direct = evaluate_and_draw(ds, ds.pixel_array, rules)
-
-        assert audit.tag_based_boxes_drawn == direct
+    # 9c: removed. It asserted that ``dicom.py`` and
+    # ``tag_based_boxes.py`` built the same seven-key dict, so that
+    # 5a's collapse into ``box_audit_entries`` was provably not a
+    # rewrite. The collapse landed; there is one builder now, and
+    # ``evaluate_and_draw`` -- the other half of the comparison --
+    # was deleted in this phase.
 
     def test_outline_mode_is_recorded_as_outline(self):
         ds = make_dataset(rows=16, cols=16)

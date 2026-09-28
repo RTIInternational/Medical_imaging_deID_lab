@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -231,6 +231,5 @@ def save_png(path, image: np.ndarray) -> str:
     return str(target)
 
 
-def annotations_from_boxes(boxes: Sequence) -> List[BoxAnnotation]:
-    """Convenience: a list of ``TextBox`` to a list of :class:`BoxAnnotation`."""
-    return [BoxAnnotation.from_text_box(b) for b in boxes]
+# 9c: ``annotations_from_boxes`` removed -- a one-line comprehension over
+# ``BoxAnnotation.from_text_box`` with no caller anywhere, not even a test.

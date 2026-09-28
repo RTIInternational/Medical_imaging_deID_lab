@@ -147,7 +147,6 @@ class Report:
             else:
                 logger.warning("%s", finding)
 
-    def merge(self, other: "Report") -> "Report":
-        """This report's findings followed by *other*'s, under this source."""
-        return Report(source=self.source,
-                      findings=self.findings + other.findings)
+    # 9c: ``Report.merge`` removed -- no caller. Recipe conformance findings
+    # are folded into the preflight report by building one list, not by
+    # merging two reports.

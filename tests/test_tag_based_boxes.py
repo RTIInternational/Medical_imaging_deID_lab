@@ -7,7 +7,7 @@ the parts 2b does not change: JSON loading, rule evaluation, box geometry
 and the audit entries.
 
 Written against the module's public surface -- ``load_rules_from_json``,
-``evaluate_rules``, ``draw_boxes``, ``evaluate_and_draw`` -- rather than its
+``evaluate_rules``, ``draw_boxes``, ``box_audit_entries`` -- rather than its
 internals, so the fill rework is free to move ``_fill_rect``.
 """
 from __future__ import annotations
@@ -20,7 +20,6 @@ from pydicom.dataset import Dataset
 
 from deid_lab.redaction.tag_based_boxes import (
     draw_boxes,
-    evaluate_and_draw,
     evaluate_rules,
     load_rules_from_json,
 )
@@ -281,46 +280,18 @@ class TestDrawBoxesGeometry:
 # ───────────────────────────────────────────────────────────────────────────
 # evaluate_and_draw
 # ───────────────────────────────────────────────────────────────────────────
-class TestEvaluateAndDraw:
-    def test_no_match_returns_the_original_array_object(self):
-        ds = dataset(Modality="CT")
-        image = np.zeros((10, 10), dtype=np.uint8)
+# 9c: ``TestEvaluateAndDraw`` removed with the function.
+#
+# All three of its assertions were already made against the path
+# production takes, in ``test_tag_based_boxes_processor.py``:
+# ``test_one_entry_per_box_with_geometry_and_colour`` is the same
+# assertion verbatim, ``test_only_the_matching_rule_of_two_is_drawn``
+# covers the filtering, and
+# ``test_a_non_matching_rule_does_not_claim_the_pixels_are_raw``
+# covers the no-match case in the form that actually matters.
+#
+# That is the whole lesson of bug #15 restated as arithmetic: the
+# dead function's tests were duplicates of the live path's, so
+# deleting it cost no coverage at all.
 
-        result, audit = evaluate_and_draw(
-            ds, image, [rule(conditions=[[predicate("equals", "Modality", "US")]])]
-        )
 
-        assert result is image, "not even copied when nothing matches"
-        assert audit == []
-
-    def test_audit_entry_per_box_carries_geometry_and_colour(self):
-        ds = dataset(Modality="US")
-        image = np.zeros((40, 40), dtype=np.uint8)
-        matching = rule(
-            name="banner",
-            conditions=[[predicate("equals", "Modality", "US")]],
-            boxes=((1, 2, 3, 4), (5, 6, 7, 8)),
-            color=(0, 0, 0),
-        )
-
-        _result, audit = evaluate_and_draw(ds, image, [matching])
-
-        assert audit == [
-            {"rule_name": "banner", "mode": "filled",
-             "x": 1, "y": 2, "width": 3, "height": 4, "color": [0, 0, 0]},
-            {"rule_name": "banner", "mode": "filled",
-             "x": 5, "y": 6, "width": 7, "height": 8, "color": [0, 0, 0]},
-        ]
-
-    def test_only_matching_rules_are_drawn_and_audited(self):
-        ds = dataset(Modality="US")
-        image = np.zeros((40, 40), dtype=np.uint8)
-
-        _result, audit = evaluate_and_draw(ds, image, [
-            rule(name="hit", conditions=[[predicate("equals", "Modality", "US")]],
-                 boxes=((0, 0, 5, 5),)),
-            rule(name="miss", conditions=[[predicate("equals", "Modality", "CT")]],
-                 boxes=((0, 0, 5, 5),)),
-        ])
-
-        assert [e["rule_name"] for e in audit] == ["hit"]

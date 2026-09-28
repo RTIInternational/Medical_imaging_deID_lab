@@ -50,12 +50,14 @@ logger = logging.getLogger(__name__)
 # architecture never will: Phase 8a is *process* parallelism, where each
 # worker has its own address space and its own encoder state.  This is
 # therefore insurance, not a fix for a live defect -- but it guards a cheap
-# mistake with an expensive failure mode.  ParallelS3Pipeline's docstring
-# warns that GLiNER and PaddleOCR are not thread-safe and says nothing about
-# the encoder, and the notebook already imports ThreadPoolExecutor, so
-# wrapping process_dicom_bytes in a thread pool is the obvious first move
-# when a run feels slow.  Do that with compression="jpeg2000" and the process
-# dies with no diagnostic at all.
+# mistake with an expensive failure mode.  Wrapping process_dicom_bytes in a
+# thread pool is the obvious first move when a run feels slow -- do that with
+# compression="jpeg2000" and the process dies with no diagnostic at all.
+#
+# ⚠️ This warning used to cite ParallelS3Pipeline, whose docstring named
+# GLiNER and PaddleOCR as the thread-unsafe pieces and said nothing about the
+# encoder.  9c removed that class; the note it carries in batch.py explains
+# why, and this lock is the reason the replacement must be process-based.
 #
 # The cost is a small serialisation on a call that is not the bottleneck, and
 # only when compression is enabled at all.

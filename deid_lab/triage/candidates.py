@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from deid_lab.triage.grouping import MISSING as _MISSING
-from deid_lab.types import Coordinate
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +49,8 @@ class BoxCandidate:
     #: How many of the sampled files contributed a box to this cluster.
     files: int = 1
 
-    def as_coordinate(self) -> Coordinate:
-        return Coordinate(x=self.x, y=self.y, width=self.width, height=self.height)
+    # 9c: ``as_coordinate`` removed -- no caller. ``as_json`` below is the
+    # one that is used, by ``write_rules_json``.
 
     def as_json(self) -> Dict[str, int]:
         return {"x": self.x, "y": self.y, "width": self.width, "height": self.height}

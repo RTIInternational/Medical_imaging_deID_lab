@@ -3,12 +3,6 @@ from __future__ import annotations
 
 import logging
 import os
-import queue
-import threading
-import tempfile
-import shutil
-from concurrent.futures import ThreadPoolExecutor, as_completed, Future
-from dataclasses import dataclass
 from typing import BinaryIO, Dict, List, Optional, Union
 from datetime import datetime
 from pathlib import Path
@@ -34,7 +28,7 @@ from deid_lab.processors.nifti import NIfTIProcessor
 from deid_lab.audit.logger import (AuditLogger, ReportGenerator,
                                    audit_files)
 from deid_lab.utils.run_stamp import new_run_id, stamped
-from deid_lab.pipeline.archive_handler import ArchiveHandler, ArchiveFormat
+from deid_lab.pipeline.archive_handler import ArchiveHandler
 from deid_lab.utils.dicom_detection import is_dicom_file as _is_dicom_file_util
 
 try:
@@ -959,384 +953,36 @@ class BatchPipeline:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# PARALLEL S3 PIPELINE — pipeline-parallel archive processing
+# ⚠️ REMOVED IN 9c — ParallelS3Pipeline, ArchiveResult, _ReadyArchive (382 lines)
 # ═══════════════════════════════════════════════════════════════════════════════
-
-@dataclass
-class ArchiveResult:
-    """Result of processing a single S3 archive."""
-
-    input_uri: str
-    output_prefix: str = ""
-    files_processed: int = 0
-    files_uploaded: int = 0
-    status: str = "pending"  # pending | downloading | processing | uploading | success | failed
-    error: str | None = None
-    processing_time_sec: float = 0.0
-
-
-class ParallelS3Pipeline:
-    """Process multiple S3 archives with overlapping I/O and sequential inference.
-
-    Architecture
-    ────────────
-    Neither GLiNER (PyTorch) nor PaddleOCR (PaddlePaddle) is thread-safe —
-    concurrent ``predict_entities()`` or ``ocr()`` calls on the same instance
-    corrupt internal state and cause segfaults.
-
-    This class uses **pipeline parallelism** to maximise throughput while
-    keeping inference sequential and memory-safe:
-
-    ┌─────────┐  download   ┌──────────┐  process   ┌──────────┐  upload
-    │ Archive │ ──────────► │  Ready   │ ─────────► │  Done    │ ────────►  S3
-    │  Queue  │  (workers)  │  Queue   │  (main)    │  Queue   │ (workers)
-    └─────────┘             └──────────┘            └──────────┘
-
-    * **Download phase** — ``io_workers`` threads download & extract archives
-      from S3 concurrently.  Each finished archive is placed on a bounded
-      queue so at most ``max_prefetch`` archives sit in memory at once.
-    * **Process phase**  — the main thread pulls one archive at a time from
-      the ready queue, runs ``BatchPipeline.run_job()`` on it (which uses
-      the single shared OCREngine + PIIDetector), then puts the result on
-      the upload queue.
-    * **Upload phase**   — ``io_workers`` threads upload processed files back
-      to S3 concurrently and clean up temp dirs.
-
-    Because download₍ₙ₊₁₎ overlaps with process₍ₙ₎ which overlaps with
-    upload₍ₙ₋₁₎, network latency is almost entirely hidden.
-
-    Parameters
-    ──────────
-    pipeline : BatchPipeline
-        A pre-initialised pipeline (models already loaded).
-    io_workers : int
-        Number of threads for S3 download/upload (default 3).
-    max_prefetch : int
-        Max archives downloaded ahead of the processing thread (default 2).
-    """
-
-    def __init__(
-        self,
-        pipeline: BatchPipeline,
-        io_workers: int = 3,
-        max_prefetch: int = 2,
-    ):
-        self.pipeline = pipeline
-        self.io_workers = io_workers
-        self.max_prefetch = max_prefetch
-
-        if not pipeline.s3_handler:
-            raise RuntimeError(
-                "BatchPipeline must have an S3 handler initialised. "
-                "Pass aws_access_key_id / aws_secret_access_key when "
-                "creating the BatchPipeline, or ensure boto3 + valid "
-                "credentials are available."
-            )
-        self._s3 = pipeline.s3_handler
-
-    # ── public API ──────────────────────────────────────────────────────────
-
-    def process_archives(
-        self,
-        archive_pairs: list[tuple[str, str]],
-        upload_individual_files: bool = True,
-        progress: bool = True,
-        observer: Optional[object] = None,
-    ) -> list[ArchiveResult]:
-        """Process multiple S3 archives with overlapping I/O.
-
-        Args:
-            archive_pairs:
-                List of ``(input_s3_uri, output_s3_prefix)`` tuples.
-                *input_s3_uri*  — full S3 URI of the archive
-                    (e.g. ``s3://bucket/raw/study_001.zip``).
-                *output_s3_prefix* — S3 prefix under which processed files
-                    are uploaded (e.g. ``s3://bucket/processed/``).  The
-                    archive stem is appended automatically as a sub-folder.
-            upload_individual_files:
-                If True (default), upload each processed file individually
-                under ``output_prefix/archive_name/…``.
-                If False, re-archive the output and upload as a single
-                archive file.
-            progress:
-                Show the default terminal progress bar (default True).
-                Ignored when *observer* is given.
-            observer:
-                Anything implementing
-                :class:`deid_lab.observer.RunObserver`.  Units here are
-                *archives*, not files.
-
-        Returns:
-            List of ``ArchiveResult``, one per input archive.
-        """
-        results: list[ArchiveResult] = []
-        ready_q: queue.Queue[_ReadyArchive | None] = queue.Queue(
-            maxsize=self.max_prefetch
-        )
-
-        # ── Download thread(s) ──────────────────────────────────────────
-        download_exc: list[Exception] = []
-
-        def _download_worker():
-            """Download + extract archives and enqueue them."""
-            try:
-                with ThreadPoolExecutor(
-                    max_workers=self.io_workers,
-                    thread_name_prefix="dl",
-                ) as pool:
-                    futures: dict[Future, tuple[str, str]] = {}
-                    for inp, out in archive_pairs:
-                        fut = pool.submit(self._download_and_extract, inp)
-                        futures[fut] = (inp, out)
-
-                    for fut in as_completed(futures):
-                        inp, out = futures[fut]
-                        try:
-                            tmp_dir, extract_dir = fut.result()
-                            ready_q.put(
-                                _ReadyArchive(inp, out, tmp_dir, extract_dir)
-                            )
-                        except Exception as exc:
-                            logger.error("Download failed for %s: %s", inp, exc)
-                            ready_q.put(
-                                _ReadyArchive(
-                                    inp, out, None, None, error=str(exc)
-                                )
-                            )
-            except Exception as exc:
-                download_exc.append(exc)
-            finally:
-                ready_q.put(None)  # sentinel
-
-        dl_thread = threading.Thread(
-            target=_download_worker, daemon=True, name="dl-dispatcher"
-        )
-        dl_thread.start()
-
-        # ── Upload pool ─────────────────────────────────────────────────
-        upload_pool = ThreadPoolExecutor(
-            max_workers=self.io_workers,
-            thread_name_prefix="ul",
-        )
-        upload_futures: list[Future] = []
-
-        # ── Process loop (main thread — sequential inference) ───────────
-        watcher = resolve_observer(observer, label="Archives",
-                                   progress=progress)
-        watcher.on_run_start(total=len(archive_pairs), label="Archives")
-        started = datetime.now()
-        finished = failed_count = 0
-        try:
-            while True:
-                item = ready_q.get()
-                if item is None:
-                    break  # all downloads done
-
-                result = ArchiveResult(input_uri=item.input_uri)
-                t0 = datetime.now()
-
-                if item.error:
-                    result.status = "failed"
-                    result.error = item.error
-                    results.append(result)
-                    finished += 1
-                    failed_count += 1
-                    watcher.on_file_done(
-                        index=finished, total=len(archive_pairs),
-                        path=item.input_uri, success=False)
-                    continue
-
-                try:
-                    # Phase 2 — sequential inference (main thread)
-                    result.status = "processing"
-                    output_dir = os.path.join(item.tmp_dir, "processed")
-                    job = self.pipeline.run_job(
-                        input_dir=item.extract_dir,
-                        output_dir=output_dir,
-                    )
-                    result.files_processed = job.processed_files
-
-                    if job.status == "failed":
-                        raise RuntimeError(
-                            "; ".join(job.errors) or "pipeline run_job failed"
-                        )
-
-                    # Phase 3 — upload in background
-                    result.status = "uploading"
-                    if upload_individual_files:
-                        fut = upload_pool.submit(
-                            self._upload_individual_files,
-                            output_dir,
-                            item.output_prefix,
-                            item.input_uri,
-                            item.tmp_dir,
-                        )
-                    else:
-                        fut = upload_pool.submit(
-                            self._upload_as_archive,
-                            output_dir,
-                            item.output_prefix,
-                            item.input_uri,
-                            item.tmp_dir,
-                        )
-                    upload_futures.append((fut, result))
-
-                except Exception as exc:
-                    logger.error(
-                        "Processing failed for %s: %s", item.input_uri, exc
-                    )
-                    result.status = "failed"
-                    result.error = str(exc)
-                    # clean up temp dir
-                    if item.tmp_dir and os.path.exists(item.tmp_dir):
-                        shutil.rmtree(item.tmp_dir, ignore_errors=True)
-                    results.append(result)
-
-                result.processing_time_sec = (
-                    datetime.now() - t0
-                ).total_seconds()
-                finished += 1
-                if result.status == "failed":
-                    failed_count += 1
-                watcher.on_file_done(
-                    index=finished, total=len(archive_pairs),
-                    path=item.input_uri, success=result.status != "failed")
-
-        finally:
-            watcher.on_finish(
-                succeeded=finished - failed_count, failed=failed_count,
-                elapsed=(datetime.now() - started).total_seconds())
-
-        # ── Wait for uploads to finish ──────────────────────────────────
-        for fut, result in upload_futures:
-            try:
-                upload_info = fut.result()
-                result.files_uploaded = upload_info["files_uploaded"]
-                result.output_prefix = upload_info["output_prefix"]
-                result.status = "success"
-            except Exception as exc:
-                logger.error("Upload failed: %s", exc)
-                result.status = "failed"
-                result.error = str(exc)
-            results.append(result)
-
-        upload_pool.shutdown(wait=False)
-        dl_thread.join(timeout=5)
-
-        if download_exc:
-            logger.error(
-                "Download dispatcher raised: %s", download_exc[0]
-            )
-
-        return results
-
-    # ── internal helpers ────────────────────────────────────────────────
-
-    def _download_and_extract(
-        self, s3_uri: str
-    ) -> tuple[str, str]:
-        """Download an S3 archive and extract it (runs on I/O thread).
-
-        Returns:
-            (tmp_dir, extract_dir) — caller must clean up tmp_dir.
-        """
-        tmp_dir = tempfile.mkdtemp(prefix="deid_par_")
-        archive_filename = Path(s3_uri).name
-        local_archive = os.path.join(tmp_dir, archive_filename)
-
-        logger.info("Downloading %s …", s3_uri)
-        self._s3.download_archive(s3_uri, local_archive)
-
-        extract_dir = os.path.join(tmp_dir, "extracted")
-        ArchiveHandler.extract_archive(local_archive, extract_dir)
-
-        # Remove the downloaded archive to save disk space
-        os.remove(local_archive)
-        logger.info("Ready: %s (%s)", s3_uri, extract_dir)
-        return tmp_dir, extract_dir
-
-    def _upload_individual_files(
-        self,
-        output_dir: str,
-        output_prefix: str,
-        input_uri: str,
-        tmp_dir: str,
-    ) -> dict:
-        """Upload each processed file individually to S3 (runs on I/O thread)."""
-        archive_name = Path(input_uri).stem
-        bucket, base_prefix = self._s3.parse_s3_uri(output_prefix)
-        uploaded = 0
-
-        for root, _dirs, files in os.walk(output_dir):
-            for fname in files:
-                local_file = os.path.join(root, fname)
-                rel_path = os.path.relpath(local_file, output_dir)
-
-                # No ID replacement here. _process_single_file already
-                # rewrote the path when asked to, so this walk sees the
-                # rewritten tree -- and the whole-string str.replace that used
-                # to run here rewrote matches inside unrelated components,
-                # turning 21/Visit_21/IM21.dcm into
-                # BLIND_0001/Visit_BLIND_0001/IMBLIND_0001.dcm and chaining
-                # through a table whose values are also keys.
-
-                s3_key = (
-                    f"{base_prefix.rstrip('/')}/{archive_name}/"
-                    f"{rel_path.replace(os.sep, '/')}"
-                )
-                self._s3.s3_client.upload_file(local_file, bucket, s3_key)
-                uploaded += 1
-
-        out_prefix = f"s3://{bucket}/{base_prefix.rstrip('/')}/{archive_name}/"
-        logger.info("Uploaded %d files → %s", uploaded, out_prefix)
-
-        # Cleanup
-        if tmp_dir and os.path.exists(tmp_dir):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-        return {"files_uploaded": uploaded, "output_prefix": out_prefix}
-
-    def _upload_as_archive(
-        self,
-        output_dir: str,
-        output_prefix: str,
-        input_uri: str,
-        tmp_dir: str,
-    ) -> dict:
-        """Re-archive and upload as a single file (runs on I/O thread)."""
-        archive_name = Path(input_uri).stem
-        bucket, base_prefix = self._s3.parse_s3_uri(output_prefix)
-
-        # Detect original format; default to tar.gz
-        orig_fmt = ArchiveHandler.detect_archive_format(input_uri)
-        if orig_fmt == ArchiveFormat.UNKNOWN:
-            orig_fmt = ArchiveFormat.TAR_GZ
-
-        ext = S3ArchiveHandler._get_archive_extension(orig_fmt)
-        archive_path = os.path.join(tmp_dir, f"{archive_name}_processed{ext}")
-        ArchiveHandler.compress_to_archive(output_dir, archive_path, orig_fmt)
-
-        s3_key = f"{base_prefix.rstrip('/')}/{archive_name}_processed{ext}"
-        self._s3.s3_client.upload_file(archive_path, bucket, s3_key)
-        out_prefix = f"s3://{bucket}/{s3_key}"
-
-        file_count = sum(len(fs) for _, _, fs in os.walk(output_dir))
-        logger.info("Uploaded archive → %s", out_prefix)
-
-        # Cleanup
-        if tmp_dir and os.path.exists(tmp_dir):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-        return {"files_uploaded": file_count, "output_prefix": out_prefix}
-
-
-@dataclass
-class _ReadyArchive:
-    """Internal: an archive that has been downloaded and extracted."""
-
-    input_uri: str
-    output_prefix: str
-    tmp_dir: str | None
-    extract_dir: str | None
-    error: str | None = None
-
+#
+# Exported from ``deid_lab.pipeline``, tested twice, and called by nothing:
+# no CLI command, no ``RunConfig`` field, no notebook cell reached it. It was
+# the only parallel execution path in the package and it could not be switched
+# on.
+#
+# **Read this before writing Phase 8a.** The deletion is not a judgement that
+# the idea was wrong -- it is that the shape was half right, and the half that
+# is wrong is the dangerous half.
+#
+#   * What it got right, and 8b still wants: ``io_workers`` threads downloading
+#     and extracting archives onto a bounded queue, inference on the main
+#     thread, uploads on another pool. Overlapping I/O with compute costs
+#     nothing in safety, because neither GLiNER nor PaddleOCR is ever touched
+#     from more than one thread.
+#
+#   * What it got wrong, and 8a must not copy: threads as the unit of scale.
+#     Keeping inference sequential caps the speedup at whatever I/O overlap
+#     buys, which is why the plan puts 8a at 4-8x on *processes* and 8b's
+#     prefetch at a modest gain on top. Worse, the class is an invitation:
+#     its docstring warns that GLiNER and PaddleOCR are not thread-safe and
+#     says nothing about the JPEG 2000 encoder, so the obvious next move --
+#     widen the pool to cover ``process_dicom_bytes`` -- kills the interpreter
+#     with no traceback. ``processors/compression.py::_ENCODE_LOCK`` exists
+#     for exactly that, and its comment used to cite this docstring.
+#
+# So 8a starts from ``DeidRunner.run(workers=N)`` with process workers, a
+# per-worker ``initializer`` that builds the processor, and audits sorted by
+# path for determinism. If 8b wants this prefetch code, it is in git history at
+# the commit that removed it -- but it should be written against the runner,
+# not against a second pipeline class that duplicates ``BatchPipeline``.

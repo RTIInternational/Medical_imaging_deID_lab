@@ -5,16 +5,15 @@
 the *selection* built on top of it, because it lived inline at two sites 180
 lines apart inside a 417-line method.
 
-The headline property is that **the two policies disagree, on purpose for now
-and by defect in the end**:
+There used to be two policies here and the headline property was that they
+**disagreed**: ``scan_windows`` took ``[t - margin .. t]`` per transition
+while ``redaction_segments`` returned contiguous ranges covering every
+frame, so a scan reported detections on frames the redaction pass never
+OCR'd.
 
-    scan_windows        [t - margin .. t] per transition; reports what it saw
-    redaction_segments  contiguous ranges covering every frame
-
-A scan-then-redact workflow therefore reports detections on frames the
-redaction pass never OCR'd. Phase 7 aligns them. Until then the divergence is
-asserted here rather than merely known, so aligning it breaks a test that says
-what changed instead of silently altering output.
+7d-iii put both callers on ``redaction_segments`` and 9c deleted the other
+function, so the divergence is now structural rather than agreed. What is
+left here is the one policy, tested directly.
 """
 from __future__ import annotations
 
@@ -27,24 +26,7 @@ from deid_lab.processors import frames
 # ───────────────────────────────────────────────────────────────────────────
 # scan_windows
 # ───────────────────────────────────────────────────────────────────────────
-class TestScanWindows:
-    def test_a_window_runs_from_margin_before_the_transition_to_it(self):
-        assert frames.scan_windows([6], pre_margin=1) == [5, 6]
-        assert frames.scan_windows([6], pre_margin=3) == [3, 4, 5, 6]
-
-    def test_a_zero_margin_scans_only_the_transition_frame(self):
-        assert frames.scan_windows([0, 6], pre_margin=0) == [0, 6]
-
-    def test_the_window_is_clamped_at_frame_zero(self):
-        """Transition 0 with a margin would otherwise index from -2."""
-        assert frames.scan_windows([0], pre_margin=2) == [0]
-
-    def test_overlapping_windows_are_deduplicated_and_sorted(self):
-        """Adjacent transitions share frames; OCRing one twice is waste."""
-        assert frames.scan_windows([4, 5, 6], pre_margin=2) == [2, 3, 4, 5, 6]
-
-    def test_no_transitions_means_no_frames(self):
-        assert frames.scan_windows([], pre_margin=1) == []
+# 9c: ``TestScanWindows`` removed with the function.
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -137,45 +119,19 @@ class TestDefectSixteen:
 # ───────────────────────────────────────────────────────────────────────────
 # The divergence, asserted
 # ───────────────────────────────────────────────────────────────────────────
-class TestScanAndRedactDisagree:
-    """Phase 7's tripwire. Delete these when the two are aligned, not before.
-
-    Same transitions, same margin, different answers -- and the numbers here
-    are the ones the plan has been quoting since Rev. 4.
-    """
-
-    TRANSITIONS = [0, 6]
-    MARGIN = 1
-    N_FRAMES = 12
-
-    def test_scan_visits_three_frames_and_redact_ocrs_two(self):
-        scanned = frames.scan_windows(self.TRANSITIONS, self.MARGIN)
-        ocrd = [rep for rep, _r in frames.redaction_segments(
-            self.TRANSITIONS, self.MARGIN, self.N_FRAMES)]
-
-        assert scanned == [0, 5, 6]
-        assert ocrd == [0, 6]
-
-    def test_scan_examines_a_frame_redaction_never_ocrs(self):
-        """Frame 5: reported by a scan, and redacted using frame 0's boxes.
-
-        This is the concrete harm. An operator reviewing a scan sees text on
-        frame 5; the redaction pass covered frame 5 from frame 0's OCR, which
-        may not contain it.
-        """
-        scanned = set(frames.scan_windows(self.TRANSITIONS, self.MARGIN))
-        ocrd = {rep for rep, _r in frames.redaction_segments(
-            self.TRANSITIONS, self.MARGIN, self.N_FRAMES)}
-
-        assert scanned - ocrd == {5}
-
-    def test_redaction_covers_frames_a_scan_never_looks_at(self):
-        scanned = set(frames.scan_windows(self.TRANSITIONS, self.MARGIN))
-        covered = {f for _rep, r in frames.redaction_segments(
-            self.TRANSITIONS, self.MARGIN, self.N_FRAMES) for f in r}
-
-        assert covered == set(range(self.N_FRAMES))
-        assert len(covered - scanned) == 9
+# ⚠️ 9c: ``TestScanAndRedactDisagree`` removed, and how it ended is
+# worth recording.
+#
+# Its docstring said "Phase 7's tripwire. Delete these when the two are
+# aligned, not before." 7d-iii aligned them -- and the tripwire went on
+# passing, because it compared ``scan_windows`` with
+# ``redaction_segments`` as *functions*, and the alignment happened at
+# the caller. One side of the comparison had quietly stopped having any
+# callers at all, so the test kept asserting a divergence that no
+# longer reached production.
+#
+# A tripwire wired to the thing it watches, rather than to the thing
+# that watches it, cannot tell you when it has been disarmed.
 
 
 # ───────────────────────────────────────────────────────────────────────────

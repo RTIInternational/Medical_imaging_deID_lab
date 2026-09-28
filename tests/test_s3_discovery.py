@@ -48,7 +48,6 @@ from deid_lab.types import FileAuditLog
 from deid_lab.utils.dicom_detection import (
     DICOM_EXTENSIONS,
     has_dicom_magic,
-    is_dicom_content,
     is_dicom_file,
     probe_s3_keys,
 )
@@ -224,11 +223,12 @@ class TestDicomDetectionContract:
     # against the exact-set equality here. Five behaviours it covered and this
     # class did not are below.
     #
-    # ⚠️ Measured, not assumed: a mutation campaign scored each of these
-    # against the suite with them deselected. **Only ``is_dicom_content`` was
-    # a real coverage hole.** The other three are kept as characterisation --
-    # they document behaviour that surprises -- and their docstrings say so
-    # rather than claiming a hole they do not close.
+    # ⚠️ Measured, not assumed: a 9b mutation campaign scored each of these
+    # against the suite with them deselected, and only ``is_dicom_content``
+    # killed anything the rest of the suite did not. 9c then deleted that
+    # function -- it had no callers, which is *why* nothing tested it -- so
+    # what remains here is characterisation. The docstrings say so rather
+    # than claiming holes they do not close.
 
     def test_a_long_enough_buffer_without_the_prefix_is_not_dicom(self):
         """Characterisation. Length sufficient, prefix absent.
@@ -240,18 +240,12 @@ class TestDicomDetectionContract:
         """
         assert has_dicom_magic(b"\x00" * 200) is False
 
-    def test_is_dicom_content_is_the_same_decision(self):
-        """The alias ``process_bytes`` calls. **The one real hole 9b closed.**
-
-        Nothing in the collected suite named it, so ``return True`` and
-        ``return False`` both survived the whole 1792-test suite -- an
-        exported function that could answer anything. Asserted on both answers
-        rather than on the delegation, so it survives the alias being inlined
-        and fails if the two ever disagree.
-        """
-        assert is_dicom_content(dicom_bytes()) is True
-        assert is_dicom_content(b"not dicom data") is False
-        assert is_dicom_content(b"") is False
+    # 9c: removed with ``is_dicom_content`` itself. 9b merged this
+    # test from the uncollected directory and reported it as the one
+    # real coverage hole the merge closed -- which was true and was
+    # the wrong conclusion. A mutation surviving on a function
+    # nothing calls is a liveness finding, not a coverage gap, and
+    # the test had made a dead alias look maintained.
 
     def test_a_dotfile_has_no_extension_to_match(self):
         """Characterisation. ``splitext(".gitignore")`` is ``(".gitignore", "")``.

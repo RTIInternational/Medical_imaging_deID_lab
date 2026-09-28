@@ -44,15 +44,15 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["TAG_SPEC_RE", "compile_tag_pattern", "is_tag_spec"]
+__all__ = ["TAG_SPEC_RE", "compile_tag_pattern"]
 
 # gggg,eeee -- four hex digits or 'x' wildcards, a comma, four more.
 TAG_SPEC_RE = re.compile(r"([0-9a-fx]{4}),([0-9a-fx]{4})", re.IGNORECASE)
 
 
-def is_tag_spec(pattern: str) -> bool:
-    """Whether *pattern* is a ``gggg,eeee`` tag spec rather than a regex."""
-    return TAG_SPEC_RE.fullmatch(pattern.strip()) is not None
+# 9c: ``is_tag_spec`` removed -- exported in ``__all__`` and called by
+# nothing. ``compile_tag_pattern`` below makes the same distinction
+# internally, which is why the predicate never found a caller.
 
 
 def compile_tag_pattern(pattern: str) -> "re.Pattern[str]":

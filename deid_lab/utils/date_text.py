@@ -38,7 +38,6 @@ __all__ = [
     "looks_like_date",
     "date_match_reason",
     "has_month_token",
-    "has_month_name_date",
     "has_separated_date",
     "has_dicom_date",
     "label_hints_date",
@@ -88,6 +87,23 @@ _YEAR = r"(?:\d{2}|(?:19|20)\d{2})"
 # The boundaries exclude letters and digits but not separators, so a month
 # wedged between digits still matches: OCR routinely loses the spaces in
 # "05 NOV 03", and that reading is the whole reason this pattern exists.
+#
+# ⚠️ **This is the strict criterion, and it is the one that decides pixels.**
+# ``redaction/ocr_pii.py`` ships it as the ``DATE_TEXT`` pattern, so a match
+# here gets covered. A month name *without* a number must not match: blacking
+# out ``MV Dec Slope`` destroys a clinical measurement, which is what the
+# corpus caught during 6c.
+#
+# The review path is deliberately looser. :func:`looks_like_date` and
+# :func:`date_match_reason` go through :func:`has_month_token`, which fires on
+# a bare month word, because their job is to put a candidate in front of a
+# person rather than to paint over it. Over-flagging for review is cheap;
+# over-redacting is not. **Do not unify them.**
+#
+# 9c removed ``has_month_name_date``, the predicate wrapper around this
+# pattern: every sibling predicate had three to eleven callers and it had
+# none, because the detector uses the pattern directly. The guidance above
+# was in its docstring and is kept here, at the live site.
 MONTH_NAME_DATE_RE = re.compile(
     r"(?<![A-Za-z0-9])"
     r"(?:"
@@ -139,16 +155,6 @@ def _plausible_component(value: str) -> bool:
 def has_month_token(text: str) -> bool:
     """True when the text contains a month name or its abbreviation."""
     return bool(text) and MONTH_RE.search(text) is not None
-
-
-def has_month_name_date(text: str) -> bool:
-    """True for a month name with a number attached -- ``05NOV03``, ``Nov 5 2003``.
-
-    Stricter than :func:`has_month_token`, and the one to use when the answer
-    decides whether pixels get covered: a bare month word is not a date, and
-    redacting one blacks out clinical labels such as ``MV Dec Slope``.
-    """
-    return bool(text) and MONTH_NAME_DATE_RE.search(text) is not None
 
 
 def has_separated_date(text: str) -> bool:

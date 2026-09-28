@@ -18,7 +18,6 @@ from deid_lab.recipe.parser import RecipeParser
 from deid_lab.redaction.tag_based_boxes import (
     box_audit_entries,
     draw_boxes,
-    evaluate_and_draw,
     load_rules_from_json,
 )
 from deid_lab.triage import check_rule_coverage, format_report, rules_from_recipe
@@ -220,14 +219,11 @@ class TestAuditRecordsWhatWasDrawn:
                                   width=200, height=100)[0]
         assert entry["width"] == 20
 
-    def test_evaluate_and_draw_passes_the_size(self):
-        ds = make_dataset(rows=100, cols=200)
-        rule = BoundingBoxRule(name="r", conditions=[],
-                               boxes=[Coordinate(-50, -60, 40, 30)])
-        _image, entries = evaluate_and_draw(
-            ds, np.full((100, 200), 255, dtype=np.uint8), [rule])
-        assert (entries[0]["x"], entries[0]["y"]) == (150, 40)
-
+    # 9c: this asserted that the composition passed the image size
+    # through so a CTP edge-anchored box resolved against real
+    # dimensions. ``evaluate_and_draw`` is gone; the property moved to
+    # test_tag_based_boxes_processor.py, where it runs against the
+    # processor instead of a helper nothing called.
 
 # ------------------------------------------------------ recipe parser (#17)
 

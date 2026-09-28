@@ -323,77 +323,15 @@ class TestTheProcessorResolvesTheSamePathThePipelineDid:
         assert written(workspace) == ["BLIND_0002/img.dcm"]
 
 
-class TestTheArchiveUploaderDoesNotRewriteAgain:
-    """The double application: 3c's other half.
-
-    ``_process_single_file`` writes the rewritten tree, and the uploader then
-    walked that tree and ran a whole-string ``str.replace`` over each path a
-    second time.  Composed, ``21/Visit_21/IM21.dcm`` came out as
-    ``BLIND_0001/Visit_BLIND_0001/IMBLIND_0001.dcm``, and a table whose values
-    are also keys chained through both hops.
-
-    Driven with stubs rather than moto: the question is which keys the
-    uploader builds, not whether boto3 works.
-    """
-
-    class FakeS3:
-        def __init__(self):
-            self.keys = []
-            self.s3_client = self
-
-        @staticmethod
-        def parse_s3_uri(uri):
-            bucket, _, prefix = uri.removeprefix("s3://").partition("/")
-            return bucket, prefix
-
-        def upload_file(self, local, bucket, key):
-            self.keys.append(key)
-
-    def upload(self, workspace, pipeline, tree):
-        """Lay out an already-processed output tree and upload it."""
-        from deid_lab.pipeline.batch import ParallelS3Pipeline
-
-        for relative in tree:
-            path = workspace / "processed" / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"processed")
-
-        job = ParallelS3Pipeline.__new__(ParallelS3Pipeline)
-        job.pipeline = pipeline
-        job._s3 = self.FakeS3()
-        job._upload_individual_files(
-            str(workspace / "processed"), "s3://bucket/out/", "archive.zip", "",
-        )
-        return sorted(job._s3.keys)
-
-    def test_an_already_rewritten_tree_is_uploaded_verbatim(self, workspace):
-        (workspace / "table.csv").write_text(
-            "patient_id,blinded_id\n21,BLIND_0001\n", encoding="utf-8")
-        pipeline = build_pipeline(workspace, replace_path_ids=True)
-
-        keys = self.upload(workspace, pipeline, ["BLIND_0001/Visit_21/IM21.dcm"])
-
-        assert keys == ["out/archive/BLIND_0001/Visit_21/IM21.dcm"], (
-            "Visit_21 and IM21 must survive -- they are not patient folders"
-        )
-
-    def test_a_chaining_table_does_not_take_a_second_hop(self, workspace):
-        (workspace / "table.csv").write_text(
-            "patient_id,blinded_id\n21,BLIND_0001\nBLIND_0001,CHAINED\n",
-            encoding="utf-8")
-        pipeline = build_pipeline(workspace, replace_path_ids=True)
-
-        keys = self.upload(workspace, pipeline, ["BLIND_0001/img.dcm"])
-
-        assert keys == ["out/archive/BLIND_0001/img.dcm"]
-
-    def test_an_unrewritten_tree_is_also_left_alone(self, workspace):
-        """With replace_path_ids off, the uploader must not rewrite for it."""
-        pipeline = build_pipeline(workspace, replace_path_ids=False)
-
-        keys = self.upload(workspace, pipeline, ["PT001234/img.dcm"])
-
-        assert keys == ["out/archive/PT001234/img.dcm"]
+# 9c: ``TestTheArchiveUploaderDoesNotRewriteAgain`` removed. It drove
+# ``ParallelS3Pipeline._upload_individual_files`` through
+# ``__new__``, and that class is gone -- exported, tested, and called
+# by nothing.
+#
+# Defect #4's property is not lost with it.
+# ``TestTheArchiveFlowRewritesOnce`` below asserts the same thing
+# against ``ArchiveHandler.process_archive``, which is the path a run
+# actually takes.
 
 
 class TestTheArchiveFlowRewritesOnce:

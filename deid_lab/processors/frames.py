@@ -9,7 +9,6 @@ What is *new* here is that the two frame-selection policies now sit side by
 side. They were 180 lines apart inside a 417-line method, which is why their
 divergence was hard to see:
 
-    scan_windows        frames [t - margin .. t] for each transition
     redaction_segments  (representative frame, every frame it covers)
 
 **They genuinely differ, and 5d preserves that.** On the same twelve-frame
@@ -50,7 +49,6 @@ __all__ = [
     "FrameStack",
     "detect_layout_transitions",
     "transitions_and_margin",
-    "scan_windows",
     "redaction_segments",
 ]
 
@@ -140,18 +138,14 @@ def transitions_and_margin(
     return transitions, margin
 
 
-def scan_windows(transitions: Sequence[int], pre_margin: int) -> List[int]:
-    """Frames scan mode looks at: ``[t - pre_margin .. t]`` per transition.
-
-    Deduplicated and sorted, because adjacent transitions overlap. Frames
-    outside every window are never examined -- scan mode reports detections,
-    it does not have to cover the clip.
-    """
-    return sorted({
-        frame
-        for t in transitions
-        for frame in range(max(0, t - pre_margin), t + 1)
-    })
+# ⚠️ 9c: ``scan_windows`` removed, and the reason is 7e.
+#
+# Scan mode used to pick frames with this function while redaction used
+# :func:`redaction_segments`, so the same file at the same settings had two
+# different sets of frames examined -- a scan reported detections on frames
+# the redaction pass never OCR'd. 7d-iii collapsed both onto one policy and
+# left this behind, exported and uncalled. Deleting it is what makes the
+# parity structural rather than a convention.
 
 
 def redaction_segments(
@@ -164,9 +158,11 @@ def redaction_segments(
     layout's boxes rather than the outgoing one's. The first segment starts at
     its own transition -- there is nothing before it to shift into.
 
-    Unlike :func:`scan_windows` the ranges are contiguous and cover
-    ``0..n_frames``, which is the requirement redaction has and scanning does
-    not: a frame nobody covers is a frame whose burned-in text survives.
+    The ranges are contiguous and cover ``0..n_frames``: a frame nobody
+    covers is a frame whose burned-in text survives. Scan mode once used a
+    looser policy of its own -- ``scan_windows``, removed in 9c -- and the
+    divergence meant a scan reported detections on frames redaction never
+    examined. 7d-iii put both on this one.
     """
     segments: List[Tuple[int, range]] = []
     for index, t in enumerate(transitions):

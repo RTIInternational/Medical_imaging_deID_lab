@@ -20,9 +20,9 @@ from __future__ import annotations
 import pytest
 
 from deid_lab.utils.date_text import (
+    MONTH_NAME_DATE_RE,
     date_match_reason,
     has_dicom_date,
-    has_month_name_date,
     has_month_token,
     has_separated_date,
     label_hints_date,
@@ -319,7 +319,7 @@ class TestMonthNameDate:
         "Nov 5, 2003", "NOV2003", "31DEC99", "1 Jan 2020",
     ])
     def test_dates_match(self, text):
-        assert has_month_name_date(text)
+        assert MONTH_NAME_DATE_RE.search(text) is not None
 
     @pytest.mark.parametrize("text", [
         "MV Dec Slope",     # mitral-valve deceleration, from the corpus
@@ -331,13 +331,13 @@ class TestMonthNameDate:
         "TIS0.3", "MI 1.2", "15cm", "100mm/s",
     ])
     def test_non_dates_do_not_match(self, text):
-        assert not has_month_name_date(text)
+        assert not MONTH_NAME_DATE_RE.search(text) is not None
 
     def test_it_is_stricter_than_has_month_token(self):
         """The looser test is what would black out ``MV Dec Slope``."""
         assert has_month_token("MV Dec Slope")
-        assert not has_month_name_date("MV Dec Slope")
+        assert not MONTH_NAME_DATE_RE.search("MV Dec Slope")
 
     def test_a_bare_month_token_is_not_a_date(self):
         assert has_month_token("MAY")
-        assert not has_month_name_date("MAY")
+        assert not MONTH_NAME_DATE_RE.search("MAY")

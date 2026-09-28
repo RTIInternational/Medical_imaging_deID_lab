@@ -56,7 +56,7 @@ class TestMonthNameDateHole:
         rules here are subtle enough that a drifting copy would be wrong in a
         way nobody notices.
         """
-        assert PIIDetector(use_gliner=False).pii_patterns["DATE_TEXT"] == \
+        assert PIIDetector(use_gliner=False).custom_pii_patterns["DATE_TEXT"] == \
             MONTH_NAME_DATE_RE.pattern
 
 
@@ -113,9 +113,9 @@ class TestOneDictionary:
     def test_the_defaults_seed_the_one_dict(self, detector):
         assert list(detector.custom_pii_patterns) == list(DEFAULT_PII_PATTERNS)
 
-    def test_pii_patterns_is_the_same_object(self, detector):
-        """The old name survives as an alias; it must not be a second dict."""
-        assert detector.pii_patterns is detector.custom_pii_patterns
+    # 9c: removed with the ``pii_patterns`` alias. It existed to prove
+    # the deprecated name was not a second dictionary; there is no
+    # second name now.
 
     def test_supplied_patterns_are_checked_before_the_examples(self):
         r"""A specific rule must not be swallowed by a generic one.

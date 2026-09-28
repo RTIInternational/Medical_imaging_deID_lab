@@ -702,15 +702,10 @@ class PIIDetector:
                 error,
             )
 
-    @property
-    def pii_patterns(self) -> Dict[str, str]:
-        """Deprecated alias for :attr:`custom_pii_patterns`.
-
-        Kept because it is pre-existing public surface. There is no longer a
-        second dictionary for it to point at -- the "built-ins" were only ever
-        a small example set, and Phase 6d made them exactly that.
-        """
-        return self.custom_pii_patterns
+    # 9c: ``pii_patterns`` removed. It was a deprecated alias for
+    # ``custom_pii_patterns``, kept -- as its own docstring said -- because
+    # it was pre-existing public surface. That was a frozen-API argument,
+    # and the freeze was lifted for this phase.
 
     def detect_pii(self, text: str) -> Optional[str]:
         if not text or not text.strip():
@@ -840,7 +835,6 @@ class PixelRedactor:
         image: np.ndarray,
         text_boxes: List[TextBox],
         pii_detector: PIIDetector,
-        box_color: Optional[Tuple[int, int, int]] = None,
         thickness: int = 2,
         detect_all_text: bool = False,
         fill_context: Optional[dict] = None,
@@ -864,9 +858,6 @@ class PixelRedactor:
             image: Input image array; neither dtype nor shape is changed.
             text_boxes: Detected text boxes.
             pii_detector: Used only for boxes not already classified.
-            box_color: RGB outline colour.  ``None`` (default) means white,
-                resolved for this image's photometric interpretation -- so it
-                is 0 on MONOCHROME1, where 0 *is* white.
             thickness: Outline thickness in pixels.
             detect_all_text: Draw every box rather than only the PII ones.
                 Bug #12: scan mode drew PII-only regardless of this setting,
@@ -883,11 +874,17 @@ class PixelRedactor:
         """
         marked_image = image.copy()
 
-        outline = resolve_for(
-            FillColor.WHITE if box_color is None else box_color,
-            marked_image,
-            fill_context,
-        )
+        # White, resolved for this image's photometric interpretation -- so
+        # it is 0 on MONOCHROME1, where 0 *is* white.
+        #
+        # 9c removed a ``box_color`` parameter here. It was reachable from
+        # tests and from nothing else: ``dicom.py`` is the only caller and
+        # never passed it, and no CLI option or ``RunConfig`` field led to
+        # it. An outline colour that no operator can choose is not a
+        # setting. ``fill_color`` had the same shape in 1c591a7 and was
+        # threaded through instead; the difference is that one had a
+        # caller asking for it.
+        outline = resolve_for(FillColor.WHITE, marked_image, fill_context)
 
         detected_pii: List[TextBox] = []
 

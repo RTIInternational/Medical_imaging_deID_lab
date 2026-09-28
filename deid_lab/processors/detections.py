@@ -144,10 +144,9 @@ class DetectionLog:
         """Record what was overwritten on *frame*."""
         self.regions.extend(region_entries(rects, frame))
 
-    @property
-    def found_anything(self) -> bool:
-        """Scan mode's emptiness test: no PII *and* no text means no output."""
-        return bool(self.pii or self.text)
+    # 9c: ``found_anything`` removed. Its docstring called it "scan mode's
+    # emptiness test" and scan mode never called it -- defect #23's fix
+    # settled that question in ``dicom.py`` with ``select_boxes`` instead.
 
     def write_to(self, audit, *, include_regions: bool = True) -> None:
         """Copy the accumulated shapes onto the audit log.

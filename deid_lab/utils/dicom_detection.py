@@ -36,13 +36,11 @@ def has_dicom_magic(data: bytes) -> bool:
     return len(data) >= 132 and data[128:132] == b"DICM"
 
 
-def is_dicom_content(data: bytes) -> bool:
-    """Check if in-memory bytes represent a DICOM file.
-
-    Equivalent to :func:`has_dicom_magic` — provided as a semantic alias
-    for callers working with in-memory data (e.g. ``process_bytes``).
-    """
-    return has_dicom_magic(data)
+# 9c removed ``is_dicom_content``, a one-line alias for ``has_dicom_magic``
+# whose docstring offered it to "callers working with in-memory data (e.g.
+# ``process_bytes``)". ``process_bytes`` never called it and neither did
+# anything else. The in-memory check on the production path is
+# ``_warn_if_not_dicom``, which calls ``has_dicom_magic`` directly.
 
 
 def is_dicom_file(filepath: str, probe_content: bool = True) -> bool:

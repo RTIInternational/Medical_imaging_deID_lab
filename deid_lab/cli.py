@@ -19,7 +19,6 @@ from deid_lab import __version__
 from deid_lab.logging_config import configure_logging
 from deid_lab.observer import TqdmObserver
 from deid_lab.runner import DeidRunner, RunConfig
-from deid_lab.runner import discovery
 from deid_lab.audit.logger import ReportGenerator
 from deid_lab.utils.run_stamp import new_run_id
 from deid_lab.types import FillColor, HeaderMode, PixelMode, PixelScope
@@ -42,10 +41,10 @@ logger = logging.getLogger(__name__)
 # directly. See tests/test_runner.py::TestTheCliIsOnlyASurface, which pins
 # both halves: the aliases are gone and the functions are not.
 #
-# ⚠️ ARCHIVE_EXTENSIONS is the one re-export left. It is public, so removing
-# it is a frozen-API break rather than a rename, and nothing reads it --
-# a Phase 9 decision, not a 7k one.
-ARCHIVE_EXTENSIONS = discovery.ARCHIVE_EXTENSIONS
+# 9c removed the last one, ``ARCHIVE_EXTENSIONS``. 7k had kept it because
+# removing a public name was a frozen-API break; the freeze was lifted for
+# Phase 9. Nothing read it. ``discovery.ARCHIVE_EXTENSIONS`` is the
+# definition and the only spelling now.
 
 
 # ────────────────────────────────────────────────────────────

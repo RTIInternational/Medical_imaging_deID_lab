@@ -304,32 +304,18 @@ class TestResolveForSurvivors:
 
 
 class TestScanModeOutlineColour:
-    """``draw_boxes_on_pii``'s ``box_color``.
+    """The outline colour ``draw_boxes_on_pii`` resolves for itself.
 
-    ⚠️ **Nothing in the package or the notebooks passes it.** A mutation
-    hard-coding white survived because of that. It is kept rather than removed
-    because it is pre-existing public API and Phase 5's contract is that no
-    behaviour changes -- but it is a candidate for Phase 9's hygiene pass if
-    it still has no callers then. Meanwhile this makes it real.
+    There is no longer a parameter. 5e found that a mutation hard-coding
+    white survived, because ``box_color`` was reachable from tests and from
+    nothing else, and kept it under Phase 5's no-behaviour-change contract
+    while naming it a Phase 9 candidate. 9c removed it. What is left is the
+    property that matters: white, resolved in the image's own space.
     """
 
-    def test_an_explicit_outline_colour_is_used(self):
-        from deid_lab.redaction.ocr_pii import PixelRedactor, TextBox
-
-        image = np.zeros((20, 20), dtype=np.uint8)
-        boxes = [TextBox(x=2, y=2, width=10, height=6, text="05 NOV 03",
-                         pii_type="DATE_TEXT")]
-
-        marked, _pii = PixelRedactor.draw_boxes_on_pii(
-            image, boxes, pii_detector=None, box_color=(255, 0, 0),
-            thickness=1,
-        )
-
-        # (255, 0, 0) is pure red: luma 0.299 * 255 = 76 on a grayscale image.
-        assert 76 in np.unique(marked), (
-            f"expected the red outline to resolve to 76, got "
-            f"{sorted(np.unique(marked))}"
-        )
+    # 9c: removed with the ``box_color`` parameter. This class's own
+    # docstring had named it a candidate for Phase 9 if it still had
+    # no callers. It did.
 
     def test_the_default_outline_is_white_for_the_image(self):
         from deid_lab.redaction.ocr_pii import PixelRedactor, TextBox

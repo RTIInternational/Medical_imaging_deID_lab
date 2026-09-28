@@ -241,53 +241,24 @@ def box_audit_entries(
     return entries
 
 
-def evaluate_and_draw(
-    dcm: Dataset,
-    image: np.ndarray,
-    rules: list[BoundingBoxRule],
-) -> tuple[np.ndarray, list[dict]]:
-    """Evaluate rules against *dcm* and draw matching boxes on *image*.
-
-    ⚠️ **``DICOMProcessor`` does not call this**, and this docstring used to
-    claim it did. That claim is how bug #15 survived three phases: bug #11's
-    fix was applied here, while ``_apply_tag_based_boxes`` composed
-    :func:`evaluate_rules`, :func:`draw_boxes` and :func:`box_audit_entries`
-    itself -- and dropped the ``dcm`` argument on the way. It composes them
-    because it has to loop frames, which this single-image helper cannot do.
-
-    This is the convenience entry point for a caller with one image. The three
-    functions it composes are the real surface.
-
-    Parameters
-    ----------
-    dcm : Dataset
-        DICOM dataset (used for tag evaluation only).
-    image : np.ndarray
-        Pixel array to draw on.
-    rules : list[BoundingBoxRule]
-        All candidate rules.
-
-    Returns
-    -------
-    (modified_image, audit_entries)
-        *modified_image* is a copy of *image* with boxes drawn.
-        *audit_entries* is a list of dicts describing what was drawn, suitable
-        for inclusion in the file audit log.
-    """
-    matched = evaluate_rules(dcm, rules)
-    if not matched:
-        return image, []
-
-    modified = draw_boxes(image, matched, dcm)
-    audit_entries = box_audit_entries(
-        matched, width=image.shape[1], height=image.shape[0])
-
-    logger.info(
-        "Applied %d bounding-box rule(s), drew %d box(es)",
-        len(matched),
-        len(audit_entries),
-    )
-    return modified, audit_entries
+# ⚠️ 9c removed ``evaluate_and_draw``, and it is the most instructive deletion
+# in the phase.
+#
+# It composed :func:`evaluate_rules`, :func:`draw_boxes` and
+# :func:`box_audit_entries` for a caller holding a single image, and its
+# docstring asserted it was "the main entry point used by ``DICOMProcessor``".
+# ``DICOMProcessor`` never called it. ``_apply_tag_based_boxes`` composes the
+# same three functions inline, because it has to loop frames and this helper
+# could not -- and in doing so it dropped the ``dcm`` argument.
+#
+# **That is bug #15.** Bug #11's photometric fix landed here, in the function
+# with twenty tests and no callers, while the production path kept resolving
+# fills without the dataset for three phases. The sentence in the docstring was
+# what made the gap invisible.
+#
+# Its five test references moved onto ``_apply_tag_based_boxes``, so the
+# assertions now run against the path production takes. The three composed
+# functions were always the real surface; they remain exported.
 
 
 # ---------------------------------------------------------------------------

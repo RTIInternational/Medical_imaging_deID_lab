@@ -1,9 +1,9 @@
 """Rule evaluation engine for DICOM datasets."""
 from __future__ import annotations
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 from pydicom.dataset import Dataset
-from deid_lab.types import Rule, FilterType, PredicateComparison
+from deid_lab.types import Rule, PredicateComparison
 
 
 class RuleEngine:
@@ -73,25 +73,7 @@ class RuleEngine:
             # pydicom's Dataset.__getattr__ can raise on malformed elements.
             return None
 
-    def get_matching_rules(
-        self, dataset: Dataset, rules: List[Rule]
-    ) -> Tuple[List[Rule], List[Rule], List[Rule]]:
-        """
-        Classify dataset against all rules.
-
-        Returns: (whitelist_hits, graylist_hits, blacklist_hits)
-        """
-        whitelist = []
-        graylist = []
-        blacklist = []
-
-        for rule in rules:
-            if self.evaluate_dataset(dataset, rule):
-                if rule.filter_type == FilterType.WHITELIST:
-                    whitelist.append(rule)
-                elif rule.filter_type == FilterType.GRAYLIST:
-                    graylist.append(rule)
-                elif rule.filter_type == FilterType.BLACKLIST:
-                    blacklist.append(rule)
-
-        return whitelist, graylist, blacklist
+    # 9c: ``get_matching_rules`` removed -- it classified a dataset against
+    # every rule and returned three lists, and nothing called it. The engine's
+    # live entry point is ``evaluate_dataset`` above, applied per rule by the
+    # processor, which is what bug #14's filter-type fix operates on.
