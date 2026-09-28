@@ -174,6 +174,8 @@ def main():
         on_event=progress,
     )
 
+    # Each pass writes into its own directory under OUT_DIR, so running this
+    # twice does not overwrite the first look.
     written = write_review(review, out)
     print()
     print(format_review(review))

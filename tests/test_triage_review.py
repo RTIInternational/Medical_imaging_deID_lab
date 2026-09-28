@@ -11,11 +11,14 @@ Computing and writing are separate here, and the tests follow that split:
 """
 from __future__ import annotations
 
+import pathlib
+
 import numpy as np
 import pytest
 
 from conftest import StubOCR, StubPII, make_dataset
 from deid_lab.triage.grouping import LayoutGroup, LayoutKey
+from deid_lab.utils.run_stamp import new_run_id, run_id_of
 from deid_lab.triage.review import (
     CSV_COLUMNS,
     LEFT_ON_IMAGE,
@@ -304,8 +307,10 @@ class TestWriteReview:
 
     def test_the_csv_has_a_header_and_a_row_per_box(self, tmp_path):
         review = self._review()
-        write_review(review, tmp_path / "out")
-        lines = (tmp_path / "out" / "triage.csv").read_text(
+        # The returned path, not a guessed one: a pass writes into its own
+        # directory under the one the caller named.
+        written = write_review(review, tmp_path / "out")
+        lines = pathlib.Path(written["csv"]).read_text(
             encoding="utf-8").splitlines()
         assert lines[0] == ",".join(CSV_COLUMNS)
         assert len(lines) - 1 == review.boxes
@@ -313,19 +318,83 @@ class TestWriteReview:
     def test_candidate_rules_are_written(self, tmp_path):
         written = write_review(self._review(), tmp_path / "out")
         assert "rules" in written
-        assert (tmp_path / "out" / "candidate_boxes.json").exists()
+        assert pathlib.Path(written["rules"]).exists()
 
     def test_no_rules_file_when_there_are_none(self, tmp_path):
         review = run([a_group("a.dcm")], samples_per_group=1,
                      propose_boxes=False)
         written = write_review(review, tmp_path / "out")
         assert "rules" not in written
-        assert not (tmp_path / "out" / "candidate_boxes.json").exists()
+        assert not list((tmp_path / "out").rglob("candidate_boxes.json"))
 
     def test_a_skipped_group_writes_no_renders(self, tmp_path):
         review = run([a_group("dicomdir", pixels=False)])
         write_review(review, tmp_path / "out")
         assert list((tmp_path / "out").rglob("*.png")) == []
+
+
+class TestEachPassGetsItsOwnDirectory:
+    """A second look must not overwrite the first.
+
+    Triage gets a directory per pass rather than a filename prefix: nothing
+    merges passes -- each is looked at on its own -- and a pass writes two
+    renders per sampled frame under a directory per layout, so prefixing
+    several hundred PNGs would be noise where the pass is the unit.
+    """
+
+    def _review(self):
+        return run([a_group("a.dcm")], samples_per_group=1)
+
+    def test_the_pass_directory_is_named_after_the_run(self, tmp_path):
+        run_id = new_run_id()
+
+        written = write_review(self._review(), tmp_path / "out",
+                               run_id=run_id)
+
+        assert pathlib.Path(written["renders"]).name == run_id
+        assert pathlib.Path(written["csv"]).parent.name == run_id
+
+    def test_a_run_id_is_generated_when_none_is_given(self, tmp_path):
+        written = write_review(self._review(), tmp_path / "out")
+
+        assert run_id_of(pathlib.Path(written["renders"]).name)
+
+    def test_two_passes_do_not_overwrite_each_other(self, tmp_path):
+        first = write_review(self._review(), tmp_path / "out",
+                             run_id=new_run_id())
+        second = write_review(self._review(), tmp_path / "out",
+                              run_id=new_run_id())
+
+        assert first["csv"] != second["csv"]
+        assert len(list((tmp_path / "out").rglob("triage.csv"))) == 2
+        assert len(list((tmp_path / "out").rglob("*.png"))) == 4
+
+    def test_nothing_lands_directly_in_the_directory_the_caller_named(
+            self, tmp_path):
+        """Everything is one level down, or two passes collide again."""
+        write_review(self._review(), tmp_path / "out")
+
+        loose = [p.name for p in (tmp_path / "out").iterdir() if p.is_file()]
+        assert loose == []
+
+    def test_the_guard_still_runs_on_the_directory_the_caller_named(
+            self, tmp_path):
+        """⚠️ Checked before the pass directory is made inside it.
+
+        Guarding the pass directory instead would be guarding a path that
+        does not exist yet -- and ``refuse_if_in_git_repo`` walks upwards for
+        ``.git``, so it would still be the parent that decides. Asserting it
+        here keeps the ordering from being "simplified".
+        """
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+
+        with pytest.raises(OutputInsideRepositoryError):
+            write_review(self._review(), repo / "out")
+
+        assert not (repo / "out").exists(), (
+            "nothing may be created before the guard has passed"
+        )
 
 
 class TestFormatReview:

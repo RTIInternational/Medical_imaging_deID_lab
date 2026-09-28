@@ -42,6 +42,7 @@ from deid_lab.triage.render import (
     save_png,
 )
 from deid_lab.utils.output_guard import refuse_if_in_git_repo
+from deid_lab.utils.run_stamp import new_run_id
 
 logger = logging.getLogger(__name__)
 
@@ -288,24 +289,39 @@ def review_batch(
 
 
 # ───────────────────────────────────────────────────────────────────────────
-def write_review(review: TriageReview, out_dir) -> Dict[str, str]:
-    """Write renders, the CSV and the candidate rules under *out_dir*.
+def write_review(review: TriageReview, out_dir, *,
+                 run_id: str = None) -> Dict[str, str]:
+    """Write renders, the CSV and the candidate rules for one triage pass.
 
-    Returns the paths written, keyed by what they are.
+    Everything goes under ``<out_dir>/<run_id>/``, so a second pass into the
+    same directory cannot overwrite the first. Returns the paths written,
+    keyed by what they are; ``renders`` is the pass directory itself.
+
+    **A directory per pass, not a prefix per file.** The audit log stamps
+    filenames because :class:`~deid_lab.audit.logger.ReportGenerator` has to
+    *merge* runs, and globbing a suffix is the whole implementation. Nothing
+    merges triage passes -- each is looked at on its own -- and a pass writes
+    two renders per sampled frame under a directory per layout, so prefixing
+    several hundred PNGs individually would be noise where the pass is the
+    unit anyone actually handles.
 
     ⚠️ Everything here is derived from patient pixels -- a render is a picture
     of a burned-in banner and the CSV is the text OCR read off it. The
-    directory is checked against
-    :func:`~deid_lab.utils.output_guard.refuse_if_in_git_repo` before anything
-    is created, so a relative path typed in a hurry cannot put a patient
-    banner somewhere it can be committed.
+    directory the **caller named** is what is checked against
+    :func:`~deid_lab.utils.output_guard.refuse_if_in_git_repo`, before the
+    pass directory is created inside it, so a relative path typed in a hurry
+    cannot put a patient banner somewhere it can be committed. Checking the
+    pass directory instead would be checking a path that does not exist yet.
 
     Two renders per frame. A form screen runs to eighty-five boxes and the
     labels then cover the image they describe: the unlabelled copy is the one
     to scan for *where is the PHI*, the labelled one answers *what did it
     think that was*.
     """
-    out = refuse_if_in_git_repo(out_dir, what="triage output")
+    # The guard runs on what the operator named; the pass directory is made
+    # inside it afterwards.
+    root = refuse_if_in_git_repo(out_dir, what="triage output")
+    out = root / (run_id or new_run_id())
     out.mkdir(parents=True, exist_ok=True)
     written: Dict[str, str] = {}
 
