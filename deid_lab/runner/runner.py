@@ -186,6 +186,17 @@ class DeidRunner:
         return parse_s3_uri(self.config.input_path)
 
     # ── the audit log ────────────────────────────────────────────────────
+    @property
+    def audit_log(self) -> Optional[AuditLogger]:
+        """The audit log this run used, or ``None`` if it wrote none.
+
+        Read-only and **not lazy**: asking does not create a directory. A
+        surface wanting to tell the operator where the records went needs the
+        real path, because the filenames carry the run id -- printing a
+        guessed ``audit.jsonl`` names a file that does not exist.
+        """
+        return self._audit_logger
+
     def _open_audit(self) -> Optional[AuditLogger]:
         """The audit log for this run, or ``None`` when none was asked for.
 

@@ -32,7 +32,8 @@ from deid_lab.processors.detections import (
 )
 from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.processors.nifti import NIfTIProcessor
-from deid_lab.audit.logger import AuditLogger, ReportGenerator
+from deid_lab.audit.logger import (AuditLogger, ReportGenerator,
+                                   audit_files)
 from deid_lab.pipeline.archive_handler import ArchiveHandler, ArchiveFormat
 from deid_lab.utils.dicom_detection import is_dicom_file as _is_dicom_file_util
 
@@ -891,21 +892,29 @@ class BatchPipeline:
             include_all_text: If True, export ALL detected text (from the
                 ``detected_text`` audit field) instead of only PII.
         """
-        import json
         import csv
-        
-        audit_jsonl = os.path.join(audit_dir, "audit.jsonl")
-        if not os.path.exists(audit_jsonl):
-            logger.warning(f"Audit file not found: {audit_jsonl}")
+        import json
+
+        # Every run in the directory, oldest first -- and the unstamped
+        # legacy name too. ⚠️ This used to open audit.jsonl by exact name,
+        # so once the writer started stamping it would have found nothing,
+        # warned, and exported an empty CSV. That is why the writer and the
+        # three readers land together.
+        found = audit_files(audit_dir)
+        if not found:
+            logger.warning(f"No audit file found in: {audit_dir}")
             return
-        
+
         records: list[dict] = []
-        
+
         try:
-            with open(audit_jsonl, 'r') as f:
-                for line in f:
-                    try:
-                        entry = json.loads(line)
+            for audit_jsonl in found:
+                with open(audit_jsonl, 'r') as f:
+                    for line in f:
+                        try:
+                            entry = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
                         records.extend(detection_rows(
                             # 'unknown' for the basename but '' for the path
                             # when file_path is missing. Inconsistent, and
@@ -918,9 +927,7 @@ class BatchPipeline:
                             detected_pii=entry.get('detected_pii'),
                             include_all_text=include_all_text,
                         ))
-                    except json.JSONDecodeError:
-                        continue
-            
+
             # Write to CSV
             if records:
                 output_dir_path = os.path.dirname(output_file)

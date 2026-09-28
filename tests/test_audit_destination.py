@@ -21,13 +21,13 @@ de-identification run actually did to each file.
 """
 from __future__ import annotations
 
-import json
 import pathlib
 
 import pytest
 from click.testing import CliRunner
 
-from conftest import make_dataset, write_dataset
+from conftest import (audit_paths, audit_records, job_records,
+                      make_dataset, write_dataset)
 from deid_lab import cli
 from deid_lab.observer import NullObserver
 from deid_lab.runner import RunConfig
@@ -52,22 +52,16 @@ def batch(tmp_path):
 def files_and_job(audit_dir):
     """The per-file records and the job record.
 
-    ⚠️ **Two files, not one.** ``AuditLogger.log_file`` appends to
-    ``audit.jsonl``; ``log_job`` writes ``job.json`` with mode ``w``. Reading
-    both out of ``audit.jsonl`` is the obvious wrong guess and this test made
-    it. It also means the job record is **overwritten** by a second run into
-    the same directory while the file records accumulate -- pre-existing
-    behaviour, not something 27's fix introduced.
-    """
-    directory = pathlib.Path(audit_dir)
-    lines = (directory / "audit.jsonl").read_text(
-        encoding="utf-8").splitlines()
-    per_file = [json.loads(line) for line in lines]
+    ⚠️ **Two files, not one.** ``log_file`` appends to ``<run>_audit.jsonl``;
+    ``log_job`` writes ``<run>_job.json``. Reading both out of the JSONL is
+    the obvious wrong guess and this file's first version made it.
 
-    job_path = directory / "job.json"
-    job = [json.loads(job_path.read_text(encoding="utf-8"))] \
-        if job_path.exists() else []
-    return per_file, job
+    Both are named after the run that wrote them, so neither can be opened by
+    a fixed name -- which is what the run stamp fixed: ``job.json`` used to
+    open with mode ``w``, so a second run into one directory **overwrote the
+    first's job record** while its per-file records piled up underneath.
+    """
+    return audit_records(audit_dir), job_records(audit_dir)
 
 
 def a_config(recipe, source, tmp_path, **kw):
@@ -188,8 +182,8 @@ class TestNothingIsWrittenUnlessAsked:
 
         out = tmp_path / "out"
         assert out.exists(), "the run should still have written its output"
-        assert not list(out.rglob("audit.jsonl"))
-        assert not list(tmp_path.rglob("audit.jsonl"))
+        assert not audit_paths(out, recursive=True)
+        assert not audit_paths(tmp_path, recursive=True)
 
     def test_constructing_a_runner_creates_no_directory(self, batch, tmp_path):
         """Inspecting a plan must not leave a directory behind."""

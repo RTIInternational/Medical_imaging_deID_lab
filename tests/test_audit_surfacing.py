@@ -81,11 +81,12 @@ class TestTransitionsDroppedSurvivesToDisk:
         assert payload["transitions_dropped"] == [self.DROP]
 
     def test_it_round_trips_through_the_jsonl(self, tmp_path):
-        AuditLogger(str(tmp_path)).log_file(
-            audit_with(transitions_dropped=[self.DROP])
-        )
+        log = AuditLogger(str(tmp_path))
+        log.log_file(audit_with(transitions_dropped=[self.DROP]))
 
-        lines = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+        # ``audit_path`` rather than a fixed name: the file is called
+        # after the run that wrote it.
+        lines = log.audit_path.read_text(encoding="utf-8").splitlines()
         assert json.loads(lines[0])["transitions_dropped"] == [self.DROP]
 
     def test_the_report_carries_a_count_column(self, tmp_path):
@@ -118,7 +119,13 @@ class TestTransitionsDroppedSurvivesToDisk:
     def test_absent_field_in_an_older_audit_line_does_not_break_the_report(
         self, tmp_path
     ):
-        """Audit lines written before the field existed must still report."""
+        """Audit lines written before the field existed must still report.
+
+        ⚠️ The bare ``audit.jsonl`` is deliberate and does double duty: it
+        is also the **unstamped legacy name**, written before runs were
+        named. Directories in that shape exist on the secure machine, and
+        this is the test that they still report.
+        """
         (tmp_path / "audit.jsonl").write_text(
             json.dumps({"file_path": "legacy.dcm", "file_type": "dicom",
                         "success": True}) + "\n",
@@ -179,10 +186,10 @@ class TestIdResolutionSurvivesToDisk:
         assert payload["id_resolution"] == self.RESOLUTION
 
     def test_it_round_trips_through_the_jsonl(self, tmp_path):
-        AuditLogger(str(tmp_path)).log_file(
-            audit_with(id_resolution=self.RESOLUTION)
-        )
-        line = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").strip()
+        log = AuditLogger(str(tmp_path))
+        log.log_file(audit_with(id_resolution=self.RESOLUTION))
+
+        line = log.audit_path.read_text(encoding="utf-8").strip()
         assert json.loads(line)["id_resolution"] == self.RESOLUTION
 
     def test_the_report_carries_the_rule_and_the_conflict_flag(self, tmp_path):

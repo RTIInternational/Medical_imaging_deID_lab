@@ -34,6 +34,7 @@ import pytest
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.uid import ExplicitVRLittleEndian
 
+from conftest import audit_paths, audit_records, job_records
 from deid_lab.pipeline.batch import BatchPipeline
 from deid_lab.types import JobMetadata
 
@@ -225,7 +226,7 @@ class TestAuditLogging:
         job = run(pipeline, tmp_path, files=files, audit_logger=None)
 
         assert job.processed_files == 1
-        assert not (tmp_path / "out" / "audit.jsonl").exists()
+        assert not audit_paths(tmp_path / "out")
 
     def test_a_logger_receives_one_record_per_file(self, pipeline, tmp_path):
         from deid_lab.audit.logger import AuditLogger
@@ -237,9 +238,7 @@ class TestAuditLogging:
         run(pipeline, tmp_path, files=files,
             audit_logger=AuditLogger(str(audit_dir)))
 
-        lines = (audit_dir / "audit.jsonl").read_text(
-            encoding="utf-8").strip().splitlines()
-        assert len(lines) == 3
+        assert len(audit_records(audit_dir)) == 3
 
     def test_a_failing_file_is_still_logged(
         self, pipeline, tmp_path, monkeypatch
@@ -263,7 +262,7 @@ class TestAuditLogging:
         run(pipeline, tmp_path, files=files,
             audit_logger=AuditLogger(str(audit_dir)))
 
-        assert (audit_dir / "audit.jsonl").read_text(encoding="utf-8").strip()
+        assert audit_records(audit_dir)
 
 
 class TestNoJobWritesTheLoopItself:
@@ -356,9 +355,7 @@ class TestTheDirectoryJob:
 
         pipeline._run_directory_job(source, str(out), None, None)
 
-        lines = (out / "audit" / "audit.jsonl").read_text(
-            encoding="utf-8").strip().splitlines()
-        assert len(lines) == 2
+        assert len(audit_records(out / "audit")) == 2
 
 
 class TestTheLocalArchiveJob:
@@ -372,9 +369,7 @@ class TestTheLocalArchiveJob:
             archive, str(tmp_path / "out.zip"), str(audit_dir), None)
 
         assert job.processed_files == 2
-        lines = (audit_dir / "audit.jsonl").read_text(
-            encoding="utf-8").strip().splitlines()
-        assert len(lines) == 2
+        assert len(audit_records(audit_dir)) == 2
 
     def test_it_logs_nothing_without_an_audit_directory(
         self, pipeline, tmp_path
@@ -388,7 +383,7 @@ class TestTheLocalArchiveJob:
             archive, str(tmp_path / "out.zip"), None, None)
 
         assert job.processed_files == 2
-        assert not list(tmp_path.rglob("audit.jsonl"))
+        assert not audit_paths(tmp_path, recursive=True)
 
     def test_a_failing_member_does_not_abandon_the_archive(
         self, pipeline, tmp_path, monkeypatch
@@ -482,7 +477,7 @@ class TestNothingExtraShipsInTheOutputArchive:
         with zipfile.ZipFile(tmp_path / "out.zip") as zf:
             names = sorted(zf.namelist())
         assert names == ["PT001234/f0.dcm", "PT001234/f1.dcm"]
-        assert (audit_dir / "audit.jsonl").exists(), "records went nowhere"
+        assert audit_paths(audit_dir), "records went nowhere"
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -568,9 +563,7 @@ class TestTheS3ArchiveJob:
         self._pipeline(tmp_path)._run_s3_archive_job(
             src, dst, str(audit_dir), None)
 
-        lines = (audit_dir / "audit.jsonl").read_text(
-            encoding="utf-8").strip().splitlines()
-        assert len(lines) == 2
+        assert len(audit_records(audit_dir)) == 2
 
     def test_it_logs_the_job_record_too(self, s3_bucket, tmp_path):
         """The second. Unlike the local archive job, the S3 one writes a job
@@ -582,7 +575,7 @@ class TestTheS3ArchiveJob:
         self._pipeline(tmp_path)._run_s3_archive_job(
             src, dst, str(audit_dir), None)
 
-        assert (audit_dir / "job.json").exists(), "no job record was written"
+        assert job_records(audit_dir), "no job record was written"
 
     def test_it_logs_nothing_without_an_audit_directory(
         self, s3_bucket, tmp_path
@@ -592,5 +585,5 @@ class TestTheS3ArchiveJob:
         job = self._pipeline(tmp_path)._run_s3_archive_job(src, dst, None, None)
 
         assert job.status == "completed"
-        assert not list(tmp_path.rglob("audit.jsonl"))
-        assert not list(tmp_path.rglob("job.json"))
+        assert not audit_paths(tmp_path, recursive=True)
+        assert not job_records(tmp_path, recursive=True)

@@ -471,11 +471,16 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
     click.echo(f"  Mode      : {mode}")
     click.echo(f"  Processed : {ok} succeeded, {fail} failed, {len(all_audits)} total")
     click.echo(f"  Elapsed   : {elapsed:.1f}s")
-    if audit:
+    if runner.audit_log is not None:
         # Echoed because it was silent: --audit was accepted and discarded for
         # three phases (defect #27), and "it wrote nothing" and "it wrote
         # somewhere I did not look" are indistinguishable without this line.
-        click.echo(f"  Audit     : {os.path.join(audit, 'audit.jsonl')}")
+        #
+        # ⚠️ Asked of the runner, not built from `audit` -- the filename
+        # carries the run id, so a guessed `audit.jsonl` would name a file
+        # that is not there. The first version of this line did exactly that
+        # and an AST guard caught it.
+        click.echo(f"  Audit     : {runner.audit_log.audit_path}")
     if log_dir:
         click.echo(f"  Logs      : {log_dir}")
     if error_tracker and error_tracker.count:

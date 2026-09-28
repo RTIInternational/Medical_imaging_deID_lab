@@ -1,28 +1,71 @@
-"""Audit logging and reporting."""
+"""Audit logging and reporting.
+
+⚠️ **One run, one pair of files, named after the run.** Until the run stamp,
+``AuditLogger`` wrote ``audit.jsonl`` and ``job.json`` by those exact names:
+the first appended, so several runs into one directory interleaved into one
+file, and the second opened with mode ``w``, so **a second run silently
+overwrote the first's job record** while its per-file records piled up
+underneath. A directory holding two runs described one of them.
+
+Files are now ``<run_id>_audit.jsonl`` and ``<run_id>_job.json``, and
+:class:`ReportGenerator` merges every one it finds -- including the unstamped
+names written before this, which exist on the secure machine and must stay
+readable.
+"""
 from __future__ import annotations
 
 import json
 import logging
 from pathlib import Path
+from typing import Iterator, List, Tuple
 import csv
 
 from deid_lab.types import FileAuditLog, JobMetadata
+from deid_lab.utils.run_stamp import new_run_id, run_id_of, stamped
 
 logger = logging.getLogger(__name__)
 
+#: What an audit file is called, before the run id is put on the front. The
+#: reader globs ``*`` + this, which is what also finds the unstamped legacy
+#: name -- so the two halves cannot disagree about the suffix.
+AUDIT_NAME = "audit.jsonl"
+JOB_NAME = "job.json"
+
 
 class AuditLogger:
-    """Log file de-identification events in JSONL format."""
+    """Log file de-identification events in JSONL format.
 
-    def __init__(self, audit_dir: str):
+    One instance is **one run**: the run id is settled at construction and
+    every file this writes carries it. ⚠️ Do not mint a stamp per write --
+    ``log_file`` is called once per DICOM, and a stamp computed there would
+    put every record in its own file.
+    """
+
+    def __init__(self, audit_dir: str, *, run_id: str = None):
         """
         Initialize audit logger.
 
         Args:
             audit_dir: Directory to store audit logs
+            run_id: Identifier for this run, from
+                :func:`deid_lab.utils.run_stamp.new_run_id`. Generated if not
+                given. Passed in by callers that already have one -- the
+                runner puts the same value in ``JobMetadata.job_id``, so the
+                name of the file and the record inside it cannot disagree.
         """
         self.audit_dir = Path(audit_dir)
+        self.run_id = run_id or new_run_id()
         self.audit_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def audit_path(self) -> Path:
+        """Where per-file records go. Appended to, once per file."""
+        return self.audit_dir / stamped(self.run_id, AUDIT_NAME)
+
+    @property
+    def job_path(self) -> Path:
+        """Where the job record goes. Rewritten, once per run."""
+        return self.audit_dir / stamped(self.run_id, JOB_NAME)
 
     def log_file(self, audit: FileAuditLog):
         """
@@ -31,10 +74,8 @@ class AuditLogger:
         Args:
             audit: FileAuditLog object
         """
-        audit_file = self.audit_dir / "audit.jsonl"
-
         try:
-            with open(audit_file, "a", encoding="utf-8") as f:
+            with open(self.audit_path, "a", encoding="utf-8") as f:
                 line = json.dumps(self._audit_to_dict(audit))
                 f.write(line + "\n")
         except Exception as e:
@@ -47,10 +88,8 @@ class AuditLogger:
         Args:
             job: JobMetadata object
         """
-        job_file = self.audit_dir / "job.json"
-
         try:
-            with open(job_file, "w", encoding="utf-8") as f:
+            with open(self.job_path, "w", encoding="utf-8") as f:
                 json.dump(self._job_to_dict(job), f, indent=2)
         except Exception as e:
             logger.error(f"Error writing job log: {e}")
@@ -99,8 +138,42 @@ class AuditLogger:
         }
 
 
+def audit_files(audit_dir) -> List[Path]:
+    """Every audit file in *audit_dir*, oldest run first.
+
+    Finds both ``<run_id>_audit.jsonl`` and the unstamped ``audit.jsonl`` that
+    predates the run stamp, because audit directories written by earlier
+    versions exist and ``deid-lab report`` must still read them. That
+    compatibility is the reason this globs a suffix rather than matching the
+    stamp pattern.
+
+    ⚠️ **Unstamped files sort first, not last.** A plain name sorts after a
+    digit in ASCII, so a naive ``sorted()`` would put the *oldest* file at the
+    end. They carry no time, so they cannot be ordered against the others --
+    placing them before everything stamped is the one ordering that is not
+    actively misleading.
+    """
+    directory = Path(audit_dir)
+    # ⚠️ Redundant today and kept on purpose: measured, ``Path.glob`` returns
+    # an empty list for a missing directory *and* for a path that is a plain
+    # file, so a mutation removing this survives the whole suite. It stays
+    # because that tolerance is a CPython implementation detail -- the glob
+    # internals were rewritten in 3.13 -- and "no audit directory" is a state
+    # worth answering deliberately rather than by accident.
+    if not directory.is_dir():
+        return []
+    found = list(directory.glob(f"*{AUDIT_NAME}"))
+    return sorted(found, key=lambda p: (run_id_of(p) is not None, p.name))
+
+
 class ReportGenerator:
-    """Generate audit reports from logs."""
+    """Generate audit reports from logs.
+
+    Reads **every** run in the directory and merges them. Each row and each
+    count therefore covers all of them, which is why the CSV carries a
+    ``run_id`` column and the summary carries ``runs``: without those, two
+    runs of four thousand files read as one run of eight thousand.
+    """
 
     def __init__(self, audit_dir: str):
         """
@@ -111,6 +184,33 @@ class ReportGenerator:
         """
         self.audit_dir = Path(audit_dir)
 
+    def audit_files(self) -> List[Path]:
+        """The audit files this will read, oldest run first."""
+        return audit_files(self.audit_dir)
+
+    def entries(self) -> Iterator[Tuple[str, dict]]:
+        """``(run_id, record)`` for every audit line in the directory.
+
+        ``run_id`` is ``""`` for a record from an unstamped legacy file --
+        empty rather than absent, so a caller writing a CSV column does not
+        have to special-case it, and so "written before runs were named" is
+        visibly different from any real run id.
+
+        ⚠️ Each file is read inside its own ``try``. One truncated file in a
+        directory of forty must cost its own records and no others; wrapping
+        the whole walk would throw away thirty-nine good runs because of one
+        bad line.
+        """
+        for path in self.audit_files():
+            run_id = run_id_of(path) or ""
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    for line in handle:
+                        if line.strip():
+                            yield run_id, json.loads(line)
+            except Exception as exc:                        # noqa: BLE001
+                logger.error("Error reading %s: %s", path, exc)
+
     def generate_csv_report(self, output_path: str):
         """
         Generate CSV report from audit logs.
@@ -118,19 +218,13 @@ class ReportGenerator:
         Args:
             output_path: Path to write CSV report
         """
-        audit_file = self.audit_dir / "audit.jsonl"
-
-        if not audit_file.exists():
-            logger.warning(f"No audit log found at {audit_file}")
+        found = self.audit_files()
+        if not found:
+            logger.warning("No audit log found in %s", self.audit_dir)
             return
 
         try:
-            rows = []
-            with open(audit_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    if line.strip():
-                        data = json.loads(line)
-                        rows.append(data)
+            rows = list(self.entries())
 
             if not rows:
                 logger.warning("No audit entries to report")
@@ -139,6 +233,9 @@ class ReportGenerator:
             # Write CSV
             with open(output_path, "w", newline="", encoding="utf-8") as f:
                 fieldnames = [
+                    # Which run produced this row. Empty for a record from an
+                    # unstamped file written before runs were named.
+                    "run_id",
                     "file_path",
                     "file_type",
                     "success",
@@ -162,8 +259,9 @@ class ReportGenerator:
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
                 writer.writeheader()
 
-                for row in rows:
+                for run_id, row in rows:
                     writer.writerow({
+                        "run_id": run_id,
                         "file_path": row.get("file_path", ""),
                         "file_type": row.get("file_type", ""),
                         "success": row.get("success", False),
@@ -185,10 +283,15 @@ class ReportGenerator:
             logger.error(f"Error generating report: {e}")
 
     def generate_summary(self) -> dict:
-        """Generate summary statistics from audit logs."""
-        audit_file = self.audit_dir / "audit.jsonl"
+        """Generate summary statistics from audit logs.
 
+        Totals cover **every run** in the directory. ``runs`` says how many
+        contributed, so "8000 files" and "two runs of 4000" stay
+        distinguishable -- a merged total with no run count is a number that
+        looks like one job and is not.
+        """
         summary = {
+            "runs": 0,
             "total_files": 0,
             "successful_files": 0,
             "failed_files": 0,
@@ -208,51 +311,49 @@ class ReportGenerator:
             "file_types": {},
         }
 
-        if not audit_file.exists():
+        summary["runs"] = len(self.audit_files())
+        if not summary["runs"]:
             return summary
 
         try:
-            with open(audit_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    if line.strip():
-                        data = json.loads(line)
-                        summary["total_files"] += 1
+            for _run_id, data in self.entries():
+                summary["total_files"] += 1
 
-                        if data.get("success", False):
-                            summary["successful_files"] += 1
-                        else:
-                            summary["failed_files"] += 1
+                if data.get("success", False):
+                    summary["successful_files"] += 1
+                else:
+                    summary["failed_files"] += 1
 
-                        summary["total_processing_time_sec"] += data.get(
-                            "processing_time_sec", 0
-                        )
-                        summary["total_tags_blanked"] += len(data.get("tags_blanked", []))
-                        summary["total_tags_replaced"] += len(
-                            data.get("tags_replaced", {})
-                        )
-                        summary["total_tags_removed"] += len(data.get("tags_removed", []))
-                        summary["total_pixel_regions_redacted"] += len(
-                            data.get("pixel_regions_redacted", [])
-                        )
+                summary["total_processing_time_sec"] += data.get(
+                    "processing_time_sec", 0
+                )
+                summary["total_tags_blanked"] += len(data.get("tags_blanked", []))
+                summary["total_tags_replaced"] += len(
+                    data.get("tags_replaced", {})
+                )
+                summary["total_tags_removed"] += len(data.get("tags_removed", []))
+                summary["total_pixel_regions_redacted"] += len(
+                    data.get("pixel_regions_redacted", [])
+                )
 
-                        dropped = data.get("transitions_dropped", [])
-                        if dropped:
-                            summary["total_transitions_dropped"] += len(dropped)
-                            summary["files_with_transitions_dropped"] += 1
+                dropped = data.get("transitions_dropped", [])
+                if dropped:
+                    summary["total_transitions_dropped"] += len(dropped)
+                    summary["files_with_transitions_dropped"] += 1
 
-                        resolution = data.get("id_resolution") or {}
-                        rule = resolution.get("rule")
-                        if rule:
-                            summary["id_rules"][rule] = (
-                                summary["id_rules"].get(rule, 0) + 1
-                            )
-                        if resolution.get("conflict"):
-                            summary["files_with_id_conflict"] += 1
+                resolution = data.get("id_resolution") or {}
+                rule = resolution.get("rule")
+                if rule:
+                    summary["id_rules"][rule] = (
+                        summary["id_rules"].get(rule, 0) + 1
+                    )
+                if resolution.get("conflict"):
+                    summary["files_with_id_conflict"] += 1
 
-                        file_type = data.get("file_type", "unknown")
-                        summary["file_types"][file_type] = (
-                            summary["file_types"].get(file_type, 0) + 1
-                        )
+                file_type = data.get("file_type", "unknown")
+                summary["file_types"][file_type] = (
+                    summary["file_types"].get(file_type, 0) + 1
+                )
 
             if summary["total_files"] > 0:
                 summary["avg_processing_time_sec"] = (

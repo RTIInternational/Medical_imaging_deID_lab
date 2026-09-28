@@ -294,3 +294,52 @@ def read_back():
         return pydicom.dcmread(str(path), force=True)
 
     return _read
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# Reading a run's audit back
+#
+# Audit files are named after the run that wrote them --
+# ``<run_id>_audit.jsonl`` -- so a test cannot open one by a fixed name. These
+# find every run in a directory, which is also what ``ReportGenerator`` does.
+#
+# ⚠️ The glob deliberately matches the unstamped ``audit.jsonl`` too. That is
+# the legacy shape written before runs were named, it exists in audit
+# directories on the secure machine, and tests that construct one by hand are
+# exercising the compatibility path rather than lagging behind.
+# ───────────────────────────────────────────────────────────────────────────
+def audit_records(audit_dir, *, recursive=False):
+    """Every per-file audit record under *audit_dir*, oldest run first."""
+    import json as _json
+    from pathlib import Path as _Path
+
+    root = _Path(audit_dir)
+    finder = root.rglob if recursive else root.glob
+    paths = sorted(finder("*audit.jsonl"),
+                   key=lambda p: (p.name != "audit.jsonl", p.name))
+    records = []
+    for path in paths:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                records.append(_json.loads(line))
+    return records
+
+
+def job_records(audit_dir, *, recursive=False):
+    """Every job record under *audit_dir*. One per run."""
+    import json as _json
+    from pathlib import Path as _Path
+
+    root = _Path(audit_dir)
+    finder = root.rglob if recursive else root.glob
+    return [_json.loads(p.read_text(encoding="utf-8"))
+            for p in sorted(finder("*job.json"))]
+
+
+def audit_paths(audit_dir, *, recursive=False):
+    """The audit files themselves, for existence and absence assertions."""
+    from pathlib import Path as _Path
+
+    root = _Path(audit_dir)
+    finder = root.rglob if recursive else root.glob
+    return sorted(finder("*audit.jsonl"))
