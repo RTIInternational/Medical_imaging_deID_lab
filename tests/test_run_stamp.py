@@ -190,17 +190,19 @@ class TestLegacyAndJunk:
 class TestNothingElseBuildsThisFormat:
     """Six sites built half of it each; that is what this module replaced.
 
-    ⚠️ ``cli.py`` and ``pipeline/batch.py`` still do, until step 4 wires them
-    through. The list below is a **retirement list**, the same device
-    ``test_notebook_thinness.py`` uses: it may shrink and it may not grow.
+    Two ``strftime`` in ``cli.py``, three ``uuid4()[:8]`` in
+    ``pipeline/batch.py``, one in ``runner/runner.py`` -- so a run had a
+    *time* in the name of its log and an unrelated *id* in the name of its
+    report, and nothing tied either to its audit.
+
+    **All six are wired through :func:`new_run_id` as of step 4**, and the
+    list below is empty. It stays as a retirement list, the same device
+    ``test_notebook_thinness.py`` uses: it may not grow. A new site building
+    this format by hand is a new run identity, which is the whole problem.
     """
 
-    #: file -> how many hand-built halves it still has.
-    STILL_BUILDING_IT = {
-        "cli.py": 2,            # ts = datetime.now().strftime(...)
-        "pipeline/batch.py": 3,  # job_id = str(uuid.uuid4())[:8]
-        "runner/runner.py": 1,   # job_id = str(uuid.uuid4())[:8]
-    }
+    #: file -> how many hand-built halves it still has. Empty since step 4.
+    STILL_BUILDING_IT: dict = {}
 
     def _counts(self):
         import pathlib

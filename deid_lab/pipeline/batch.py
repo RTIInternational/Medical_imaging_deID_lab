@@ -7,7 +7,6 @@ import queue
 import threading
 import tempfile
 import shutil
-import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed, Future
 from dataclasses import dataclass
 from typing import BinaryIO, Dict, List, Optional, Union
@@ -34,6 +33,7 @@ from deid_lab.processors.dicom import DICOMProcessor
 from deid_lab.processors.nifti import NIfTIProcessor
 from deid_lab.audit.logger import (AuditLogger, ReportGenerator,
                                    audit_files)
+from deid_lab.utils.run_stamp import new_run_id, stamped
 from deid_lab.pipeline.archive_handler import ArchiveHandler, ArchiveFormat
 from deid_lab.utils.dicom_detection import is_dicom_file as _is_dicom_file_util
 
@@ -385,7 +385,9 @@ class BatchPipeline:
         """
         from deid_lab.pipeline.archive_handler import ArchiveHandler
         
-        job_id = str(uuid.uuid4())[:8]
+        # One identity for this job: the audit filenames, the job
+        # record's job_id and the report CSV are all this string.
+        job_id = new_run_id()
         # Normalised here rather than trusting run_job:
         # the archive handlers call back into these and
         # tests drive them directly. resolve() is idempotent.
@@ -433,7 +435,8 @@ class BatchPipeline:
                 # Kept anyway, because Phase 5's contract is that no
                 # behaviour changes and "provably equivalent" is not a reason
                 # to spend that contract. It is a Phase 9 tidy.
-                audit_logger = AuditLogger(audit_dir or output_dir)
+                audit_logger = AuditLogger(audit_dir or output_dir,
+                                           run_id=job_id)
 
                 self._process_files_into(
                     input_files, input_dir, output_dir, job, watcher,
@@ -477,7 +480,9 @@ class BatchPipeline:
         Returns:
             JobMetadata with results
         """
-        job_id = str(uuid.uuid4())[:8]
+        # One identity for this job: the audit filenames, the job
+        # record's job_id and the report CSV are all this string.
+        job_id = new_run_id()
         # Normalised here rather than trusting run_job:
         # the archive handlers call back into these and
         # tests drive them directly. resolve() is idempotent.
@@ -510,7 +515,8 @@ class BatchPipeline:
                 # Set up audit directory
                 if audit_dir:
                     os.makedirs(audit_dir, exist_ok=True)
-                audit_logger = AuditLogger(audit_dir) if audit_dir else None
+                audit_logger = (AuditLogger(audit_dir, run_id=job_id)
+                                if audit_dir else None)
 
                 self._process_files_into(
                     input_files, input_dir, output_dir, job, watcher,
@@ -564,7 +570,9 @@ class BatchPipeline:
             JobMetadata with results
         """
         # Setup
-        job_id = str(uuid.uuid4())[:8]
+        # One identity for this job: the audit filenames, the job
+        # record's job_id and the report CSV are all this string.
+        job_id = new_run_id()
         # Normalised here rather than trusting run_job:
         # the archive handlers call back into these and
         # tests drive them directly. resolve() is idempotent.
@@ -585,7 +593,7 @@ class BatchPipeline:
             status="running",
         )
 
-        audit_logger = AuditLogger(audit_dir)
+        audit_logger = AuditLogger(audit_dir, run_id=job_id)
 
         try:
             # Discover input files
@@ -834,7 +842,9 @@ class BatchPipeline:
         report_gen = ReportGenerator(audit_dir)
 
         # CSV report
-        csv_path = os.path.join(audit_dir, f"{job_id}_report.csv")
+        # stamped(), so the report sorts beside the audit and the job
+        # record it was generated from rather than next to them by luck.
+        csv_path = os.path.join(audit_dir, stamped(job_id, "report.csv"))
         report_gen.generate_csv_report(csv_path)
 
         # Summary

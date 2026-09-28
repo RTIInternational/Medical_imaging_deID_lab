@@ -21,6 +21,7 @@ from deid_lab.observer import TqdmObserver
 from deid_lab.runner import DeidRunner, RunConfig
 from deid_lab.runner import discovery
 from deid_lab.audit.logger import ReportGenerator
+from deid_lab.utils.run_stamp import new_run_id
 from deid_lab.types import FillColor, HeaderMode, PixelMode, PixelScope
 
 logger = logging.getLogger(__name__)
@@ -50,18 +51,24 @@ ARCHIVE_EXTENSIONS = discovery.ARCHIVE_EXTENSIONS
 # ────────────────────────────────────────────────────────────
 # Helpers — structured logging
 # ────────────────────────────────────────────────────────────
-def _setup_structured_logging(log_dir: str, mode: str, verbosity: int = 0):
+def _setup_structured_logging(log_dir: str, mode: str, run_id: str,
+                              verbosity: int = 0):
     """Create per-run log files and configure the deid_lab logger.
 
     Delegates to :func:`deid_lab.logging_config.configure_logging`, which owns
     handler setup and third-party quieting alike -- this used to build a
     handler by hand and call a separate ``_silence_library_loggers`` that knew
     the names of four dependencies.
+
+    *run_id* comes from the caller rather than being minted here, so this
+    run's log sits beside its audit and its CSV under one name. It used to
+    compute its own ``datetime.now()``, which meant the log and the audit
+    carried different identities for the same run -- and the audit's was a
+    ``uuid4`` with no time in it at all.
     """
     os.makedirs(log_dir, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    debug_path = os.path.join(log_dir, f"{mode}_{ts}_debug.log")
-    errors_path = os.path.join(log_dir, f"{mode}_{ts}_errors.jsonl")
+    debug_path = os.path.join(log_dir, f"{mode}_{run_id}_debug.log")
+    errors_path = os.path.join(log_dir, f"{mode}_{run_id}_errors.jsonl")
 
     deid_logger = configure_logging(verbosity=verbosity, log_file=debug_path)
     file_handler = next(
@@ -314,6 +321,12 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     t0 = time.time()
+    # One identity for everything this invocation writes: the debug log, the
+    # errors file, the audit pair and the detections CSV. Minted here, at the
+    # top, because it has to exist before the first of them is named -- and
+    # handed to DeidRunner rather than letting it mint its own, which is what
+    # makes the audit's name match the log's.
+    run_id = new_run_id()
     click.echo(f"DEID Lab v{__version__}  —  mode: {mode}")
     click.echo(f"Recipe : {recipe}")
     click.echo(f"Input  : {input_path}")
@@ -326,7 +339,8 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
     file_handler = None
     error_tracker = None
     if log_dir:
-        debug_path, errors_path, file_handler = _setup_structured_logging(log_dir, mode)
+        debug_path, errors_path, file_handler = _setup_structured_logging(
+            log_dir, mode, run_id)
         error_tracker = _ErrorTracker(errors_path)
         click.echo(f"Logs → {debug_path}")
     else:
@@ -425,7 +439,8 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                     {"key" if cfg.is_s3_input else "file": item},
                 )
 
-    runner = _TrackingRunner(cfg, observer=TqdmObserver(label=mode.title()))
+    runner = _TrackingRunner(cfg, observer=TqdmObserver(label=mode.title()),
+                             run_id=run_id)
 
     if cfg.is_s3_input:
         click.echo(f"Listing {input_path} …")
@@ -456,8 +471,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
     # ── CSV export ─────────────────────────────────────────
     csv_path = pii_output
     if csv_path is None and mode == "scan":
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        csv_path = f"detected_text_{ts}.csv"
+        csv_path = f"detected_text_{run_id}.csv"
     if csv_path:
         n_rows = result.write_csv(csv_path,
                                   detect_all_text=detect_all_text)

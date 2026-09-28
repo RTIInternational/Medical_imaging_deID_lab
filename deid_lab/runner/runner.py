@@ -26,7 +26,6 @@ from __future__ import annotations
 import logging
 import os
 import time
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Optional, Sequence, Tuple
@@ -50,6 +49,7 @@ from deid_lab.runner.processing import (
     process_s3_loose,
 )
 from deid_lab.types import FileAuditLog, JobMetadata
+from deid_lab.utils.run_stamp import new_run_id
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +158,7 @@ class DeidRunner:
     """
 
     def __init__(self, config: RunConfig, *, observer=None, pipeline=None,
-                 s3_client=None, audit_logger=None):
+                 s3_client=None, audit_logger=None, run_id=None):
         self.config = config
         self.observer = resolve_observer(
             observer, label=config.mode.title(),
@@ -168,7 +168,12 @@ class DeidRunner:
         self.pipeline = pipeline or BatchPipeline(
             **config.to_pipeline_kwargs())
         self._s3_client = s3_client
-        self._audit_logger = audit_logger
+        # An injected logger is the caller's and is used as given. An
+        # injected run_id makes every run() share one identity, which is
+        # how the CLI ties its log, its audit and its CSV together.
+        self._injected_audit_logger = audit_logger
+        self._audit_log = audit_logger
+        self._run_id = run_id
 
     # ── S3 plumbing ──────────────────────────────────────────────────────
     @property
@@ -188,16 +193,16 @@ class DeidRunner:
     # ── the audit log ────────────────────────────────────────────────────
     @property
     def audit_log(self) -> Optional[AuditLogger]:
-        """The audit log this run used, or ``None`` if it wrote none.
+        """The audit log the last :meth:`run` used, or ``None``.
 
         Read-only and **not lazy**: asking does not create a directory. A
         surface wanting to tell the operator where the records went needs the
         real path, because the filenames carry the run id -- printing a
         guessed ``audit.jsonl`` names a file that does not exist.
         """
-        return self._audit_logger
+        return self._audit_log
 
-    def _open_audit(self) -> Optional[AuditLogger]:
+    def _open_audit(self, run_id: str) -> Optional[AuditLogger]:
         """The audit log for this run, or ``None`` when none was asked for.
 
         **Defect #27.** ``cfg.audit`` was read by no code at all: Phase 4f
@@ -219,10 +224,20 @@ class DeidRunner:
 
         Built on first use rather than in ``__init__`` so that constructing a
         runner to inspect a plan does not create a directory.
+
+        ⚠️ **Rebuilt per run, not cached.** Two ``run()`` calls on one runner
+        are two runs and get two audit files -- unless the caller injected a
+        ``run_id``, which says they are one. Caching the first logger would
+        make the second call append to the first's file and overwrite its job
+        record, which is the defect this whole change exists to remove.
         """
-        if self._audit_logger is None and self.config.audit:
-            self._audit_logger = AuditLogger(self.config.audit)
-        return self._audit_logger
+        if self._injected_audit_logger is not None:
+            self._audit_log = self._injected_audit_logger
+        elif self.config.audit:
+            self._audit_log = AuditLogger(self.config.audit, run_id=run_id)
+        else:
+            self._audit_log = None
+        return self._audit_log
 
     # ── the three steps ──────────────────────────────────────────────────
     def discover(self) -> RunPlan:
@@ -286,9 +301,13 @@ class DeidRunner:
         # the condition gives two places for it to drift.
         s3_out = cfg.output if cfg.is_s3_output else None
 
-        audit_log = self._open_audit()
+        # One identity for this run: the audit filenames, the job record's
+        # job_id and -- when the CLI supplied it -- that run's log and CSV
+        # names are all this string.
+        run_id = self._run_id or new_run_id()
+        audit_log = self._open_audit(run_id)
         job = JobMetadata(
-            job_id=str(uuid.uuid4())[:8],
+            job_id=run_id,
             created_at=datetime.now(),
             recipe_path=cfg.recipe_path,
             input_dir=cfg.input_path,
