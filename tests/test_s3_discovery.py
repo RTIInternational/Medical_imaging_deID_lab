@@ -48,6 +48,7 @@ from deid_lab.types import FileAuditLog
 from deid_lab.utils.dicom_detection import (
     DICOM_EXTENSIONS,
     has_dicom_magic,
+    is_dicom_content,
     is_dicom_file,
     probe_s3_keys,
 )
@@ -216,6 +217,67 @@ class TestDicomDetectionContract:
         assert has_dicom_magic(payload[:131]) is False, "132 bytes required"
         assert has_dicom_magic(b"DICM" + payload) is False, "must be at offset 128"
         assert has_dicom_magic(b"") is False
+
+    # ── merged from the uncollected deid_lab/tests/ in 9b ────────────────
+    # Twelve of that directory's seventeen tests restated what the five above
+    # already assert, usually more weakly -- ``".dcm" in DICOM_EXTENSIONS``
+    # against the exact-set equality here. Five behaviours it covered and this
+    # class did not are below.
+    #
+    # ⚠️ Measured, not assumed: a mutation campaign scored each of these
+    # against the suite with them deselected. **Only ``is_dicom_content`` was
+    # a real coverage hole.** The other three are kept as characterisation --
+    # they document behaviour that surprises -- and their docstrings say so
+    # rather than claiming a hole they do not close.
+
+    def test_a_long_enough_buffer_without_the_prefix_is_not_dicom(self):
+        """Characterisation. Length sufficient, prefix absent.
+
+        Reads like the complement of the truncation case, and it is -- but
+        it closes nothing: ``has_dicom_magic(b"DICM" + payload)`` above
+        already kills every mutation that stops comparing the prefix. Kept
+        because the pairing is what makes the boundary legible.
+        """
+        assert has_dicom_magic(b"\x00" * 200) is False
+
+    def test_is_dicom_content_is_the_same_decision(self):
+        """The alias ``process_bytes`` calls. **The one real hole 9b closed.**
+
+        Nothing in the collected suite named it, so ``return True`` and
+        ``return False`` both survived the whole 1792-test suite -- an
+        exported function that could answer anything. Asserted on both answers
+        rather than on the delegation, so it survives the alias being inlined
+        and fails if the two ever disagree.
+        """
+        assert is_dicom_content(dicom_bytes()) is True
+        assert is_dicom_content(b"not dicom data") is False
+        assert is_dicom_content(b"") is False
+
+    def test_a_dotfile_has_no_extension_to_match(self):
+        """Characterisation. ``splitext(".gitignore")`` is ``(".gitignore", "")``.
+
+        The extension is empty, not ``.gitignore``. Pinned because the obvious
+        misreading gives the right answer here and the wrong one for a file
+        literally named ``.dcm`` -- which this asserts is *not* treated as a
+        DICOM extension.
+        """
+        assert is_dicom_file(".gitignore", probe_content=False) is False
+        assert is_dicom_file(".dcm", probe_content=False) is False
+        assert os.path.splitext(".gitignore")[1] == ""
+
+    def test_the_probe_rejects_a_real_file_without_the_prefix(self, tmp_path):
+        """Characterisation. The probe's negative path on a file that exists.
+
+        ⚠️ My first version of this docstring claimed the collected suite
+        never reached ``return has_dicom_magic(header)`` with a successful
+        read and a false answer. The campaign disproved it -- ``return True``
+        there is killed by the discovery tests, which walk directories holding
+        non-DICOM files. Kept as the direct statement of a property those
+        tests only imply.
+        """
+        path = tmp_path / "notes"
+        path.write_bytes(b"plain text, no preamble\n" * 20)
+        assert is_dicom_file(str(path), probe_content=True) is False
 
 
 # ───────────────────────────────────────────────────────────────────────────

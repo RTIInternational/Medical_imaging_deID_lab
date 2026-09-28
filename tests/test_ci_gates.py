@@ -195,6 +195,79 @@ class TestTheDeclaredRangeIsTheTestedRange:
         assert found <= set(SUPPORTED), f"untested interpreters: {found - set(SUPPORTED)}"
 
 
+class TestOneTestRoot:
+    """9b -- a test that is not collected is not a test.
+
+    ``deid_lab/deid_lab/tests/`` held 17 tests for ``utils/dicom_detection``
+    and ``testpaths = ["tests"]`` never collected any of them, so they had
+    never run in CI and could not have: nothing would have reported them
+    failing. Twelve restated what ``TestDicomDetectionContract`` already
+    asserted, usually more weakly; the other five were merged into it and the
+    directory removed.
+
+    This lives beside the CI checks because it is the same question from the
+    other side: 9a asks whether a failing test can fail the build, and this
+    asks whether a test runs at all.
+    """
+
+    PACKAGE = PKG_ROOT / "deid_lab"
+
+    @classmethod
+    def strays(cls) -> list[pathlib.Path]:
+        """``test_*.py`` inside the package, where nothing collects it.
+
+        ⚠️ Scoped to the package on purpose. The repository root carries
+        ``test_compression.py`` and three siblings that CLAUDE.md marks as
+        deliberately public scratch; they are not collected either, and
+        sweeping them up here would make this fail for the wrong reason.
+        """
+        return [
+            p
+            for p in cls.PACKAGE.rglob("test_*.py")
+            if "__pycache__" not in p.parts
+        ]
+
+    def test_the_package_contains_no_tests(self):
+        found = [str(p.relative_to(PKG_ROOT)) for p in self.strays()]
+        assert not found, (
+            f"{found} sit inside the package, where testpaths never reaches "
+            "them -- they would pass by not running"
+        )
+
+    def test_the_inner_directory_is_gone(self):
+        assert not (self.PACKAGE / "tests").exists(), (
+            "deid_lab/deid_lab/tests/ is back; 9b removed it"
+        )
+
+    def test_testpaths_names_exactly_one_root(self):
+        text = PYPROJECT.read_text(encoding="utf-8")
+        match = re.search(r"^testpaths\s*=\s*\[([^\]]*)\]", text, re.M)
+        assert match, "testpaths not found in pyproject.toml"
+        roots = re.findall(r'"([^"]+)"', match.group(1))
+        assert roots == ["tests"], f"expected one root, got {roots}"
+
+    def test_the_sweep_would_see_a_stray(self, tmp_path, monkeypatch):
+        """Guard on the guard.
+
+        ``rglob`` over a directory that does not exist returns nothing, so a
+        wrong ``PACKAGE`` would make the check above pass for every tree. This
+        plants a file and asserts the same code finds it.
+        """
+        package = tmp_path / "deid_lab"
+        (package / "tests").mkdir(parents=True)
+        planted = package / "tests" / "test_planted.py"
+        planted.write_text("def test_x(): pass\n", encoding="utf-8")
+
+        monkeypatch.setattr(TestOneTestRoot, "PACKAGE", package)
+        assert self.strays() == [planted]
+
+    def test_the_package_directory_is_where_this_looks(self):
+        """And that ``PACKAGE`` points at a real package, not a typo."""
+        assert (self.PACKAGE / "__init__.py").is_file(), (
+            f"{self.PACKAGE} is not the package root"
+        )
+
+
 class TestThePrivateWorkflowRunsInThePackage:
     """It lives one level above the package, so it needs a working directory.
 
