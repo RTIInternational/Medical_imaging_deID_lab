@@ -96,10 +96,16 @@ celerybeat.pid
 *.sage.py
 
 # Environments
+#
+# ⚠️ `.venv` matches a directory called exactly that and nothing else, which
+# is how `.venv311/` came to be committed -- 140 files and 44 MB of Windows
+# executables, untracked in 9e. The globs below catch a suffixed name.
 .env
 .venv
+.venv*/
 env/
 venv/
+venv*/
 ENV/
 env.bak/
 venv.bak/

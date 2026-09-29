@@ -414,23 +414,20 @@ class BatchPipeline:
                 # Set up audit directory
                 if audit_dir:
                     os.makedirs(audit_dir, exist_ok=True)
-                # ⚠️ Constructed even when audit_dir is None, and then never
-                # used -- one of the four ways this copy and the S3 one had
-                # drifted. AuditLogger.__init__ does mkdir(parents=True), so
-                # it has a side effect on output_dir.
+                # 9e: this used to be `AuditLogger(audit_dir or output_dir)`,
+                # constructed even when audit_dir was None and then never
+                # used. Because AuditLogger.__init__ does mkdir(parents=True)
+                # it had a side effect on output_dir -- one of four ways this
+                # copy and the S3 one below had drifted apart.
                 #
-                # That side effect is **redundant**: replacing this with the
-                # S3 job's `AuditLogger(audit_dir) if audit_dir else None`
-                # leaves all fourteen runs of the job differential identical,
-                # because the archive handler creates output_dir itself. An
-                # earlier version of this comment claimed otherwise; it was a
-                # guess, and the differential disproved it.
-                #
-                # Kept anyway, because Phase 5's contract is that no
-                # behaviour changes and "provably equivalent" is not a reason
-                # to spend that contract. It is a Phase 9 tidy.
-                audit_logger = AuditLogger(audit_dir or output_dir,
-                                           run_id=job_id)
+                # 5h proved the side effect redundant: the archive handler
+                # creates output_dir itself, and all fourteen runs of the job
+                # differential were identical with it removed. Phase 5's
+                # contract was that no behaviour changes, and "provably
+                # equivalent" was not a reason to spend it, so the tidy waited
+                # for this phase. The two jobs now say the same thing.
+                audit_logger = (AuditLogger(audit_dir, run_id=job_id)
+                                if audit_dir else None)
 
                 self._process_files_into(
                     input_files, input_dir, output_dir, job, watcher,
