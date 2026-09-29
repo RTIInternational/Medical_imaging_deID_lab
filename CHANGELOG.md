@@ -7,15 +7,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+A ten-phase refactor of the 0.1.0 pipeline. Twenty-seven defects were found and
+twenty-five fixed; the test suite went from 145 to roughly 1,800. Nothing here
+is released yet.
+
 ### Added
+
+- **`RunConfig` — one configuration schema** behind the CLI, the notebook and
+  the Python API, with a `validate()` preflight returning twenty-one checks as
+  a report rather than raising. `--strict` refuses to start on an error.
+- **`DeidRunner`** — discovery, selection and processing as three steps.
+- **Four capability axes**: `--header-mode`, `--pixel-mode`, `--pixel-scope`
+  and `--frame-sampling`. The operator needs seven pixel behaviours and three
+  header ones; before this only four were reachable.
+- **A batch triage tool** (`deid_lab/triage/`) — group an unseen batch by
+  layout, render frames with labelled OCR boxes, and emit paste-ready bounding
+  box candidates, so the *OCR or fixed boxes* decision is made per layout with
+  the evidence visible.
+- **Bounding boxes as a supported backstop**, selected by DICOM tag, for
+  layouts OCR cannot be trusted on.
+- **One identifier per run.** Every artifact a run writes is named
+  `YYYYMMDD_HHMMSS_<8 hex>_…`, and `deid-lab report` merges every run in a
+  directory with a `run_id` column.
+- **A single configuration notebook**, `examples/configure_and_run.ipynb`,
+  holding configuration and display and no logic.
+- `deid_lab/ids.py` — identity resolution as a seven-rule decision table, pure
+  and therefore testable without a DICOM file.
+- Photometric-aware fill resolution, so a white box is white on MONOCHROME1
+  and on YBR.
+- Progress as events (`deid_lab/observer.py`) rather than rendering, so a
+  renderer that raises cannot fail a run.
+
+### Fixed
+
+- **A caller asking to outline PII had the pixels destroyed instead.**
+  `BatchPipeline` gave the capability axes concrete defaults and forwarded them
+  unconditionally, so the derivation from the older flags never ran — silently,
+  with the audit truthfully reporting the regions as redacted.
+- **Extension-less DICOMs were skipped**, in directory discovery and in both
+  archive-extraction loops. Most files in the target data have no extension.
+- **Two patients sharing a filename produced one surviving object** on S3.
+- A CTP edge-anchored box, written with negative coordinates, **blanked two
+  thirds of the image** while the audit recorded the region as redacted.
+- Thirty-one recipe header actions named keywords pydicom could not resolve and
+  were skipped in silence; on an affected dataset, 0 of 13 tags were blanked
+  before and 13 of 13 after.
+- Single-frame grayscale scan mode tripled `PixelData` and produced a corrupt
+  file; multi-frame scan reported zero detections for every file while
+  reporting success.
+- Smart frame sampling dropped real layout transitions, so whole layouts were
+  never OCR'd and the run reported success.
+- `--audit` was accepted and discarded: the option exited 0 and created
+  nothing, not even the directory.
+- A date like `05NOV03` — a routine OCR reading with the spaces lost — matched
+  no pattern and stayed on the image.
+- `18991231` scrubbed to `00000101`, losing the real year.
+
+### Changed
+
+- **The twelve example notebooks are retired** to `examples/archive/`, with a
+  README recording why each one went. They held 181 function definitions and
+  20 classes between them; the replacement has none. Logic in a notebook is
+  evidence of a backend defect, not code to promote.
+- The CLI exposes every pipeline setting. It previously reached 18 of 27, so
+  nine were unreachable from a terminal.
+- **The API freeze is lifted** and 13 uncalled public symbols were removed,
+  including `evaluate_and_draw`, whose docstring named a caller that never
+  called it — the gap a photometric fix sat in for three phases.
+- CI can fail. The pytest step carried `continue-on-error: true` with the
+  comment "Remove this when tests are added"; there were 1,780.
+- `requires-python` is `>=3.10`. It claimed `>=3.9`, which could never have
+  installed: `pydicom>=3.0.2` itself requires 3.10.
+
+### Removed
+
 - Internal research tooling (removed)
-- Internal research tooling (removed)
-- Internal research tooling (removed)
-- Internal research tooling (removed)
-- Internal research tooling (removed)
-- Internal research tooling (removed)
-- Internal research tooling (removed)
-- Internal research tooling (removed)
+  memory store. It was research tooling that did not belong in a published
+  de-identification library, and it was never part of a release.
+- `ParallelS3Pipeline`, 0.1.0's thread-based parallel path. It was exported,
+  had no caller and could not be switched on from any surface. Parallelism
+  will return as processes: encoding JPEG 2000 from several threads kills the
+  interpreter with no traceback, which is what `_ENCODE_LOCK` guards.
+- `recipes/cardiology_boxes.json`, which came from a real redaction run.
 
 ## [0.1.0] - 2026-03-01
 

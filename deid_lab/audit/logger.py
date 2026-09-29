@@ -31,6 +31,36 @@ logger = logging.getLogger(__name__)
 AUDIT_NAME = "audit.jsonl"
 JOB_NAME = "job.json"
 
+#: Columns of the CSV :meth:`ReportGenerator.generate_report` writes, in order.
+#:
+#: Hoisted out of the method in 9d so the contract has an address. ``README.md``
+#: documents these and ``tests/test_docs_match_the_code.py`` compares the two,
+#: which is the check that would have caught ``run_id`` being added without the
+#: documentation following it.
+REPORT_COLUMNS = (
+    # Which run produced this row. Empty for a record from an unstamped file
+    # written before runs were named.
+    "run_id",
+    "file_path",
+    "file_type",
+    "success",
+    "processing_time_sec",
+    "tags_blanked_count",
+    "tags_replaced_count",
+    "tags_removed_count",
+    "pixel_regions_redacted_count",
+    # Non-zero means smart sampling discarded a layout transition, so some
+    # frames were never OCR'd and carry an earlier layout's boxes. A coverage
+    # gap, not a statistic.
+    "transitions_dropped_count",
+    # Which ids.Rule decided this file, and whether its header and folder named
+    # different patients. Counting the three skip reasons from the errors
+    # column would otherwise mean matching on message text.
+    "id_rule",
+    "id_conflict",
+    "errors",
+)
+
 
 class AuditLogger:
     """Log file de-identification events in JSONL format.
@@ -232,31 +262,7 @@ class ReportGenerator:
 
             # Write CSV
             with open(output_path, "w", newline="", encoding="utf-8") as f:
-                fieldnames = [
-                    # Which run produced this row. Empty for a record from an
-                    # unstamped file written before runs were named.
-                    "run_id",
-                    "file_path",
-                    "file_type",
-                    "success",
-                    "processing_time_sec",
-                    "tags_blanked_count",
-                    "tags_replaced_count",
-                    "tags_removed_count",
-                    "pixel_regions_redacted_count",
-                    # Non-zero means smart sampling discarded a layout
-                    # transition, so some frames were never OCR'd and carry an
-                    # earlier layout's boxes.  A coverage gap, not a statistic.
-                    "transitions_dropped_count",
-                    # Which ids.Rule decided this file, and whether its header
-                    # and folder named different patients. Counting the three
-                    # skip reasons from the errors column would otherwise mean
-                    # matching on message text.
-                    "id_rule",
-                    "id_conflict",
-                    "errors",
-                ]
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer = csv.DictWriter(f, fieldnames=list(REPORT_COLUMNS))
                 writer.writeheader()
 
                 for run_id, row in rows:

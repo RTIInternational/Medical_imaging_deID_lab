@@ -152,6 +152,56 @@ deid-lab scan \
 | `--aws-secret-access-key KEY` | String | env `AWS_SECRET_ACCESS_KEY` | No | AWS credential (or use environment variable). |
 | `--aws-region REGION` | String | `us-east-1` | No | AWS region for S3 operations. |
 
+#### The four capability axes
+
+Each axis says *what to do*, independently of which subcommand you typed. Where
+an older flag covers the same ground, the axis wins and the older flag is
+derived from it — so setting both is not a conflict, it is redundancy.
+
+| Option | Choices | Default | Description |
+|--------|---------|---------|-------------|
+| `--header-mode` | `off`, `review`, `redact` | `redact` | What to do to the header. ⚠️ `review` **changes nothing and records the recipe's tag values — those are PHI**. |
+| `--pixel-mode` | `off`, `review`, `mark`, `redact` | from the subcommand | What to do with text found in the pixels. `mark` outlines it and leaves the image legible; `redact` obscures it; `review` reports it and touches nothing. |
+| `--pixel-scope` | `pii`, `all_text` | `pii` | Which text `--pixel-mode` applies to. Supersedes `--detect-all-text`. |
+| `--frame-sampling` | `first_frame`, `all_frames`, `smart` | `first_frame` | Which frames of a multi-frame image to OCR. Supersedes `--ocr-all-frames` and `--smart-frame-sampling`, which were never independent. |
+
+#### Detection and redaction
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `--use-gliner` / `--no-gliner` | Flag | `--use-gliner` | Use the GLiNER model to classify OCR text. The regex patterns run after it. |
+| `--use-builtin-patterns` / `--no-builtin-patterns` | Flag | `--use-builtin-patterns` | Seed the PII pattern dictionary with the built-in example set. There is **one** dictionary — these are defaults in it, not a separate class. Turn off for ultrasound, where the examples over-match measurements. |
+| `--match-patient-tags` / `--no-match-patient-tags` | Flag | `--no-match-patient-tags` | Fuzzy-match OCR text against `PatientName` / `PatientID` to detect PII. |
+| `--enhanced-small-text` / `--no-enhanced-small-text` | Flag | `--no-enhanced-small-text` | Slower OCR pass that finds smaller text. |
+| `--ocr-enhanced-config JSON` | Inline JSON | — | Tuning for the enhanced pass. Ignored unless `--enhanced-small-text`. |
+| `--ocr-all-frames` / `--ocr-first-frame` | Flag | `--ocr-first-frame` | Legacy spelling of `--frame-sampling`. |
+| `--smart-frame-sampling` / `--no-smart-frame-sampling` | Flag | `--no-smart-frame-sampling` | Legacy spelling of `--frame-sampling smart`. |
+| `--smart-sampling-config JSON` | Inline JSON | — | Tuning for smart sampling, e.g. `'{"pre_transition_frames": 1}'`. |
+| `--bounding-box-rules FILE` | Path | — | JSON file of fixed bounding boxes, applied by DICOM tag. The supported backstop when OCR is not enough. |
+| `--fill-color` | `black`, `white` | `white` | Colour redaction boxes are filled with, resolved into each image's own pixel space — so it is 0 on MONOCHROME1, where 0 *is* white. |
+
+Both JSON options take **inline JSON, not a file path**: a command that reads a
+second file is not self-contained, and being able to paste one command is the
+point.
+
+#### Identity resolution
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `--replace-header-ids` / `--no-replace-header-ids` | Flag | `--replace-header-ids` | Rewrite `PatientID` in the header from the lookup table. |
+| `--replace-path-ids` / `--no-replace-path-ids` | Flag | `--no-replace-path-ids` | Rewrite the patient ID in **output paths** from the lookup table. Independent of the header: replacing one is not replacing the other. |
+| `--fuzzy-lookup` / `--no-fuzzy-lookup` | Flag | `--no-fuzzy-lookup` | Partial/substring matching for lookup-table `PatientID` replacement. |
+| `--skip-unmatched` / `--no-skip-unmatched` | Flag | `--no-skip-unmatched` | Skip files whose `PatientID` is not in the lookup table. ⚠️ With no lookup table supplied this skips **every file**. |
+
+#### Safety and discovery
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `--strict` / `--no-strict` | Flag | `--no-strict` | Refuse to start when preflight reports any error. The default reports and continues, because several findings are legitimate in context. |
+| `--allow-overwrite` / `--no-allow-overwrite` | Flag | `--no-allow-overwrite` | Acknowledge that output replaces input in place. **Required** when `--output` equals `--input`. |
+| `--probe-magic` / `--no-probe-magic` | Flag | `--probe-magic` | Range-request unrecognised S3 keys for the `DICM` magic bytes — one 132-byte request per key. Off means extension-less keys are not discovered. |
+| `--mark-pii` / `--redact-pii` | Flag | `--redact-pii` | Legacy spelling of `--pixel-mode mark`. |
+
 ---
 
 ### `deid-lab report`
@@ -338,10 +388,22 @@ output_files/
 ├── file2.nii.gz       # De-identified NIfTI
 ├── file2.json         # De-identified BIDS sidecar
 └── audit/
-    ├── audit.jsonl    # Detailed per-file logs (JSONL)
-    ├── job.json       # Job metadata
-    └── {job_id}_report.csv  # CSV summary report
+    ├── 20260928_094310_dcb2d9a0_audit.jsonl   # per-file records
+    ├── 20260928_094310_dcb2d9a0_job.json      # job metadata
+    ├── 20260928_094310_dcb2d9a0_report.csv    # CSV summary
+    └── 20260928_101502_7f31ab04_audit.jsonl   # a second run, alongside
 ```
+
+**Every file a run writes carries that run's identifier**, `YYYYMMDD_HHMMSS_`
+plus eight hex digits. Time first so the names sort chronologically; the short
+id because two runs can start in the same second.
+
+This is not cosmetic. `job.json` was opened with mode `w`, so a second run into
+one audit directory overwrote the first's job record while its per-file records
+accumulated underneath — the directory described one run and held two.
+
+Unstamped files from before this are still read. They sort first and their rows
+carry an empty `run_id`.
 
 ### Audit Log Format
 
@@ -360,65 +422,154 @@ Each file processed generates a log entry (JSONL):
   "pixel_regions_redacted": [
     {"x": 100, "y": 50, "width": 200, "height": 30}
   ],
+  "detected_text": [],
+  "detected_pii": [],
+  "transitions_dropped": [],
+  "id_resolution": {
+    "rule": "header_matched",
+    "original_id": "PT001234",
+    "blinded_id": "BLIND_0001",
+    "conflict": false
+  },
   "processing_time_sec": 2.34,
   "errors": [],
   "success": true
 }
 ```
 
+⚠️ **`detected_pii` holds the burned-in text the run exists to remove.** An
+audit directory is patient data. Do not place it inside the output directory
+that gets packed into a deliverable archive, and do not commit it.
+
+`transitions_dropped` being non-empty means smart sampling discarded a layout
+transition, so some frames were never OCR'd and carry an earlier layout's
+boxes. It is a coverage gap, not a statistic.
+
+### Report Columns
+
+`deid-lab report` merges every run in the directory into one CSV, in this order:
+
+```report-columns
+run_id                         which run produced the row; empty for unstamped files
+file_path
+file_type
+success
+processing_time_sec
+tags_blanked_count
+tags_replaced_count
+tags_removed_count
+pixel_regions_redacted_count
+transitions_dropped_count      non-zero means frames were never OCR'd
+id_rule                        which ids.py rule decided this file
+id_conflict                    header and folder named different patients
+errors
+```
+
 ## Architecture
 
 ### Core Modules
 
-- **`recipe/`**: Recipe parsing and rule evaluation
-  - `parser.py`: Pydicom recipe format parser
-  - `engine.py`: Rule matching engine
+```architecture
+deid_lab/cli.py                      the terminal surface, and only a surface
+deid_lab/types.py                    enums and dataclasses shared by everything
+deid_lab/ids.py                      the seven-rule identity decision table
+deid_lab/findings.py                 one shape for every preflight finding
+deid_lab/observer.py                 progress as events, not rendering
+deid_lab/logging_config.py           levels, handlers, third-party quieting
 
-- **`processors/`**: Medical file processors
-  - `dicom.py`: DICOM de-identification
-  - `nifti.py`: NIfTI/BIDS de-identification
+deid_lab/runner/config.py            RunConfig -- one schema, and validate()
+deid_lab/runner/runner.py            DeidRunner -- discover, select, run
+deid_lab/runner/discovery.py         local and S3 listing, magic-byte probing
+deid_lab/runner/processing.py        per-file work and output-key resolution
+deid_lab/runner/export.py            detection CSV export
 
-- **`redaction/`**: Pixel-level redaction
-  - `ocr_pii.py`: PaddleOCR + GLiNER integration
+deid_lab/recipe/parser.py            CTP-style recipe format parser
+deid_lab/recipe/engine.py            rule matching against a dataset
+deid_lab/recipe/conformance.py       preflight checks over a recipe
+deid_lab/recipe/replacements.py      REPLACE value implementations
+deid_lab/recipe/tag_patterns.py      gggg,eeee tag specs
 
-- **`pipeline/`**: Batch coordination
-  - `batch.py`: Job orchestration
+deid_lab/processors/dicom.py         DICOM de-identification
+deid_lab/processors/nifti.py         NIfTI/BIDS de-identification
+deid_lab/processors/frames.py        which frames to examine
+deid_lab/processors/pixels.py        pixel decode and encode
+deid_lab/processors/compression.py   output codecs, and the encode lock
+deid_lab/processors/detections.py    one shape for detection records
 
-- **`audit/`**: Logging and reporting
-  - `logger.py`: JSONL audit logging, CSV report generation
+deid_lab/redaction/ocr_pii.py        PaddleOCR + GLiNER integration
+deid_lab/redaction/fill.py           photometric-aware fill resolution
+deid_lab/redaction/tag_based_boxes.py  fixed boxes selected by tag
+
+deid_lab/triage/source.py            open a batch, local or S3
+deid_lab/triage/survey.py            header survey over a batch
+deid_lab/triage/grouping.py          group files by layout
+deid_lab/triage/render.py            annotated frame renders
+deid_lab/triage/candidates.py        propose bounding boxes from OCR
+deid_lab/triage/validate.py          check a rule before trusting it
+deid_lab/triage/review.py            one directory per triage pass
+
+deid_lab/pipeline/batch.py           job orchestration
+deid_lab/pipeline/archive_handler.py       local archives
+deid_lab/pipeline/s3_archive_handler.py    archives on S3
+
+deid_lab/audit/logger.py             JSONL audit, merged CSV reporting
+
+deid_lab/utils/dicom_detection.py    is this a DICOM?
+deid_lab/utils/date_text.py          date criteria, strict and loose
+deid_lab/utils/output_guard.py       refuse to write into a git repository
+deid_lab/utils/run_stamp.py          one identifier per run
+```
 
 ## Usage Examples
 
 ### Python API
 
+**`RunConfig` is the supported entry point.** It is the one schema behind the
+CLI and the notebook alike, it carries the preflight checks, and it settles the
+capability axes before anything is constructed.
+
 ```python
-from deid_lab.pipeline.batch import BatchPipeline
+from deid_lab.runner.config import RunConfig
+from deid_lab.runner.runner import DeidRunner
+from deid_lab.types import HeaderMode, PixelMode, PixelScope, FrameSampling
 
-# Initialize pipeline
-pipeline = BatchPipeline(
+cfg = RunConfig(
     recipe_path="recipes/my_recipe.dicom",
-    enable_ocr=True,
-  use_gpu=False,
-  custom_pii_patterns="examples/custom_pii_patterns.generated.json"
+    input_path="/path/to/input",
+    output="/path/to/output",
+    audit="/path/to/audit",
+    header_mode=HeaderMode.REDACT,
+    pixel_mode=PixelMode.REDACT,
+    pixel_scope=PixelScope.PII,
+    frame_sampling=FrameSampling.FIRST_FRAME,
 )
 
-# Run job
-job = pipeline.run_job(
-    input_dir="/path/to/input",
-    output_dir="/path/to/output"
-)
+# Preflight. Returns a report and never raises; `--strict` is what refuses.
+report = cfg.validate()
+for finding in report.errors():
+    print(finding)
 
-print(f"Job {job.job_id}: {job.processed_files}/{job.total_files} successful")
+runner = DeidRunner(cfg)
+result = runner.run(runner.select(runner.discover()))
+
+print(f"{result.succeeded} succeeded, {result.failed} failed")
+print(f"audit: {runner.audit_log.audit_path}")
 ```
 
-### With Custom Audit Directory
+⚠️ **Constructing `BatchPipeline` directly skips `validate()` and the axis
+derivation**, and that combination has bitten before. Until 9c's predecessor
+fixed it, `BatchPipeline(mark_pii_mode=True)` produced `pixel_mode=REDACT` — a
+caller asking to *outline* PII had the pixels destroyed instead, silently, with
+the audit truthfully reporting the regions as redacted. Prefer `RunConfig`.
+
+### Generating a report
 
 ```python
-job = pipeline.run_job(
-    input_dir="/path/to/input",
-    output_dir="/path/to/output",
-    audit_dir="/path/to/audit"
-)
+from deid_lab.audit.logger import ReportGenerator
+
+generator = ReportGenerator("/path/to/audit")
+generator.generate_csv_report("report.csv")   # every run in the directory
+print(generator.generate_summary())           # `runs` says how many contributed
 ```
 
 ## NIfTI De-identification

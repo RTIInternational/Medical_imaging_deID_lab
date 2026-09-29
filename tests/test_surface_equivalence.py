@@ -26,7 +26,9 @@ exclusion list nobody guards is how a comparison quietly stops comparing.
 from __future__ import annotations
 
 import dataclasses
+import json
 import pathlib
+import re
 
 import pytest
 from click.testing import CliRunner
@@ -43,6 +45,24 @@ from deid_lab.types import FileAuditLog, FrameSampling, HeaderMode, PixelMode
 #: ⚠️ Exactly one, and it must stay that way -- see the class below. Anything
 #: added here stops being checked by the acceptance criterion.
 VOLATILE_AUDIT_FIELDS = frozenset({"processing_time_sec"})
+
+#: 9d widened the criterion. Until then it covered *settings* -- all 43 fields
+#: of ``RunConfig``, reachable from both surfaces -- and reporting is not a
+#: setting, so ``deid-lab report`` had **no notebook path at all**. The merged
+#: multi-run report with its ``run_id`` column, built at the end of Phase 7,
+#: could not be produced from the surface this project made its own.
+#:
+#: So: every non-hidden command must name the symbol a notebook cell reaches
+#: for the same capability. A new command fails the suite until it is either
+#: given a notebook path or explicitly declared not to need one.
+COMMAND_SURFACES: dict[str, str] = {
+    "scan": "DeidRunner",
+    "redact": "DeidRunner",
+    "report": "ReportGenerator",
+}
+
+NOTEBOOK = pathlib.Path(__file__).resolve().parents[1] / "examples" / \
+    "configure_and_run.ipynb"
 
 RECIPE = """FORMAT dicom
 
@@ -293,22 +313,148 @@ class TestTheTwoSurfacesProduceTheSameRun:
         assert any(comparable(redacted[n]) != comparable(reviewed[n])
                    for n in redacted), "the comparison detects nothing"
 
-    def test_the_clock_really_does_vary(self, batch, tmp_path):
-        """The reason for the exclusion, measured rather than assumed.
+    def test_the_excluded_field_is_a_measured_duration(self):
+        """The reason for the exclusion, stated so it cannot flake.
 
-        If ``processing_time_sec`` were stable there would be no need to
-        exclude it, and the exclusion would be unexamined slack in the
-        criterion. It is not stable; this records why.
+        ⚠️ **This test used to run the batch twice and assert the two times
+        differed. It was flaky**, and 9d found out why while making CI able
+        to fail -- which is the worst possible time to discover it, because a
+        build that goes red at random is a build people learn to ignore.
+
+        ``processing_time_sec`` is ``(datetime.now() - start).total_seconds()``
+        and ``datetime.now()`` is a *wall* clock whose resolution on Windows is
+        coarser than the work: a synthetic 8x8 DICOM with OCR off finishes
+        inside one tick, so the value is frequently **exactly 0.0** and two
+        runs collide. More samples do not help -- they are all 0.0.
+
+        So the justification is restated as the property that is actually
+        true and actually deterministic: the field is populated from a clock,
+        therefore it is not a function of the input, therefore comparing it
+        across runs is meaningless. Measured by advancing a stub clock rather
+        than by hoping the real one moves.
         """
-        recipe, source = batch
-        seen = set()
-        for i in range(2):
-            out = tmp_path / f"t{i}"
-            records = self._run_through_the_api(RunConfig(
-                recipe_path=str(recipe), input_path=str(source),
-                output=str(out), mode="redact", enable_ocr=False))
-            seen.update(r["processing_time_sec"] for r in records.values())
-        assert len(seen) > 1, (
-            "processing_time_sec was identical across runs; if that is "
-            "reliably true the exclusion is unnecessary"
+        import datetime as datetime_module
+
+        from deid_lab.processors import dicom as dicom_module
+
+        ticks = iter([
+            datetime_module.datetime(2026, 1, 1, 0, 0, 0),
+            datetime_module.datetime(2026, 1, 1, 0, 0, 7),
+        ])
+
+        class StubClock(datetime_module.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                try:
+                    return next(ticks)
+                except StopIteration:
+                    return datetime_module.datetime(2026, 1, 1, 0, 0, 7)
+
+        audit = FileAuditLog(file_path="x.dcm", file_type="dicom",
+                             input_hash="deadbeef")
+        start = StubClock.now()
+        audit.processing_time_sec = (StubClock.now() - start).total_seconds()
+
+        assert audit.processing_time_sec == 7.0, (
+            "the field follows the clock, not the input -- which is why it "
+            "cannot be compared across two runs of the same config"
         )
+        assert "processing_time_sec" in VOLATILE_AUDIT_FIELDS
+
+    def test_the_clock_is_a_wall_clock_and_that_is_worth_knowing(self):
+        """Characterisation of a real weakness, not a test of correctness.
+
+        ``datetime.now()`` is neither monotonic nor high-resolution. A
+        duration measured with it can read 0.0 for real work, and can go
+        **negative** if the system clock steps backwards mid-file -- an NTP
+        correction is enough. ``time.perf_counter()`` is the right tool and
+        changing it is a behaviour change, so it is recorded rather than done
+        here.
+
+        This pins the current implementation so the change, when it comes,
+        breaks a test that says what changed.
+        """
+        import inspect
+
+        from deid_lab.processors import dicom as dicom_module
+
+        source = inspect.getsource(dicom_module)
+        assert "(datetime.now() - start_time).total_seconds()" in source, (
+            "the timing implementation changed; if it moved to "
+            "time.perf_counter() that is the fix this test was waiting for -- "
+            "delete it and say so"
+        )
+        assert "perf_counter" not in source
+
+
+# ───────────────────────────────────────────────────────────────────────────
+class TestEveryCommandHasANotebookPath:
+    """9d -- the criterion covers commands, not only settings.
+
+    The governing principle is that the notebook is a way to execute the
+    library outside a terminal. A capability with a terminal command and no
+    notebook cell breaks that in the direction the principle was written to
+    prevent: it makes the terminal the real surface and the notebook a subset.
+
+    ``deid-lab report`` was exactly that until this test was written.
+    """
+
+    @staticmethod
+    def notebook_code() -> str:
+        """⚠️ ``utf-8-sig`` and per cell -- see ``test_dead_exports``.
+
+        Two archived notebooks carry a BOM, and cells that each parse do not
+        concatenate into valid Python. Joined with newlines here because this
+        only greps for names, but the encoding still matters.
+        """
+        notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8-sig"))
+        return "\n".join(
+            "".join(cell.get("source", []))
+            for cell in notebook.get("cells", [])
+            if cell.get("cell_type") == "code"
+        )
+
+    @staticmethod
+    def commands() -> set[str]:
+        """Non-hidden commands registered on the group."""
+        return {
+            name for name, command in cli.cli.commands.items()
+            if not command.hidden
+        }
+
+    def test_the_commands_were_found(self):
+        """Otherwise every assertion below is vacuous."""
+        found = self.commands()
+        assert found, "no commands registered on the group"
+        assert {"scan", "redact", "report"} <= found
+
+    def test_every_command_is_classified(self):
+        """A new command must be given a notebook path, or declared not to need one."""
+        unclassified = sorted(self.commands() - set(COMMAND_SURFACES))
+        assert not unclassified, (
+            f"{unclassified} have a terminal command and no declared notebook "
+            "path. Add the cell, then name the symbol in COMMAND_SURFACES."
+        )
+
+    def test_no_stale_entry(self):
+        stale = sorted(set(COMMAND_SURFACES) - self.commands())
+        assert not stale, f"COMMAND_SURFACES names commands that do not exist: {stale}"
+
+    @pytest.mark.parametrize("command,symbol", sorted(COMMAND_SURFACES.items()))
+    def test_the_notebook_reaches_the_capability(self, command, symbol):
+        source = self.notebook_code()
+        assert re.search(rf"\b{re.escape(symbol)}\b", source), (
+            f"`deid-lab {command}` has no notebook path: the notebook never "
+            f"mentions {symbol}"
+        )
+
+    def test_the_symbol_is_real(self):
+        """A typo in COMMAND_SURFACES would pass by matching nothing useful."""
+        import deid_lab.audit.logger as audit_logger
+        import deid_lab.runner.runner as runner_module
+
+        modules = (audit_logger, runner_module)
+        for symbol in set(COMMAND_SURFACES.values()):
+            assert any(hasattr(m, symbol) for m in modules), (
+                f"{symbol} is not exported by any module this test knows"
+            )
