@@ -445,6 +445,28 @@ that gets packed into a deliverable archive, and do not commit it.
 transition, so some frames were never OCR'd and carry an earlier layout's
 boxes. It is a coverage gap, not a statistic.
 
+### Detected Text / PII Columns
+
+`--pii-output` (and `RunResult.write_csv`) writes one row per detected region:
+
+```detections-columns
+filename        name of the file the region was found in
+filepath        full path to the input file
+frame           frame index, for multi-frame images
+is_pii          whether the detector classified it as PII
+pii_type        what it was classified as, e.g. DATE_TEXT
+detected_text   the text that was read
+x               left edge of the region
+y               top edge
+width
+height
+```
+
+⚠️ **`detected_text` is the burned-in text the run exists to remove**, so this
+file is patient data. Write it outside any checkout —
+`deid_lab/utils/output_guard.py` refuses a path inside a git repository for
+exactly this reason.
+
 ### Report Columns
 
 `deid-lab report` merges every run in the directory into one CSV, in this order:

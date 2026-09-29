@@ -28,6 +28,7 @@ import re
 import pytest
 
 from deid_lab.audit.logger import REPORT_COLUMNS
+from deid_lab.processors.detections import DETECTION_FIELDNAMES
 
 PKG_ROOT = pathlib.Path(__file__).resolve().parents[1]
 README = PKG_ROOT / "README.md"
@@ -151,6 +152,29 @@ class TestTheReportSchemaIsDocumented:
 
     def test_the_columns_match_in_order(self):
         assert self.documented() == list(REPORT_COLUMNS)
+
+
+class TestTheDetectionSchemaIsDocumented:
+    """The other CSV, and the one that carries the burned-in text itself.
+
+    Documented in the README from 9e onward because ``PII_MARKING_FEATURE.md``
+    -- where this table used to live -- is being purged from public history.
+    The file it is purged for is the reason the warning beside this block
+    exists: its worked example printed real-looking names and dates of birth.
+    """
+
+    @staticmethod
+    def documented() -> list[str]:
+        match = re.search(r"```detections-columns\n(.*?)```", readme(), re.S)
+        assert match, "no ```detections-columns block in README.md"
+        return [line.split()[0] for line in match.group(1).splitlines()
+                if line.strip() and not line.lstrip().startswith("#")]
+
+    def test_the_block_exists_and_is_not_empty(self):
+        assert len(self.documented()) > 5
+
+    def test_the_columns_match_in_order(self):
+        assert self.documented() == list(DETECTION_FIELDNAMES)
 
 
 # ────────────────────────────────────────────────────── the python examples ──
