@@ -1,9 +1,27 @@
 name: Publish to Conda
 
+# ⚠️ Publishing is switched OFF, deliberately.
+#
+# This used to run on any `v*.*.*` tag. The project is not being published to
+# a package index yet -- it is kept in the repositories only -- so a tag must
+# not be able to ship it. The trigger is now manual: someone has to open the
+# Actions tab, pick this workflow and confirm.
+#
+# To resume tag-driven publishing, restore:
+#
+#   on:
+#     push:
+#       tags:
+#         - 'v*.*.*'
+#
+# and check first that the package really is meant to be public on that index.
+
 on:
-  push:
-    tags:
-      - 'v*.*.*'  # Trigger on version tags like v0.1.0, v1.2.3, etc.
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type the version to publish, e.g. v0.1.0"
+        required: true
 
 jobs:
   build-conda:

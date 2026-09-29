@@ -81,9 +81,10 @@ is released yet.
 
 ### Removed
 
-- Internal research tooling (removed)
-  memory store. It was research tooling that did not belong in a published
-  de-identification library, and it was never part of a release.
+- Internal research tooling, its CLI, its memory store and the GitHub issue,
+  pull-request and review scaffolding built around it. None of it belonged in
+  a published de-identification library and none of it was ever part of a
+  release.
 - `ParallelS3Pipeline`, 0.1.0's thread-based parallel path. It was exported,
   had no caller and could not be switched on from any surface. Parallelism
   will return as processes: encoding JPEG 2000 from several threads kills the
