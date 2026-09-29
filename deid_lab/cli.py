@@ -319,7 +319,9 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   frame_sampling,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
-    t0 = time.time()
+    # perf_counter: time.time() is 15.6 ms on Windows and adjustable, so
+    # an NTP step mid-run could make this negative (defect #28).
+    t0 = time.perf_counter()
     # One identity for everything this invocation writes: the debug log, the
     # errors file, the audit pair and the detections CSV. Minted here, at the
     # top, because it has to exist before the first of them is named -- and
@@ -477,7 +479,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         click.echo(f"CSV export: {n_rows} rows → {csv_path}")
 
     # ── Summary ────────────────────────────────────────────
-    elapsed = time.time() - t0
+    elapsed = time.perf_counter() - t0
     ok, fail = result.succeeded, result.failed
     click.echo()
     click.echo("=" * 50)

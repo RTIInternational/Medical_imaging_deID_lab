@@ -5,7 +5,7 @@ import hashlib
 import io
 import logging
 import os
-from datetime import datetime
+import time
 from difflib import SequenceMatcher
 from typing import Optional, Tuple
 
@@ -446,7 +446,10 @@ class DICOMProcessor:
         Returns:
             Audit log for the file
         """
-        start_time = datetime.now()
+        # perf_counter, not the wall clock: monotonic, and 0.1 us against
+        # datetime.now()'s ~1 ms -- which reported 0.0 for any file that
+        # finished inside a tick (defect #28).
+        start_time = time.perf_counter()
         source_path = source_path if source_path is not None else input_path
         audit = FileAuditLog(
             file_path=input_path,
@@ -471,7 +474,7 @@ class DICOMProcessor:
             should_continue = self._apply_header_actions(dcm, audit, source_path)
             if not should_continue:
                 audit.success = False
-                audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
+                audit.processing_time_sec = time.perf_counter() - start_time
                 return audit
 
             # Apply tag-based bounding boxes (before OCR so the boxes don't
@@ -513,7 +516,7 @@ class DICOMProcessor:
             audit.errors.append(str(e))
             audit.success = False
 
-        audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
+        audit.processing_time_sec = time.perf_counter() - start_time
         return audit
 
     def process_bytes(
@@ -554,7 +557,10 @@ class DICOMProcessor:
             A 2-tuple ``(audit, output_bytes)`` where *output_bytes* is the
             serialised DICOM (or ``None`` when processing fails).
         """
-        start_time = datetime.now()
+        # perf_counter, not the wall clock: monotonic, and 0.1 us against
+        # datetime.now()'s ~1 ms -- which reported 0.0 for any file that
+        # finished inside a tick (defect #28).
+        start_time = time.perf_counter()
 
         input_hash = hashlib.sha256(data).hexdigest()
         audit = FileAuditLog(
@@ -580,7 +586,7 @@ class DICOMProcessor:
             should_continue = self._apply_header_actions(dcm, audit, source_path)
             if not should_continue:
                 audit.success = False
-                audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
+                audit.processing_time_sec = time.perf_counter() - start_time
                 return audit, output_bytes
 
             # Apply tag-based bounding boxes
@@ -621,7 +627,7 @@ class DICOMProcessor:
             audit.errors.append(str(e))
             audit.success = False
 
-        audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
+        audit.processing_time_sec = time.perf_counter() - start_time
         return audit, output_bytes
 
     def _apply_id_resolution(

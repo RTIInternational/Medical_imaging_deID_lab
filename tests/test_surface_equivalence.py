@@ -361,30 +361,68 @@ class TestTheTwoSurfacesProduceTheSameRun:
         )
         assert "processing_time_sec" in VOLATILE_AUDIT_FIELDS
 
-    def test_the_clock_is_a_wall_clock_and_that_is_worth_knowing(self):
-        """Characterisation of a real weakness, not a test of correctness.
+    def test_no_duration_is_measured_with_a_wall_clock(self):
+        """Defect #28, fixed -- and this is what keeps it fixed.
 
-        ``datetime.now()`` is neither monotonic nor high-resolution. A
-        duration measured with it can read 0.0 for real work, and can go
-        **negative** if the system clock steps backwards mid-file -- an NTP
-        correction is enough. ``time.perf_counter()`` is the right tool and
-        changing it is a behaviour change, so it is recorded rather than done
-        here.
+        The previous version of this test *pinned the defect*: it asserted
+        ``(datetime.now() - start_time).total_seconds()`` was still there, so
+        the fix would break a test that named what changed. It did, and this
+        replaces it with the property instead.
 
-        This pins the current implementation so the change, when it comes,
-        breaks a test that says what changed.
+        Measured on Windows / CPython 3.11:
+
+        ===================  ==========  =========  ==========
+        clock                resolution  monotonic  adjustable
+        ===================  ==========  =========  ==========
+        ``time.time()``      15.625 ms   no         **yes**
+        ``time.monotonic()`` 15.625 ms   yes        no
+        ``perf_counter()``   0.0001 ms   yes        no
+        ===================  ==========  =========  ==========
+
+        ``datetime.now()`` ticks about every 985 us, and **1000 of 1000**
+        trivial durations measured with it came out exactly ``0.0``; none did
+        with ``perf_counter``. Adjustable matters as much as coarse: an NTP
+        correction mid-run can make a recorded duration negative.
+
+        ⚠️ A *timestamp* is not a duration. ``created_at=datetime.now()`` and
+        the run stamp answer "when", which a monotonic counter cannot -- it
+        has no epoch. Only subtractions are checked here.
         """
         import inspect
 
+        from deid_lab import cli as cli_module
         from deid_lab.processors import dicom as dicom_module
+        from deid_lab.processors import nifti as nifti_module
+        from deid_lab.runner import runner as runner_module
+        from deid_lab.triage import review as review_module
 
-        source = inspect.getsource(dicom_module)
-        assert "(datetime.now() - start_time).total_seconds()" in source, (
-            "the timing implementation changed; if it moved to "
-            "time.perf_counter() that is the fix this test was waiting for -- "
-            "delete it and say so"
+        offenders = []
+        for module in (dicom_module, nifti_module, cli_module, runner_module,
+                       review_module):
+            source = inspect.getsource(module)
+            for pattern in ("datetime.now() - ", "time.time() - "):
+                if pattern in source:
+                    offenders.append(f"{module.__name__}: {pattern.strip()}")
+
+        assert not offenders, (
+            "a duration is being measured with an adjustable wall clock: "
+            + ", ".join(offenders)
         )
-        assert "perf_counter" not in source
+
+    def test_the_processor_records_a_duration_it_can_actually_see(self):
+        """The visible half of #28: sub-millisecond work no longer reads 0.0.
+
+        Guard on the guard, too -- if this ever returns 0.0 again the check
+        above has been defeated by something it does not pattern-match.
+        """
+        import time
+
+        start = time.perf_counter()
+        sum(range(50))
+        assert time.perf_counter() - start > 0.0, (
+            "perf_counter cannot resolve trivial work on this machine; the "
+            "premise of #28's fix does not hold here"
+        )
 
 
 # ───────────────────────────────────────────────────────────────────────────

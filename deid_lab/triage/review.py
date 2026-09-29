@@ -247,7 +247,7 @@ def review_batch(
                 continue
 
             for index, frame, n_frames in frames:
-                started = time.time()
+                started = time.perf_counter()  # defect #28
                 ocr_frame = (frame if frame.dtype == "uint8"
                              else normalize_to_uint8(frame))
                 boxes = engine.extract_text_boxes(ocr_frame)
@@ -268,7 +268,7 @@ def review_batch(
                     cols=dcm.get("Columns", ""),
                     annotations=annotations,
                     display=frame_for_display(frame, dcm),
-                    seconds=time.time() - started,
+                    seconds=time.perf_counter() - started,
                 )
                 entry.frames.append(found)
                 emit("frame_done", label=label, frame=found)

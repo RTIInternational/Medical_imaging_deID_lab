@@ -294,7 +294,8 @@ class DeidRunner:
             plan = self.select(self.discover())
 
         cfg = self.config
-        started = time.time()
+        # perf_counter -- see defect #28.
+        started = time.perf_counter()
         audits: List[FileAuditLog] = []
         # No mode check here: ``process_s3_loose`` and ``process_s3_archive``
         # both already refuse to upload outside redact mode, and duplicating
@@ -361,7 +362,8 @@ class DeidRunner:
             if audit_log is not None:
                 audit_log.log_job(job)
 
-        return RunResult(audits=audits, elapsed=time.time() - started,
+        return RunResult(audits=audits,
+                         elapsed=time.perf_counter() - started,
                          plan=plan)
 
     # ── one unit ─────────────────────────────────────────────────────────

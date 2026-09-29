@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import json
 import os
-from datetime import datetime
+import time
 from typing import Optional
 
 import nibabel as nib
@@ -57,7 +57,8 @@ class NIfTIProcessor:
         Returns:
             Audit log for the file
         """
-        start_time = datetime.now()
+        # perf_counter, not the wall clock -- see defect #28.
+        start_time = time.perf_counter()
         audit = FileAuditLog(
             file_path=input_path,
             file_type="nifti",
@@ -89,7 +90,7 @@ class NIfTIProcessor:
             audit.errors.append(str(e))
             audit.success = False
 
-        audit.processing_time_sec = (datetime.now() - start_time).total_seconds()
+        audit.processing_time_sec = time.perf_counter() - start_time
         return audit
 
     def _de_identify_header(self, nifti: nib.Nifti1Image, audit: FileAuditLog):
