@@ -34,6 +34,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from deid_lab.findings import ERROR, INFO, WARN, Finding, Report
 from deid_lab.recipe.conformance import check_recipe
+from deid_lab.runner.discovery import path_is_excluded
 from deid_lab.types import (FillColor, FrameSampling, HeaderMode,
                             PixelMode, PixelScope)
 
@@ -558,7 +559,14 @@ def _exclude_dir_does_not_exclude_everything(cfg: RunConfig):
     """
     if not cfg.exclude_dir or not cfg.input_path:
         return []
-    if cfg.exclude_dir in cfg.input_path:
+    # The same matcher discovery uses, on each side. Locally that normalises
+    # separators (#32); a raw `in` would miss "data/batch" against a Windows
+    # "C:\data\batch", pass preflight, and then report an empty batch.
+    if cfg.is_s3_input:
+        excludes_everything = cfg.exclude_dir in cfg.input_path
+    else:
+        excludes_everything = path_is_excluded(cfg.input_path, cfg.exclude_dir)
+    if excludes_everything:
         return [Finding(
             "self-excluding-prefix", ERROR,
             f"exclude_dir {cfg.exclude_dir!r} appears in the input path "

@@ -91,8 +91,38 @@ def is_archive_file(filename: str) -> bool:
     return any(fl.endswith(ext) for ext in ARCHIVE_EXTENSIONS)
 
 
-def discover_local_files(root_dir: str) -> Tuple[List[str], List[str]]:
+def path_is_excluded(path: str, exclude_dir: Optional[str]) -> bool:
+    """Does *exclude_dir* exclude this local *path*?
+
+    The semantics are :func:`list_s3_objects`'s -- a **case-sensitive
+    substring test against the whole path** -- with one deliberate
+    difference: separators are normalised to ``/`` on both sides. A local
+    path is written with the platform's separator and an S3 key never is, so
+    without this ``"redacted/aaa"`` would match on S3 and never on Windows.
+
+    Shared with preflight check #6 (``self-excluding-prefix``), which must
+    use the same test: a value that excludes the whole input under this
+    matcher but not under a raw ``in`` would pass preflight and then report an
+    empty batch, which is the failure that check exists to prevent.
+    """
+    if not exclude_dir:
+        return False
+    return exclude_dir.replace("\\", "/") in path.replace("\\", "/")
+
+
+def discover_local_files(
+    root_dir: str, exclude_dir: Optional[str] = None,
+) -> Tuple[List[str], List[str]]:
     """Walk *root_dir* and return ``(dicom_files, archive_files)``, **sorted**.
+
+    ⚠️ **Defect #32.** *exclude_dir* did not exist here, so for a local input
+    it did nothing at all -- for the run and for the notebook's review --
+    while ``--exclude-dir``'s help said "Skip S3 keys / local paths" and
+    preflight check #6 reasoned as though it worked. On the real corpus every
+    value tried left all 32 files and both archives in place. The case it
+    exists for is output nested under its own input, which a second run then
+    discovers and processes again. It is tested **before** the magic-byte
+    probe, so an excluded file is never opened. See :func:`path_is_excluded`.
 
     ⚠️ **Defect #31.** This returned ``os.walk`` order, and that order is the
     filesystem's: a directory's own files come before its subdirectories, and
@@ -113,6 +143,8 @@ def discover_local_files(root_dir: str) -> Tuple[List[str], List[str]]:
     for root, _dirs, files in os.walk(root_dir):
         for fname in files:
             fpath = os.path.join(root, fname)
+            if path_is_excluded(fpath, exclude_dir):
+                continue
             if is_archive_file(fname):
                 archive_files.append(fpath)
             elif is_dicom_file(fpath):

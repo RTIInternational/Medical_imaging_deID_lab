@@ -18,6 +18,8 @@ demonstrated two ways, and both matter:
 from __future__ import annotations
 
 import os
+import pathlib
+import zipfile
 
 import boto3
 import pytest
@@ -366,6 +368,175 @@ class TestLocalDiscoveryIsSorted:
         src = open_batch(walk_trap)
         assert plan.dicom == src.names
         assert plan.archives == src.archives
+
+
+# ───────────────────────────────────────────────────────────── defect #32 ──
+#: Relative paths of the exclusion fixture, laid out identically on disk and
+#: under an S3 prefix so the two can be compared path for path.
+EXCLUDE_TREE = (
+    "aaa/a.dcm", "aaa/b.dcm", "mmm/c.dcm", "mmm/draft_c.dcm",
+    "redacted/aaa/a.dcm", "redacted/mmm/c.dcm",
+)
+EXCLUDE_ZIPS = ("zz.zip", "redacted/old.zip")
+
+
+@pytest.fixture
+def exclude_tree(tmp_path):
+    """An input tree with a previous run's output nested inside it.
+
+    ``redacted/`` is the case ``exclude_dir`` exists for: output written
+    below its own input, which the next discovery would otherwise pick up and
+    process again. ``draft_c.dcm`` is there because the match is a substring
+    of the whole path, not a directory name -- a file can be excluded by name.
+    """
+    d = tmp_path / "in"
+    for rel in EXCLUDE_TREE:
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        write_dataset(make_dataset(rows=8, cols=8), d / rel)
+    for rel in EXCLUDE_ZIPS:
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        # A real, empty archive: a run extracts it, and a four-byte stub fails
+        # extraction and fills the log with errors that are not the test.
+        zipfile.ZipFile(d / rel, "w").close()
+    return str(d)
+
+
+def _rel(paths, root):
+    return sorted(os.path.relpath(p, root).replace(os.sep, "/") for p in paths)
+
+
+class TestExcludeDirWorksOnLocalInput:
+    """Defect #32. ``exclude_dir`` did nothing for a local input.
+
+    ``list_s3_objects`` has always applied it; ``discover_local_files`` took
+    no such argument, so the run and the notebook's review both discovered
+    every file whatever it was set to -- while ``--exclude-dir``'s help said
+    "Skip S3 keys / local paths" and preflight check #6 reasoned as though it
+    worked. On the real corpus every value tried left all 32 files and both
+    archives in place.
+
+    The case it exists for is output nested under its own input: without it a
+    second run picks up the first run's output and processes it again.
+
+    The semantics are S3's: a **case-sensitive substring test against the
+    whole path**, applied before any file is opened. Separators are
+    normalised on the local side so ``"redacted/aaa"`` means the same on
+    Windows as on S3 -- the one deliberate difference, since a local path is
+    written with the platform's separator and an S3 key never is.
+    """
+
+    def _plan(self, recipe, in_dir, exclude):
+        cfg = RunConfig(recipe_path=recipe, input_path=in_dir, output=None,
+                        mode="scan", exclude_dir=exclude,
+                        enable_ocr=False, use_gliner=False,
+                        use_builtin_patterns=False)
+        return DeidRunner(cfg, observer=NullObserver()).discover()
+
+    def test_the_run_skips_excluded_local_paths(self, recipe, exclude_tree):
+        plan = self._plan(recipe, exclude_tree, "redacted")
+        assert _rel(plan.dicom, exclude_tree) == [
+            "aaa/a.dcm", "aaa/b.dcm", "mmm/c.dcm", "mmm/draft_c.dcm"]
+        assert _rel(plan.archives, exclude_tree) == ["zz.zip"]
+
+    def test_the_review_skips_them_too(self, exclude_tree):
+        from deid_lab.triage import open_batch
+
+        src = open_batch(exclude_tree, exclude_dir="redacted")
+        assert not any("redacted" in n for n in src.names + src.archives)
+        assert len(src.names) == 4
+
+    def test_the_run_and_the_review_agree(self, recipe, exclude_tree):
+        from deid_lab.triage import open_batch
+
+        for exclude in (None, "redacted", "draft", "aaa/"):
+            plan = self._plan(recipe, exclude_tree, exclude)
+            src = open_batch(exclude_tree, exclude_dir=exclude)
+            assert plan.dicom == src.names, exclude
+            assert plan.archives == src.archives, exclude
+
+    def test_a_file_can_be_excluded_by_name(self, recipe, exclude_tree):
+        plan = self._plan(recipe, exclude_tree, "draft")
+        assert "mmm/draft_c.dcm" not in _rel(plan.dicom, exclude_tree)
+        assert len(plan.dicom) == len(EXCLUDE_TREE) - 1
+
+    def test_a_forward_slash_segment_matches_on_every_platform(
+            self, recipe, exclude_tree):
+        """On Windows the path is ``...\\redacted\\aaa\\a.dcm``."""
+        plan = self._plan(recipe, exclude_tree, "redacted/aaa")
+        assert _rel(plan.dicom, exclude_tree) == [
+            "aaa/a.dcm", "aaa/b.dcm", "mmm/c.dcm", "mmm/draft_c.dcm",
+            "redacted/mmm/c.dcm"]
+
+    def test_excluded_files_are_never_opened(self, recipe, exclude_tree,
+                                              monkeypatch):
+        """The probe opens a file to read 132 bytes. An excluded one must not
+        pay that -- a nested output tree can be as large as the input."""
+        from deid_lab.runner import discovery
+
+        probed = []
+        real = discovery.is_dicom_file
+
+        def spy(path, *args, **kwargs):
+            probed.append(path)
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(discovery, "is_dicom_file", spy)
+        self._plan(recipe, exclude_tree, "redacted")
+        assert probed, "the spy is not on the path discovery takes"
+        assert not [p for p in probed if "redacted" in p]
+
+    def test_a_second_run_does_not_reprocess_its_own_output(
+            self, recipe, exclude_tree):
+        """The harm, end to end: output nested under its input."""
+        out = os.path.join(exclude_tree, "redacted2")
+        cfg = RunConfig(recipe_path=recipe, input_path=exclude_tree,
+                        output=out, mode="redact", exclude_dir="redacted",
+                        enable_ocr=False, use_gliner=False,
+                        use_builtin_patterns=False)
+        first = DeidRunner(cfg, observer=NullObserver())
+        first.run(first.select(first.discover()))
+        assert os.listdir(out), "the first run wrote nothing to compare"
+
+        second = DeidRunner(cfg, observer=NullObserver()).discover()
+        assert not any("redacted" in p for p in second.dicom)
+        assert len(second.dicom) == 4
+
+    @pytest.mark.parametrize("exclude", [
+        "redacted", "aaa/", "draft", "redacted/aaa", "a.dcm", "zip",
+        "REDACTED",           # case-sensitive, on both sides
+    ])
+    def test_local_and_s3_exclude_identically(self, recipe, exclude_tree, s3,
+                                              exclude):
+        """Parity with the S3 branch, path for path. The S3 behaviour predates
+        this fix and is the specification."""
+        for rel in EXCLUDE_TREE:
+            s3.put_object(Bucket=BUCKET, Key=PREFIX + rel, Body=dicom_bytes())
+        for rel in EXCLUDE_ZIPS:
+            s3.put_object(Bucket=BUCKET, Key=PREFIX + rel,
+                          Body=(pathlib.Path(exclude_tree) / rel).read_bytes())
+
+        local = self._plan(recipe, exclude_tree, exclude)
+        cfg = RunConfig(recipe_path=recipe, input_path=f"s3://{BUCKET}/{PREFIX}",
+                        output=None, mode="scan", exclude_dir=exclude,
+                        enable_ocr=False, use_gliner=False,
+                        use_builtin_patterns=False)
+        remote = DeidRunner(cfg, observer=NullObserver(),
+                            s3_client=s3).discover()
+
+        strip = lambda keys: sorted(k[len(PREFIX):] for k in keys)
+        assert _rel(local.dicom, exclude_tree) == strip(remote.dicom)
+        assert _rel(local.archives, exclude_tree) == strip(remote.archives)
+
+    def test_preflight_catches_a_self_excluding_local_path(self, recipe,
+                                                           tmp_path):
+        """Check #6 must use the same matcher, or a forward-slash value that
+        excludes a Windows input entirely would pass preflight and report an
+        empty batch -- the failure the check exists to prevent."""
+        in_dir = tmp_path / "data" / "batch"
+        in_dir.mkdir(parents=True)
+        cfg = RunConfig(recipe_path=recipe, input_path=str(in_dir),
+                        output=None, mode="scan", exclude_dir="data/batch")
+        assert "self-excluding-prefix" in [f.check for f in cfg.validate().errors]
 
 
 # ───────────────────────────────────────────────────────────────────────────

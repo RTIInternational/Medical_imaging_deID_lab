@@ -259,7 +259,8 @@ class DeidRunner:
             if not os.path.isdir(cfg.input_path):
                 raise NotADirectoryError(
                     f"Local input is not a directory: {cfg.input_path}")
-            dicom, archives = discover_local_files(cfg.input_path)
+            dicom, archives = discover_local_files(
+                cfg.input_path, exclude_dir=cfg.exclude_dir)
             plan = RunPlan(tuple(dicom), tuple(archives), 0,
                            root=cfg.input_path)
 

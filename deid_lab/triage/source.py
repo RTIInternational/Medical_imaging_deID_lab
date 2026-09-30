@@ -151,17 +151,18 @@ def open_batch(
             exclude_dir=exclude_dir,
             probe_magic=probe_magic,
         )
-    return _open_local(where)
+    return _open_local(where, exclude_dir=exclude_dir)
 
 
 # ───────────────────────────────────────────────────────────────────────────
-def _open_local(where: str) -> BatchSource:
+def _open_local(where: str, *, exclude_dir: Optional[str] = None) -> BatchSource:
     if not os.path.isdir(where):
         raise NotADirectoryError(
             f"Local input is not a directory: {where!r}. Pass a directory or "
             f"an {S3_SCHEME}bucket/prefix/ URI."
         )
-    dicom, archives = discover_local_files(where)
+    # Defect #32: exclude_dir used to reach only the S3 branch.
+    dicom, archives = discover_local_files(where, exclude_dir=exclude_dir)
     logger.info("Opened %s: %d DICOM file(s), %d archive(s)",
                 where, len(dicom), len(archives))
     return BatchSource(
