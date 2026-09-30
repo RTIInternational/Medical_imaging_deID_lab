@@ -29,11 +29,13 @@ import dataclasses
 import importlib
 import json
 import pathlib
+import re
 
 import pytest
 
 import test_notebook_thinness as thinness
 from deid_lab.runner.config import RunConfig
+from deid_lab.types import FileAuditLog
 
 NOTEBOOK = (pathlib.Path(__file__).resolve().parents[1]
             / "examples" / "configure_and_run.ipynb")
@@ -296,3 +298,160 @@ class TestItSaysWhatItCannotDo:
     def test_it_explains_the_amber_boxes(self):
         whole = "\n".join("".join(c["source"]) for c in cells()).lower()
         assert "left on image" in whole or "left on the image" in whole
+
+
+# ──────────────────────────────────────────────────────── defect #29 ──
+def _audit_item_names(tree: ast.AST) -> set[str]:
+    """Names bound to a single :class:`FileAuditLog`, one hop deep.
+
+    ``RESULT.audits`` is the root. A comprehension over it produces a *list*
+    of audits, so ``skipped = [a for a in RESULT.audits if ...]`` makes
+    ``skipped`` another audit list -- and ``for audit in skipped[:20]`` is
+    where the attribute is finally read. One hop is enough for this notebook
+    and keeps the rule legible; a second hop would need real dataflow.
+    """
+    def is_audit_list(node: ast.AST, lists: set[str]) -> bool:
+        while isinstance(node, (ast.Subscript, ast.Starred)):
+            node = node.value
+        if isinstance(node, ast.Attribute) and node.attr == "audits":
+            return True
+        return isinstance(node, ast.Name) and node.id in lists
+
+    lists: set[str] = set()
+    for _ in range(2):                      # settle the one hop
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name) \
+                    and isinstance(node.value, (ast.ListComp, ast.GeneratorExp)):
+                if any(is_audit_list(g.iter, lists)
+                       for g in node.value.generators):
+                    lists.add(node.targets[0].id)
+
+    items: set[str] = set()
+    for node in ast.walk(tree):
+        gens = []
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            gens = [(node.target, node.iter)]
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp,
+                               ast.DictComp)):
+            gens = [(g.target, g.iter) for g in node.generators]
+        for target, iterable in gens:
+            if isinstance(target, ast.Name) and is_audit_list(iterable, lists):
+                items.add(target.id)
+    return items
+
+
+class TestTheReportingCellsSurviveTheDefaults:
+    """Defect #29. Both reporting cells broke on the notebook's own defaults.
+
+    Found on 2026-09-30 by running it: the **last cell of the notebook** raised
+    ``AttributeError: 'NoneType' object has no attribute 'audit_path'`` after a
+    long redaction run, because ``audit`` defaults to ``None`` and
+    ``RUNNER.audit_log`` is then ``None`` too. The configuration cell's comment
+    said the audit *"defaults beside the output"* -- describing a fallback that
+    ``_open_audit`` deliberately **removed**, because writing an audit carrying
+    ``detected_pii`` into the output directory ships it to the recipient.
+
+    Reading the cell for that turned up a second one. ``cell 23`` printed
+    ``audit.error_message`` on the failure path, and ``FileAuditLog`` has no
+    such field -- so the branch that exists to explain a failure raised
+    ``AttributeError`` instead. It survived every run and the whole corpus
+    validation because it is inside ``if skipped:`` and nothing had failed.
+
+    ⚠️ **That is the shape to watch: a guard on the error path is only
+    exercised when there is an error.** Both checks below are static for that
+    reason -- waiting for a failing file to prove the failure branch works is
+    how this lasted.
+    """
+
+    def test_no_cell_dereferences_audit_log_without_checking_it(self):
+        for i, source in enumerate(code_cells()):
+            tree = ast.parse(source)
+            touches = [
+                n for n in ast.walk(tree)
+                if isinstance(n, ast.Attribute)
+                and isinstance(n.value, ast.Attribute)
+                and n.value.attr == "audit_log"
+            ]
+            if not touches:
+                continue
+            guarded = any(
+                isinstance(n, ast.Compare)
+                and any(isinstance(c, ast.Constant) and c.value is None
+                        for c in n.comparators)
+                and isinstance(n.left, ast.Attribute)
+                and n.left.attr == "audit_log"
+                for n in ast.walk(tree)
+            )
+            assert guarded, (
+                f"code cell {i} reads through .audit_log without comparing it "
+                f"to None first. audit_log is None whenever CFG.audit is unset, "
+                f"which is the notebook's own default, so this raises "
+                f"AttributeError at the end of a completed run."
+            )
+
+    def test_every_audit_attribute_the_notebook_reads_exists(self):
+        fields = {f.name for f in dataclasses.fields(FileAuditLog)}
+        fields |= {n for n in dir(FileAuditLog) if not n.startswith("_")}
+        for i, source in enumerate(code_cells()):
+            tree = ast.parse(source)
+            names = _audit_item_names(tree)
+            if not names:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) \
+                        and isinstance(node.value, ast.Name) \
+                        and node.value.id in names:
+                    assert node.attr in fields, (
+                        f"code cell {i} reads {node.value.id}.{node.attr}, and "
+                        f"FileAuditLog has no such attribute. The failure path "
+                        f"is the one place this is not exercised by a "
+                        f"successful run -- it is 'errors', a list."
+                    )
+
+    def test_the_audit_field_does_not_promise_a_default_location(self):
+        """The comment that caused it. ``_open_audit`` has no fallback.
+
+        ⚠️ The first version of this test asked whether ``"no"`` and
+        ``"default"`` appeared in the comment, and a mutation restoring
+        *"defaults beside the output"* **survived it** -- ``"no"`` matches
+        ``none``, ``nothing`` and ``not``, all of which are in the
+        surrounding text. A substring that common is not a check. It now
+        forbids the phrase by name and requires the correction by name.
+        """
+        comment = self._audit_comment().lower()
+        for banned in ("defaults beside", "beside the output",
+                       "defaults to the output"):
+            assert banned not in comment, (
+                f"the audit= comment says {banned!r}. _open_audit has no "
+                f"fallback -- it returns None when cfg.audit is unset, and "
+                f"the audit_dir-or-output_dir default was removed on purpose: "
+                f"the file carries detected_pii and the output directory is "
+                f"what travels to the recipient."
+            )
+        assert re.search(r"\bno\s+default\b", comment), (
+            "the audit= comment must state that there is no default location, "
+            "because leaving it None silently produces no audit log and the "
+            "report step then has nothing to read."
+        )
+
+    @staticmethod
+    def _audit_comment() -> str:
+        """The ``audit=`` line and its continuation comments, as flat prose.
+
+        ⚠️ Normalised to one line with the ``#`` markers stripped. A phrase
+        wrapped across two comment lines reads as ``NO\\n  # default``, and
+        ``#`` is not whitespace -- so ``\\bno\\s+default\\b`` cannot match it.
+        Matching raw comment text for a phrase is how this test first passed
+        against a notebook that said the opposite.
+        """
+        lines = "".join(cells()[4]["source"]).splitlines()
+        start = next(i for i, ln in enumerate(lines)
+                     if ln.lstrip().startswith("audit="))
+        out = [lines[start]]
+        for ln in lines[start + 1:]:
+            if not ln.lstrip().startswith("#"):
+                break
+            out.append(ln)
+        flat = " ".join(ln.lstrip().lstrip("#").strip() for ln in out)
+        return re.sub(r"\s+", " ", flat)
