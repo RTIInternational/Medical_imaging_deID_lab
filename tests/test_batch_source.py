@@ -22,7 +22,9 @@ So the tests that matter here are not "does it list files". They are:
 """
 from __future__ import annotations
 
+import ast
 import os
+import pathlib
 
 import boto3
 import pydicom
@@ -503,3 +505,355 @@ def test_the_loader_returns_a_dataset_not_bytes(local_batch):
     """``review_batch`` calls ``.pixel_array`` on whatever this hands back."""
     src = open_batch(str(local_batch))
     assert isinstance(src.load(src.names[0]), pydicom.dataset.Dataset)
+
+
+# ───────────────────────────────────────────────────────────── defect #30 ──
+#: The same relative tree on disk and under an S3 prefix. Files beside
+#: subdirectories, so a local walk and a sorted list disagree (#31), and
+#: archives, because selection slices those by index too.
+SEL_TREE = ("z.dcm", "aaa/a.dcm", "aaa/b.dcm", "mmm/c.dcm", "mmm/draft_c.dcm")
+SEL_ZIPS = ("z.zip", "aaa/a.zip")
+SEL_PREFIX = "p/"
+
+#: Every shape of selection the notebook's config cell can express. Terms
+#: carry no path separator, so the same matrix is meaningful on both sides --
+#: a "/" in a term never matches a Windows path (see SEL_S3_ONLY).
+SELECTIONS = [
+    ("no selection", {}),
+    ("one term", {"path_filter": ("aaa",)}),
+    ("AND of two terms", {"path_filter": ("aaa", "b.dcm"),
+                          "require_all_filters": True}),
+    ("OR of two terms", {"path_filter": ("aaa", "mmm"),
+                         "require_all_filters": False}),
+    ("start_index", {"start_index": 1}),
+    ("max_files", {"max_files": 2}),
+    ("file_indices", {"file_indices": "0,2"}),
+    ("filter, then index", {"path_filter": ("aaa", "mmm"),
+                            "require_all_filters": False,
+                            "start_index": 1, "max_files": 2}),
+    ("selects nothing", {"path_filter": ("nope",)}),
+]
+SEL_S3_ONLY = [("slash-anchored", {"path_filter": ("/aaa/",)})]
+
+
+@pytest.fixture
+def sel_recipe(tmp_path):
+    path = tmp_path / "r.dicom"
+    path.write_text("FORMAT dicom\n\n%header\n\nBLANK PatientName\n",
+                    encoding="utf-8")
+    return str(path)
+
+
+@pytest.fixture
+def sel_local(tmp_path):
+    import zipfile
+
+    d = tmp_path / "sel"
+    for rel in SEL_TREE:
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        write_dataset(make_dataset(rows=8, cols=8), d / rel)
+    for rel in SEL_ZIPS:
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        zipfile.ZipFile(d / rel, "w").close()
+    return str(d)
+
+
+@pytest.fixture
+def sel_s3(s3, sel_local):
+    for rel in SEL_TREE + SEL_ZIPS:
+        s3.put_object(Bucket=BUCKET, Key=SEL_PREFIX + rel,
+                      Body=(pathlib.Path(sel_local) / rel).read_bytes())
+    return s3
+
+
+def _sel_cfg(recipe, input_path, **selection):
+    return RunConfig(recipe_path=recipe, input_path=input_path, output=None,
+                     mode="scan", enable_ocr=False, use_gliner=False,
+                     use_builtin_patterns=False, **selection)
+
+
+def _run_plan(cfg, s3_client=None):
+    from deid_lab.observer import NullObserver
+    from deid_lab.runner import DeidRunner
+
+    runner = DeidRunner(cfg, observer=NullObserver(), s3_client=s3_client)
+    return runner.select(runner.discover())
+
+
+class TestTheReviewFollowsTheRunsSelection:
+    """Defect #30. The review steps ignored all five selection settings.
+
+    Reported 2026-09-30: with ``path_filter`` narrowed to 8 of 5,000
+    patients, the notebook's cell 8 read 5,000 headers, cell 10 printed 5,000
+    patients' original IDs, and cell 13's pixel sample opened **none of the 8**
+    -- while cell 20 ran exactly the 8. ``from_config`` forwarded
+    ``input_path``, credentials, ``exclude_dir`` and ``probe_magic`` and
+    nothing else. ``TestFromConfig`` above says "a forwarding bug is silent",
+    and this was one it did not cover.
+
+    The notebook promises "the settings you see are the settings that run"
+    and "the review must describe the settings you are about to use". For
+    *which files*, neither was true.
+
+    The invariant: **the review looks at exactly the files the run will
+    process, in the same order.** Order matters as much as membership --
+    ``start_index`` and ``file_indices`` are positions -- which is why #31
+    had to land first.
+    """
+
+    @pytest.mark.parametrize("label,selection", SELECTIONS,
+                             ids=[s[0] for s in SELECTIONS])
+    def test_local_review_and_run_select_the_same_files(
+            self, sel_recipe, sel_local, label, selection):
+        cfg = _sel_cfg(sel_recipe, sel_local, **selection)
+        plan = _run_plan(cfg)
+        src = BatchSource.from_config(cfg)
+        assert src.names == plan.dicom, label
+        assert src.archives == plan.archives, label
+
+    @pytest.mark.parametrize("label,selection", SELECTIONS + SEL_S3_ONLY,
+                             ids=[s[0] for s in SELECTIONS + SEL_S3_ONLY])
+    def test_s3_review_and_run_select_the_same_files(
+            self, sel_recipe, sel_s3, label, selection):
+        cfg = _sel_cfg(sel_recipe, f"s3://{BUCKET}/{SEL_PREFIX}", **selection)
+        plan = _run_plan(cfg, s3_client=sel_s3)
+        src = BatchSource.from_config(cfg, s3_client=sel_s3)
+        assert src.names == plan.dicom, label
+        assert src.archives == plan.archives, label
+
+    def test_the_matrix_actually_narrows(self, sel_recipe, sel_local):
+        """Guard on the guard: two unfiltered lists are also equal.
+
+        Every case but "no selection" must select fewer than everything, or
+        the equality above could pass by never filtering either side -- which
+        is precisely the state before this fix for the one surface it tested.
+        """
+        total = len(SEL_TREE)
+        for label, selection in SELECTIONS[1:]:
+            plan = _run_plan(_sel_cfg(sel_recipe, sel_local, **selection))
+            assert len(plan.dicom) < total, label
+
+    def test_the_selection_is_applied_once_not_twice(self, sel_recipe,
+                                                     sel_local):
+        """Index selection is not idempotent. ``start_index=1`` applied twice
+        skips two files; a review that re-applied the run's selection to an
+        already-selected list would be off by one -- or worse, silently."""
+        cfg = _sel_cfg(sel_recipe, sel_local, start_index=1)
+        src = BatchSource.from_config(cfg)
+        assert len(src.names) == len(SEL_TREE) - 1
+
+    def test_the_whole_batch_is_still_available_on_request(
+            self, sel_recipe, sel_local):
+        """``apply_selection=False`` is for looking at a batch before deciding
+        how to narrow it -- the one legitimate reason to see beyond it."""
+        cfg = _sel_cfg(sel_recipe, sel_local, path_filter=("aaa",))
+        whole = BatchSource.from_config(cfg, apply_selection=False)
+        assert whole.names == open_batch(sel_local).names
+        assert whole.discovered is None
+
+    def test_the_narrowing_is_reported(self, sel_recipe, sel_local):
+        """"8 selected of 5,000 found", not "8 files" -- a wrong filter and a
+        small prefix must not read the same."""
+        cfg = _sel_cfg(sel_recipe, sel_local, path_filter=("aaa",))
+        src = BatchSource.from_config(cfg)
+        assert len(src.names) == 2 and src.discovered == len(SEL_TREE)
+        assert len(src.archives) == 1 and src.discovered_archives == 2
+
+    def test_open_batch_itself_selects_nothing(self, sel_local):
+        """The low-level entry point stays raw; ``tools/inspect_batch.py``
+        uses it with its own settings."""
+        src = open_batch(sel_local)
+        assert len(src.names) == len(SEL_TREE) and src.discovered is None
+
+
+class TestASelectionThatKeepsNothingSaysSo:
+    """Found while writing #30: the default ``require_all_filters=True``
+    turns a list of eight IDs into "a path containing all eight", which is
+    none of them. The run reported zero units and nothing said why. The
+    warning fires from ``RunPlan.filter``, so the review (cell 8, before the
+    models load) and the run both say it.
+    """
+
+    def _warnings(self, caplog):
+        return [r.getMessage() for r in caplog.records
+                if r.levelname == "WARNING"]
+
+    def test_the_review_warns(self, sel_recipe, sel_local, caplog):
+        cfg = _sel_cfg(sel_recipe, sel_local, path_filter=("nope",))
+        with caplog.at_level("WARNING", logger="deid_lab"):
+            BatchSource.from_config(cfg)
+        msgs = self._warnings(caplog)
+        assert msgs and "0 of 5" in msgs[0], msgs
+
+    def test_the_run_warns(self, sel_recipe, sel_local, caplog):
+        cfg = _sel_cfg(sel_recipe, sel_local, path_filter=("nope",))
+        with caplog.at_level("WARNING", logger="deid_lab"):
+            _run_plan(cfg)
+        assert any("0 of 5" in m for m in self._warnings(caplog))
+
+    def test_it_names_the_and_trap(self, sel_recipe, sel_local, caplog):
+        cfg = _sel_cfg(sel_recipe, sel_local, path_filter=("aaa", "mmm"),
+                       require_all_filters=True)
+        with caplog.at_level("WARNING", logger="deid_lab"):
+            BatchSource.from_config(cfg)
+        assert any("require_all_filters" in m for m in self._warnings(caplog))
+
+    def test_silent_when_something_is_kept(self, sel_recipe, sel_local,
+                                           caplog):
+        cfg = _sel_cfg(sel_recipe, sel_local, path_filter=("aaa",))
+        with caplog.at_level("WARNING", logger="deid_lab"):
+            BatchSource.from_config(cfg)
+        assert not [m for m in self._warnings(caplog) if "0 of" in m]
+
+    def test_silent_for_an_empty_batch(self, sel_recipe, tmp_path, caplog):
+        """0 of 0 is an empty input, not a selection problem."""
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        cfg = _sel_cfg(sel_recipe, str(empty), path_filter=("aaa",))
+        with caplog.at_level("WARNING", logger="deid_lab"):
+            BatchSource.from_config(cfg)
+        assert not [m for m in self._warnings(caplog) if "0 of" in m]
+
+
+class TestTheReviewOnlyTouchesSelectedFiles:
+    """The two harms of #30 that are not about correctness: cost and PHI.
+
+    30 objects, a selection of 3. Before the fix the review read all 30
+    headers -- on S3, 5,000 range requests to process 8 -- and printed every
+    patient's original identifiers to process 3.
+    """
+
+    N = 30
+    WANT = ("p03", "p17", "p29")
+
+    @pytest.fixture
+    def batch(self, s3):
+        for i in range(self.N):
+            put(s3, f"{SEL_PREFIX}p{i:02d}/IM001.dcm")
+        return s3
+
+    def _cfg(self, recipe):
+        return _sel_cfg(recipe, f"s3://{BUCKET}/{SEL_PREFIX}",
+                        path_filter=tuple(f"/{w}/" for w in self.WANT),
+                        require_all_filters=False)
+
+    def test_only_selected_headers_are_read(self, sel_recipe, batch):
+        from deid_lab.triage import survey_headers
+
+        requested = []
+
+        class Spy:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def get_object(self, **kw):
+                requested.append(kw["Key"])
+                return self._inner.get_object(**kw)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        src = BatchSource.from_config(self._cfg(sel_recipe),
+                                      s3_client=Spy(batch))
+        requested.clear()                       # discovery's own calls aside
+        survey_headers(src.names, src.header_reader, tags=["PatientID"])
+        folders = {k.split("/")[1] for k in requested}
+        assert folders == set(self.WANT), sorted(folders)
+
+    def test_the_pixel_sample_is_drawn_from_the_selection(self, sel_recipe,
+                                                          batch):
+        from deid_lab.triage import group_rows, survey_headers
+
+        cfg = self._cfg(sel_recipe)
+        src = BatchSource.from_config(cfg, s3_client=batch)
+        plan = _run_plan(cfg, s3_client=batch)
+        rows = survey_headers(src.names, src.header_reader,
+                              tags=["PatientID", "Manufacturer"])
+        sampled = {n for g in group_rows(rows) for n in g.sample(3)}
+        assert sampled and sampled <= set(plan.dicom)
+
+
+class TestSelectionIsReadInOnePlace:
+    """Structural. The five settings are read by ``RunConfig.selection`` and
+    nowhere else -- not in the runner, not in triage, not in the notebook.
+
+    #30 existed because two surfaces each decided which files to look at, and
+    only one of them had been told. ``to_pipeline_kwargs`` is the precedent:
+    a mapping written out by hand in two places is the thing that drifts. A
+    sixth selection setting added later has to go through ``selection()``,
+    and so reaches both surfaces at once.
+
+    The notebook is scanned too, for a specific reason: re-applying the
+    selection in a cell -- the workaround offered before this fix -- is
+    **not idempotent** (``start_index=10`` twice skips 20), so a notebook
+    doing it after the library does would silently look at the wrong files.
+    """
+
+    FIELDS = {"path_filter", "require_all_filters", "start_index",
+              "max_files", "file_indices"}
+    #: (qualified function, why it may read them)
+    ALLOWED = {
+        "RunConfig.selection": "the one reader",
+        "RunConfig.__post_init__": "normalises path_filter to a tuple; "
+                                   "does not select",
+    }
+
+    def _readers(self, tree):
+        found = set()
+
+        def visit(node, scope):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.ClassDef):
+                    visit(child, scope + [child.name])
+                elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    visit(child, scope + [child.name])
+                else:
+                    if (isinstance(child, ast.Attribute)
+                            and child.attr in self.FIELDS
+                            and isinstance(child.ctx, ast.Load)):
+                        found.add((".".join(scope[-2:]) or "<module>",
+                                   child.attr))
+                    visit(child, scope)
+
+        visit(tree, [])
+        return found
+
+    def test_the_package_reads_them_in_one_place(self):
+        root = pathlib.Path(__file__).resolve().parents[1] / "deid_lab"
+        offenders = []
+        for path in sorted(root.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for where, attr in self._readers(tree):
+                if where not in self.ALLOWED:
+                    offenders.append(f"{path.relative_to(root)}: {where} "
+                                     f"reads .{attr}")
+        assert not offenders, (
+            "selection settings read outside RunConfig.selection():\n  "
+            + "\n  ".join(offenders)
+            + "\nRoute them through cfg.selection() so the review and the run "
+              "cannot select differently (#30).")
+
+    def test_the_one_reader_reads_all_five(self):
+        """Or a field dropped from selection() would reach neither surface
+        and this class would still be satisfied."""
+        from deid_lab.runner import config as config_mod
+
+        tree = ast.parse(pathlib.Path(config_mod.__file__)
+                         .read_text(encoding="utf-8"))
+        read = {attr for where, attr in self._readers(tree)
+                if where == "RunConfig.selection"}
+        assert read == self.FIELDS, sorted(self.FIELDS - read)
+
+    def test_the_notebook_does_not_reapply_them(self):
+        import json
+
+        nb = (pathlib.Path(__file__).resolve().parents[1]
+              / "examples" / "configure_and_run.ipynb")
+        cells = json.loads(nb.read_text(encoding="utf-8-sig"))["cells"]
+        offenders = []
+        for i, c in enumerate(cells):
+            if c["cell_type"] != "code":
+                continue
+            for where, attr in self._readers(ast.parse("".join(c["source"]))):
+                offenders.append(f"cell {i} reads .{attr}")
+        assert not offenders, offenders

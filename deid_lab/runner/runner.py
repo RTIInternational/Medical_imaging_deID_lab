@@ -102,8 +102,16 @@ class RunPlan:
         The two pools are filtered independently and with the same indices,
         which is the existing behaviour: ``max_files=5`` yields up to five
         loose files *and* up to five archives.
+
+        ⚠️ **A selection that keeps nothing of a non-empty batch logs a
+        WARNING.** Found writing #30: the default ``require_all=True`` turns a
+        list of eight IDs into "a path containing all eight", which is none of
+        them, and the run reported zero units with nothing saying why. Warned
+        here rather than at a call site so the notebook's review -- cell 8,
+        before the models load -- and the run both say it. An empty batch is
+        not warned about: "0 of 0" is an input problem, not a selection one.
         """
-        return RunPlan(
+        narrowed = RunPlan(
             dicom=tuple(apply_filters_and_selection(
                 list(self.dicom), tuple(terms), require_all,
                 start_index, max_files, indices)),
@@ -114,6 +122,16 @@ class RunPlan:
             root=self.root,
             bucket=self.bucket,
         )
+        if (self.dicom or self.archives) and narrowed.is_empty:
+            hint = ""
+            if require_all and len(tuple(terms)) > 1:
+                hint = (" -- with require_all_filters=True a path must contain "
+                        "every term; for a list of IDs set "
+                        "require_all_filters=False")
+            logger.warning(
+                "Selection kept 0 of %d file(s) and 0 of %d archive(s)%s",
+                len(self.dicom), len(self.archives), hint)
+        return narrowed
 
     def units(self) -> List[Tuple[str, str]]:
         """``(kind, path)`` pairs in processing order: loose files, then
@@ -274,14 +292,11 @@ class DeidRunner:
         """Apply the config's own filters to *plan*.
 
         A convenience over :meth:`RunPlan.filter`, so the common case -- use
-        what the config says -- does not restate five arguments.
+        what the config says -- does not restate five arguments. Goes through
+        :meth:`RunConfig.selection`, which the notebook's review uses too
+        (defect #30): reading the fields here is how the two came to differ.
         """
-        cfg = self.config
-        return plan.filter(
-            terms=cfg.path_filter, require_all=cfg.require_all_filters,
-            start_index=cfg.start_index, max_files=cfg.max_files,
-            indices=cfg.file_indices,
-        )
+        return plan.filter(**self.config.selection())
 
     def run(self, plan: Optional[RunPlan] = None) -> RunResult:
         """Process *plan*, or discover-and-select one if none is given.

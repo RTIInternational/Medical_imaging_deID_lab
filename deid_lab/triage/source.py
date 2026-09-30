@@ -34,6 +34,7 @@ terminal tool and a notebook cell can each say it their own way. Same rule as
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 from dataclasses import dataclass
@@ -50,6 +51,7 @@ from deid_lab.runner.discovery import (
     make_s3_client,
     parse_s3_uri,
 )
+from deid_lab.runner.runner import RunPlan
 from deid_lab.triage.survey import local_header_reader, s3_header_reader
 
 logger = logging.getLogger(__name__)
@@ -81,16 +83,44 @@ class BatchSource:
     is_s3: bool = False
     bucket: Optional[str] = None
     prefix: Optional[str] = None
+    #: Loose files and archives discovery found **before** a config's
+    #: selection narrowed them. Set by :meth:`from_config`; ``None`` from
+    #: :func:`open_batch`, which selects nothing. The count is the point, as
+    #: with ``skipped``: "8 files" and "8 selected of 5,000" are different
+    #: facts, and a filter that matched the wrong thing looks like a small
+    #: prefix without it.
+    discovered: Optional[int] = None
+    discovered_archives: Optional[int] = None
 
     @classmethod
-    def from_config(cls, cfg, *, s3_client=None) -> "BatchSource":
-        """Open the input a :class:`~deid_lab.runner.config.RunConfig` names.
+    def from_config(cls, cfg, *, s3_client=None,
+                    apply_selection: bool = True) -> "BatchSource":
+        """Open the input a :class:`~deid_lab.runner.config.RunConfig` names,
+        narrowed to **the files that run will process, in the same order**.
 
         The form a notebook uses: one config cell already answers every
         question below, and re-typing five of its fields into ``open_batch``
         is how two sources of one fact start.
+
+        ⚠️ **Defect #30.** This forwarded the input, credentials,
+        ``exclude_dir`` and ``probe_magic``, and none of the five selection
+        settings. So the notebook's batch scan, header review and pixel
+        sample all looked at the whole input while the run processed the
+        selection: with ``path_filter`` narrowed to 8 of 5,000 patients, the
+        review read 5,000 headers, printed 5,000 patients' original IDs, and
+        sampled **none of the 8**. It now applies
+        :meth:`~deid_lab.runner.config.RunConfig.selection` through
+        :meth:`~deid_lab.runner.runner.RunPlan.filter` -- the same call
+        ``DeidRunner.select`` makes -- so the two cannot disagree. Order is
+        part of that: ``start_index`` and ``file_indices`` are positions,
+        which is why #31's sorted local discovery had to land first.
+
+        Args:
+            apply_selection: ``False`` returns the whole batch, for looking at
+                it before deciding how to narrow it. ``discovered`` is then
+                ``None``, since nothing was selected.
         """
-        return open_batch(
+        src = open_batch(
             cfg.input_path,
             s3_client=s3_client,
             aws_region=cfg.aws_region,
@@ -99,6 +129,13 @@ class BatchSource:
             exclude_dir=cfg.exclude_dir,
             probe_magic=cfg.probe_magic,
         )
+        if not apply_selection:
+            return src
+        plan = RunPlan(dicom=src.names, archives=src.archives,
+                       skipped=src.skipped).filter(**cfg.selection())
+        return dataclasses.replace(
+            src, names=plan.dicom, archives=plan.archives,
+            discovered=len(src.names), discovered_archives=len(src.archives))
 
     def __len__(self) -> int:
         return len(self.names)

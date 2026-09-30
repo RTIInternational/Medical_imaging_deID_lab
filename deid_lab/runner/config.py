@@ -290,6 +290,31 @@ class RunConfig:
         """
         return {name: getattr(self, name) for name in PIPELINE_FIELDS}
 
+    def selection(self) -> Dict[str, Any]:
+        """Which files a run processes, as :meth:`RunPlan.filter` takes it.
+
+        ⚠️ **The only place the five selection settings are read** (defect
+        #30). ``DeidRunner.select`` and ``BatchSource.from_config`` both call
+        ``plan.filter(**cfg.selection())``, so the notebook's review and the
+        run cannot select different files. Before this, the runner read the
+        fields itself and ``from_config`` forwarded none of them: with
+        ``path_filter`` narrowed to 8 of 5,000 patients, the review read 5,000
+        headers, printed 5,000 patients' IDs and sampled none of the 8.
+
+        ``tests/test_batch_source.py::TestSelectionIsReadInOnePlace`` fails if
+        any other function reads these fields, and if this one stops reading
+        all five. Written out by hand rather than built from a name list, as
+        :meth:`to_pipeline_kwargs` is, because the keys are ``filter``'s
+        parameter names, not the fields' -- ``path_filter`` is ``terms``.
+        """
+        return {
+            "terms": self.path_filter,
+            "require_all": self.require_all_filters,
+            "start_index": self.start_index,
+            "max_files": self.max_files,
+            "indices": self.file_indices,
+        }
+
     # ── validation ────────────────────────────────────────────────────────
     def validate(self, *, check_recipe_conformance: bool = True) -> Report:
         """Report every way this configuration is likely to disappoint.
