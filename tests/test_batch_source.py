@@ -515,9 +515,9 @@ SEL_TREE = ("z.dcm", "aaa/a.dcm", "aaa/b.dcm", "mmm/c.dcm", "mmm/draft_c.dcm")
 SEL_ZIPS = ("z.zip", "aaa/a.zip")
 SEL_PREFIX = "p/"
 
-#: Every shape of selection the notebook's config cell can express. Terms
-#: carry no path separator, so the same matrix is meaningful on both sides --
-#: a "/" in a term never matches a Windows path (see SEL_S3_ONLY).
+#: Every shape of selection the notebook's config cell can express, run on
+#: both sides. The slash-anchored case was S3-only until #33: a "/" in a term
+#: never matched a Windows path, so on local input it selected nothing.
 SELECTIONS = [
     ("no selection", {}),
     ("one term", {"path_filter": ("aaa",)}),
@@ -532,8 +532,8 @@ SELECTIONS = [
                             "require_all_filters": False,
                             "start_index": 1, "max_files": 2}),
     ("selects nothing", {"path_filter": ("nope",)}),
+    ("slash-anchored", {"path_filter": ("/aaa/",)}),
 ]
-SEL_S3_ONLY = [("slash-anchored", {"path_filter": ("/aaa/",)})]
 
 
 @pytest.fixture
@@ -611,8 +611,8 @@ class TestTheReviewFollowsTheRunsSelection:
         assert src.names == plan.dicom, label
         assert src.archives == plan.archives, label
 
-    @pytest.mark.parametrize("label,selection", SELECTIONS + SEL_S3_ONLY,
-                             ids=[s[0] for s in SELECTIONS + SEL_S3_ONLY])
+    @pytest.mark.parametrize("label,selection", SELECTIONS,
+                             ids=[s[0] for s in SELECTIONS])
     def test_s3_review_and_run_select_the_same_files(
             self, sel_recipe, sel_s3, label, selection):
         cfg = _sel_cfg(sel_recipe, f"s3://{BUCKET}/{SEL_PREFIX}", **selection)
@@ -771,6 +771,75 @@ class TestTheReviewOnlyTouchesSelectedFiles:
                               tags=["PatientID", "Manufacturer"])
         sampled = {n for g in group_rows(rows) for n in g.sample(3)}
         assert sampled and sampled <= set(plan.dicom)
+
+
+class TestSeparatorsMeanTheSameEverywhere:
+    """Defect #33. A ``path_filter`` term containing ``/`` never matched a
+    local Windows path.
+
+    The match was ``term.lower() in path.lower()`` on the raw strings, and a
+    Windows path is written with ``\\``. So ``"/12/"`` -- the anchoring that
+    keeps ``"12"`` from also matching ``112`` and ``1200`` -- selected 1 of 3
+    S3 keys and **0 of 3 local paths**, and ``"\\12\\"`` did the reverse. On
+    the real corpus every forward-slash term selected nothing, including a
+    two-segment ``Imaging_Phantom_FallTest/123789``. Found writing #30.
+
+    It is #32's defect in the other setting: #32 normalised separators for
+    ``exclude_dir`` on local input only. The rule is now one sentence --
+    **``/`` and ``\\`` mean the same in ``path_filter`` and ``exclude_dir``,
+    on local and S3** -- so a term means the same thing wherever it runs.
+    Case handling is unchanged and still differs by setting: ``path_filter``
+    ignores case, ``exclude_dir`` does not.
+    """
+
+    TERMS = ["/aaa/", "\\aaa\\", "aaa/b.dcm", "aaa\\b.dcm", "AAA/", "/mmm/draft"]
+
+    @staticmethod
+    def _rel_local(paths, root):
+        return sorted(os.path.relpath(p, root).replace(os.sep, "/")
+                      for p in paths)
+
+    @pytest.mark.parametrize("term", TERMS)
+    def test_a_term_selects_the_same_files_locally_and_on_s3(
+            self, sel_recipe, sel_local, sel_s3, term):
+        local = _run_plan(_sel_cfg(sel_recipe, sel_local, path_filter=(term,)))
+        remote = _run_plan(_sel_cfg(sel_recipe, f"s3://{BUCKET}/{SEL_PREFIX}",
+                                    path_filter=(term,)), s3_client=sel_s3)
+        got = self._rel_local(local.dicom, sel_local)
+        assert got, f"{term!r} selected nothing locally"
+        assert got == sorted(k[len(SEL_PREFIX):] for k in remote.dicom), term
+
+    @pytest.mark.parametrize("term", TERMS)
+    def test_the_review_agrees_locally(self, sel_recipe, sel_local, term):
+        """Non-empty on purpose. Before #33 the review and the run both
+        selected *nothing* for these terms -- and agreed. An agreement test
+        is satisfied by two empty lists."""
+        cfg = _sel_cfg(sel_recipe, sel_local, path_filter=(term,))
+        names = BatchSource.from_config(cfg).names
+        assert names, f"{term!r} selected nothing"
+        assert names == _run_plan(cfg).dicom
+
+    def test_anchoring_still_anchors(self, sel_recipe, sel_local):
+        """The point of the slash: "/aaa/" is the folder, not any path with
+        "aaa" in it. A normalisation that dropped separators instead of
+        unifying them would pass the parity tests and break this."""
+        (pathlib.Path(sel_local) / "xaaa").mkdir()
+        write_dataset(make_dataset(rows=8, cols=8),
+                      pathlib.Path(sel_local) / "xaaa" / "q.dcm")
+        plan = _run_plan(_sel_cfg(sel_recipe, sel_local, path_filter=("/aaa/",)))
+        assert self._rel_local(plan.dicom, sel_local) == ["aaa/a.dcm", "aaa/b.dcm"]
+
+    def test_exclude_dir_on_s3_takes_either_separator(self, sel_recipe, sel_s3):
+        """The S3 half of the one rule: #32 normalised local only."""
+        cfg = _sel_cfg(sel_recipe, f"s3://{BUCKET}/{SEL_PREFIX}",
+                       exclude_dir="aaa\\a")
+        plan = _run_plan(cfg, s3_client=sel_s3)
+        assert f"{SEL_PREFIX}aaa/a.dcm" not in plan.dicom
+        assert f"{SEL_PREFIX}aaa/b.dcm" in plan.dicom
+
+    def test_preflight_uses_the_same_rule_on_s3(self, sel_recipe):
+        cfg = _sel_cfg(sel_recipe, "s3://b/data/batch/", exclude_dir="data\\batch")
+        assert "self-excluding-prefix" in [f.check for f in cfg.validate().errors]
 
 
 class TestSelectionIsReadInOnePlace:

@@ -91,23 +91,37 @@ def is_archive_file(filename: str) -> bool:
     return any(fl.endswith(ext) for ext in ARCHIVE_EXTENSIONS)
 
 
+def _unify_separators(text: str) -> str:
+    """``\\`` as ``/``, so a path term means the same on every platform.
+
+    ⚠️ **The one rule for path matching (#32, #33): ``/`` and ``\\`` are the
+    same character in ``path_filter`` and ``exclude_dir``, on local input and
+    on S3.** A local path is written with the platform's separator and an S3
+    key never is, so without this a term's meaning depended on where it ran:
+    ``"/12/"`` selected the folder on S3 and **nothing at all** on Windows.
+    Unify, never strip -- ``"/aaa/"`` must still mean the folder ``aaa`` and
+    not ``xaaa``, which is what the separator is there to say.
+    """
+    return text.replace("\\", "/")
+
+
 def path_is_excluded(path: str, exclude_dir: Optional[str]) -> bool:
-    """Does *exclude_dir* exclude this local *path*?
+    """Does *exclude_dir* exclude this *path* or S3 key?
 
-    The semantics are :func:`list_s3_objects`'s -- a **case-sensitive
-    substring test against the whole path** -- with one deliberate
-    difference: separators are normalised to ``/`` on both sides. A local
-    path is written with the platform's separator and an S3 key never is, so
-    without this ``"redacted/aaa"`` would match on S3 and never on Windows.
+    A **case-sensitive substring test against the whole path**, with
+    separators unified (see :func:`_unify_separators`). Used by both
+    discovery functions and by preflight check #6 (``self-excluding-prefix``)
+    -- which must use the same test, or a value that excludes the whole input
+    under this matcher but not under a raw ``in`` would pass preflight and
+    then report an empty batch, the failure that check exists to prevent.
 
-    Shared with preflight check #6 (``self-excluding-prefix``), which must
-    use the same test: a value that excludes the whole input under this
-    matcher but not under a raw ``in`` would pass preflight and then report an
-    empty batch, which is the failure that check exists to prevent.
+    Case-sensitive, unlike ``path_filter``. That difference predates this and
+    is kept: S3 keys are case-sensitive, and an exclusion that removes more
+    than it names is the more dangerous way to be wrong.
     """
     if not exclude_dir:
         return False
-    return exclude_dir.replace("\\", "/") in path.replace("\\", "/")
+    return _unify_separators(exclude_dir) in _unify_separators(path)
 
 
 def discover_local_files(
@@ -188,7 +202,7 @@ def list_s3_objects(
             key = obj["Key"]
             if key.endswith("/"):
                 continue
-            if exclude_dir and exclude_dir in key:
+            if path_is_excluded(key, exclude_dir):
                 continue
             fname = os.path.basename(key)
             if is_archive_file(fname):
@@ -223,13 +237,24 @@ def apply_filters_and_selection(
     max_files: Optional[int],
     file_indices: Optional[str],
 ) -> List[str]:
-    """Apply path filters then index/count limits to a file list."""
+    """Apply path filters then index/count limits to a file list.
+
+    Path filters are **case-insensitive substrings with separators unified**
+    (see :func:`_unify_separators`). ⚠️ **Defect #33:** the separators were
+    not unified, so on a local Windows path ``"/12/"`` -- the anchoring that
+    stops ``"12"`` also matching ``112`` and ``1200`` -- selected nothing,
+    and every forward-slash term on the real corpus did the same.
+    """
     if path_filters:
-        terms = list(path_filters)
+        terms = [_unify_separators(t).lower() for t in path_filters]
+
+        def text(p: str) -> str:
+            return _unify_separators(p).lower()
+
         if require_all:
-            pool = [p for p in pool if all(t.lower() in p.lower() for t in terms)]
+            pool = [p for p in pool if all(t in text(p) for t in terms)]
         else:
-            pool = [p for p in pool if any(t.lower() in p.lower() for t in terms)]
+            pool = [p for p in pool if any(t in text(p) for t in terms)]
 
     if file_indices is not None:
         indices = [int(i.strip()) for i in file_indices.split(",") if i.strip()]

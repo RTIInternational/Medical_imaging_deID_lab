@@ -584,14 +584,10 @@ def _exclude_dir_does_not_exclude_everything(cfg: RunConfig):
     """
     if not cfg.exclude_dir or not cfg.input_path:
         return []
-    # The same matcher discovery uses, on each side. Locally that normalises
-    # separators (#32); a raw `in` would miss "data/batch" against a Windows
-    # "C:\data\batch", pass preflight, and then report an empty batch.
-    if cfg.is_s3_input:
-        excludes_everything = cfg.exclude_dir in cfg.input_path
-    else:
-        excludes_everything = path_is_excluded(cfg.input_path, cfg.exclude_dir)
-    if excludes_everything:
+    # The same matcher discovery uses, local and S3 alike (#32, #33). A raw
+    # `in` would miss "data/batch" against a Windows "C:\data\batch", pass
+    # preflight, and then report an empty batch.
+    if path_is_excluded(cfg.input_path, cfg.exclude_dir):
         return [Finding(
             "self-excluding-prefix", ERROR,
             f"exclude_dir {cfg.exclude_dir!r} appears in the input path "
