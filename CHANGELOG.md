@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-A ten-phase refactor of the 0.1.0 pipeline. Twenty-seven defects were found and
-twenty-five fixed; the test suite went from 145 to roughly 1,800. Nothing here
-is released yet.
+A ten-phase refactor of the 0.1.0 pipeline. Thirty-three defects were found and
+thirty fixed; the test suite went from 145 to roughly 1,950. Nothing here is
+released yet.
 
 ### Added
 
@@ -37,6 +37,14 @@ is released yet.
   and on YBR.
 - Progress as events (`deid_lab/observer.py`) rather than rendering, so a
   renderer that raises cannot fail a run.
+- **A warning when a selection keeps nothing.** `require_all_filters=True` is
+  the default, and with a list of IDs it means "a path containing every ID" —
+  none of them. The run reported zero units and nothing said why. The warning
+  names that cause, and in the notebook it appears before the models load.
+- `BatchSource.from_config(cfg, apply_selection=False)` surveys a whole batch
+  before deciding how to narrow it, and `BatchSource.discovered` reports what
+  a selection narrowed from, so "8 selected of 5,000" reads differently from
+  "8 files".
 
 ### Fixed
 
@@ -62,6 +70,26 @@ is released yet.
 - A date like `05NOV03` — a routine OCR reading with the spaces lost — matched
   no pattern and stayed on the image.
 - `18991231` scrubbed to `00000101`, losing the real year.
+- **The notebook's review looked at different files from the run.** Its batch
+  scan, header review and pixel sample ignored every selection setting, so a
+  run narrowed to 8 patients of 5,000 read 5,000 headers, printed 5,000
+  patients' original identifiers, and drew its pixel sample from files the
+  run would never touch — none of the 8. The review now follows the same
+  selection as the run, in the same order.
+- **`exclude_dir` did nothing on local input**, for the run or the review,
+  though its help text said it skipped local paths. Output written inside its
+  own input was picked up and processed again by the next run.
+- **Local files were listed in filesystem order**, which differs between
+  machines, so `start_index`, `max_files` and `file_indices` could pick
+  different files on another machine — and a resumed run resume somewhere
+  else. S3 listings were already sorted.
+- **A `path_filter` term containing `/` never matched a local Windows path**,
+  so anchoring an ID as `"/12/"` — the way to stop `"12"` also matching `112`
+  — selected nothing locally.
+- **The notebook's last cell failed on its own default configuration.** With
+  no audit directory set, the report cell raised, at the end of a completed
+  run; and the cell listing failed files read a field that does not exist, so
+  it raised exactly when there was a failure to explain.
 
 ### Changed
 
@@ -78,6 +106,14 @@ is released yet.
   comment "Remove this when tests are added"; there were 1,780.
 - `requires-python` is `>=3.10`. It claimed `>=3.9`, which could never have
   installed: `pydicom>=3.0.2` itself requires 3.10.
+- ⚠️ **Local runs that use `start_index`, `max_files` or `file_indices` now
+  count files in sorted order.** An index worked out against the old order
+  selects a different file. S3 runs are unaffected.
+- ⚠️ **Local runs that set `exclude_dir` now exclude those paths.**
+- **`/` and `\` mean the same in `path_filter` and `exclude_dir`**, on local
+  input and on S3. On S3 the only change is that a value containing `\` now
+  matches `/`, where before it matched nothing. `path_filter` still ignores
+  case; `exclude_dir` still does not.
 
 ### Removed
 

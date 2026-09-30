@@ -300,6 +300,71 @@ class TestItSaysWhatItCannotDo:
         assert "left on image" in whole or "left on the image" in whole
 
 
+# ─────────────────────────────────────────────────── defects #30, #33 ──
+class TestTheReviewIsTheRunsSelection:
+    """The notebook half of #30. The library now applies the selection in
+    ``BatchSource.from_config``; these pin that the notebook lets it.
+
+    ⚠️ The dangerous regression is a notebook cell that *re-applies* the
+    selection -- the workaround offered before the fix. ``start_index`` and
+    ``file_indices`` are positions, so applying them twice selects different
+    files. ``test_batch_source.py::TestSelectionIsReadInOnePlace`` fails any
+    notebook cell that reads the five settings; this class covers the
+    opposite mistake, a cell that opts out of the library's selection.
+    """
+
+    def _from_config_call(self) -> ast.Call:
+        tree = ast.parse(code_cells()[cell_containing("BatchSource.from_config(")])
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) \
+                    and getattr(node.func, "attr", None) == "from_config":
+                return node
+        pytest.fail("no BatchSource.from_config(...) call")
+
+    def test_the_review_does_not_opt_out_of_the_selection(self):
+        call = self._from_config_call()
+        opted_out = [kw for kw in call.keywords if kw.arg == "apply_selection"
+                     and not (isinstance(kw.value, ast.Constant)
+                              and kw.value.value is True)]
+        assert not opted_out, (
+            "cell 8 passes apply_selection -- the review would then survey the "
+            "whole input while the run processes the selection (#30)")
+
+    def test_the_narrowing_is_printed(self):
+        """"8 selected of 5,000" -- or a wrong filter reads as a small batch."""
+        source = code_cells()[cell_containing("BatchSource.from_config(")]
+        read = {n.attr for n in ast.walk(ast.parse(source))
+                if isinstance(n, ast.Attribute)}
+        assert {"discovered", "discovered_archives"} <= read
+
+    def test_the_whole_batch_view_is_documented(self):
+        whole = "\n".join("".join(c["source"]) for c in cells()
+                          if c["cell_type"] == "markdown")
+        assert "apply_selection=False" in whole
+
+    def test_the_file_indices_example_actually_parses(self):
+        """The comment said ``e.g. "0,3,7-9"`` and ranges were never
+        supported -- ``int("7-9")`` raises. A documented example is a claim
+        about the code, so it is run."""
+        from deid_lab.runner.discovery import apply_filters_and_selection
+
+        line = next(ln for ln in "".join(cells()[4]["source"]).splitlines()
+                    if ln.lstrip().startswith("file_indices="))
+        match = re.search(r'e\.g\.\s*"([^"]+)"', line)
+        assert match, f"no example on the file_indices line: {line!r}"
+        pool = [f"f{i}" for i in range(20)]
+        apply_filters_and_selection(pool, (), True, 0, None, match.group(1))
+
+    def test_the_path_filter_comment_says_separators_are_the_same(self):
+        """#33: the anchoring advice ("/12/") only works because of it."""
+        comment = " ".join(
+            ln.strip().lstrip("#").strip()
+            for ln in "".join(cells()[4]["source"]).splitlines()
+            if "path_filter=" in ln or ln.strip().startswith("# Case-blind")
+            or ln.strip().startswith('# so "/12/"'))
+        assert "/12/" in comment and "\\" in comment
+
+
 # ──────────────────────────────────────────────────────── defect #29 ──
 def _audit_item_names(tree: ast.AST) -> set[str]:
     """Names bound to a single :class:`FileAuditLog`, one hop deep.
