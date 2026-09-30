@@ -346,3 +346,94 @@ class TestTheArchitectureListIsReal:
             if d.is_dir() and not d.name.startswith("_") and d.name != "tests"
         }
         assert actual <= listed, f"subpackages missing from the README: {actual - listed}"
+
+
+# ───────────────────────────────────────────────────────────── the notebook ──
+EXAMPLES = PKG_ROOT / "examples"
+
+
+def shipped_notebooks() -> set[str]:
+    """Supported notebooks: ``examples/*.ipynb``, excluding ``archive/``.
+
+    Not a recursive glob. ``examples/archive/`` holds the twelve notebooks 7j
+    retired, and they are unsupported by design -- sweeping them in would
+    demand the README document what it exists to say is gone.
+    """
+    return {
+        f"examples/{p.name}"
+        for p in EXAMPLES.glob("*.ipynb")
+        if not p.name.startswith(".")
+    }
+
+
+class TestTheNotebookIsFindable:
+    """The README must name the notebook that configures a run.
+
+    ⚠️ **This is the gap the other four checks in this file could not see.**
+    9d guarded the option reference, the two CSV schemas, the architecture list
+    and the Python examples -- every section that *was* there. It could not
+    notice a section that was **absent**: the README never named
+    ``examples/configure_and_run.ipynb`` at all, though CLAUDE.md calls it the
+    source of truth for how a run is configured and 7j retired the twelve
+    notebooks that used to be the answer.
+
+    A reader arriving at the public front page had the CLI and a Python
+    snippet, and no way to learn the notebook existed. Found on 2026-09-30 by
+    grepping the README for it, after the whole plan was complete and
+    published.
+
+    The direction is the same as everywhere else in this file: *code → docs*.
+    "The README names a notebook that exists" would pass if the notebook were
+    renamed and the README left behind. **"Every notebook that ships is named"**
+    is the one that fails.
+    """
+
+    def test_there_is_exactly_one_supported_notebook(self):
+        """7i's premise. Two would mean the consolidation had come undone."""
+        assert shipped_notebooks() == {"examples/configure_and_run.ipynb"}, (
+            "examples/ should hold exactly one notebook; the rest live in "
+            f"examples/archive/. Found: {sorted(shipped_notebooks())}"
+        )
+
+    def test_every_shipped_notebook_is_named_in_the_readme(self):
+        text = readme()
+        missing = [n for n in shipped_notebooks() if n not in text]
+        assert not missing, (
+            f"the README does not name these notebooks: {missing}. It is the "
+            "public repository's front page and the notebook is how a run is "
+            "configured, so a reader who never opens the CLI reference has to "
+            "be able to find it."
+        )
+
+    def test_the_named_notebook_exists(self):
+        """The reverse direction, so a rename cannot leave a dead reference."""
+        named = set(re.findall(r"examples/[\w./-]+\.ipynb", readme()))
+        assert named, "the README names no notebook at all"
+        missing = [n for n in named if not (PKG_ROOT / n).exists()]
+        assert not missing, f"the README names notebooks that do not exist: {missing}"
+
+    def test_the_readme_says_the_archive_is_unsupported(self):
+        """Naming the archive without that word invites someone to open one."""
+        text = readme().lower()
+        assert "examples/archive/" in text, "the README does not mention the archive"
+        window = text[text.index("examples/archive/"):][:400]
+        assert "retired" in window or "unsupported" in window, (
+            "the README mentions examples/archive/ but does not say it is "
+            "retired or unsupported"
+        )
+
+    def test_the_phi_warning_survives(self):
+        """The notebook's outputs are PHI, and the README now says so.
+
+        Documenting the notebook without this is worse than not documenting
+        it: it tells a reader to run a thing whose outputs print original tag
+        values and render burned-in patient banners.
+        """
+        text = readme()
+        start = text.find("### The notebook")
+        assert start != -1, "the README has no notebook section"
+        section = text[start:start + 2000]
+        for phrase in ("PHI", "Clear all outputs", "REVIEW_DIR"):
+            assert phrase in section, (
+                f"the notebook section does not mention {phrase!r}"
+            )

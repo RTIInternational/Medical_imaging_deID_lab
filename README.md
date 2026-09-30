@@ -62,6 +62,40 @@ deid-lab redact --recipe recipes/my_recipe.dicom --input ./input_files --output 
 deid-lab report --audit-dir ./output_files/audit --output report.csv
 ```
 
+### The notebook
+
+**[`examples/configure_and_run.ipynb`](examples/configure_and_run.ipynb) is the
+source of truth for how a run is configured.** There is exactly one
+configuration cell; everything below it reads that cell and nothing else.
+
+Before it writes anything, it looks: groups the batch by layout from one cheap
+header read per file, reviews what the recipe's tags actually hold, and renders
+a sample of OCR findings for your eye — using the *same* engine and classifier
+the run will use, not a second configuration of them. Then it stops, so you can
+decide whether the settings are right.
+
+Header work and pixel work are separate axes, and either can be switched off:
+`header_mode` is `off` / `review` / `redact`, `pixel_mode` is `off` / `review` /
+`mark` / `redact`, and `pixel_scope` chooses `pii` or `all_text` for whichever
+is in force.
+
+Every setting in the notebook has a command-line equivalent, and that is a
+tested property rather than an intention — a pipeline setting added without one
+fails the suite. So the notebook is a convenience, not a capability.
+
+> ⚠️ **Its outputs are PHI.** The header review prints original tag values; the
+> pixel review displays pictures of burned-in patient banners and lists what OCR
+> read off them. **Clear all outputs before saving the file**, and keep
+> `REVIEW_DIR` outside any git repository — the notebook refuses to proceed
+> otherwise.
+>
+> **A clean pixel review does not mean there is no PHI.** Text the OCR never
+> read is indistinguishable, in a report, from text that is not there.
+
+Everything in `examples/archive/` is retired and unsupported: each of those
+notebooks carried its own copy of the pipeline and they had drifted apart from
+each other and from the library.
+
 ## CLI Reference
 
 The CLI provides three commands: **`scan`**, **`redact`**, and **`report`**.
