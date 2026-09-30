@@ -128,9 +128,12 @@ def open_batch(
     **Names are sorted**, both branches. A triage pass gets repeated and
     compared with the one before, and callers select by index -- an order that
     depends on which range request returned first makes "sample three from
-    each layout" pick different files every run. ``list_s3_objects`` already
-    sorts for that reason; ``discover_local_files`` returns ``os.walk`` order,
-    so the sort is load-bearing on the local side.
+    each layout" pick different files every run. Both discovery functions
+    sort, so this branch does not sort again: ``list_s3_objects`` since Phase
+    0b, ``discover_local_files`` since defect #31. Before #31 this module
+    sorted its own copy and the run did not, so the two listed a local batch
+    in different orders and index selection picked different files in each.
+    One sort, in discovery, is what keeps them the same list.
 
     Raises ``NotADirectoryError`` for a local path that is not a directory.
     ``os.walk`` yields nothing for a path that does not exist, so without this
@@ -162,11 +165,11 @@ def _open_local(where: str) -> BatchSource:
     logger.info("Opened %s: %d DICOM file(s), %d archive(s)",
                 where, len(dicom), len(archives))
     return BatchSource(
-        names=tuple(sorted(dicom)),
+        names=tuple(dicom),
         header_reader=local_header_reader(),
         load=_local_loader(),
         label=where,
-        archives=tuple(sorted(archives)),
+        archives=tuple(archives),
     )
 
 

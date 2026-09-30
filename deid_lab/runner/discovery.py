@@ -92,7 +92,22 @@ def is_archive_file(filename: str) -> bool:
 
 
 def discover_local_files(root_dir: str) -> Tuple[List[str], List[str]]:
-    """Walk *root_dir* and return ``(dicom_files, archive_files)``."""
+    """Walk *root_dir* and return ``(dicom_files, archive_files)``, **sorted**.
+
+    ⚠️ **Defect #31.** This returned ``os.walk`` order, and that order is the
+    filesystem's: a directory's own files come before its subdirectories, and
+    on Linux ext4 entries arrive in hash order rather than by name. Selection
+    slices this list by index, so ``start_index``, ``max_files`` and
+    ``file_indices`` picked files that depended on the machine -- a resumed
+    run could resume somewhere else. :func:`list_s3_objects` has sorted for
+    exactly this reason since Phase 0b; the local branch never did.
+
+    It also made the run and the notebook's review disagree. The review
+    sorted its own copy, so with ``max_files=2`` on a tree holding ``b.dcm``
+    beside ``a/``, the run took ``b.dcm, a/y.dcm`` and the review looked at
+    ``a/y.dcm, a/z.dcm``. Sorting here, once, fixes every caller -- the run,
+    :func:`deid_lab.triage.open_batch` and ``tools/check_box_rules.py``.
+    """
     dicom_files: list[str] = []
     archive_files: list[str] = []
     for root, _dirs, files in os.walk(root_dir):
@@ -102,7 +117,7 @@ def discover_local_files(root_dir: str) -> Tuple[List[str], List[str]]:
                 archive_files.append(fpath)
             elif is_dicom_file(fpath):
                 dicom_files.append(fpath)
-    return dicom_files, archive_files
+    return sorted(dicom_files), sorted(archive_files)
 
 
 def list_s3_objects(

@@ -276,6 +276,98 @@ class TestDiscovery:
         runner.run(runner.select(runner.discover()))
 
 
+# ───────────────────────────────────────────────────────────── defect #31 ──
+@pytest.fixture
+def walk_trap(tmp_path):
+    """A tree whose ``os.walk`` order is not its sorted order.
+
+    ``os.walk`` yields a directory's own files before descending into its
+    subdirectories, so ``z.dcm`` in the root comes out ahead of ``aaa/a.dcm``
+    below it. A flat fixture cannot show this: NTFS returns a single
+    directory in roughly alphabetical order already, so the sort and its
+    absence look the same. The archives are there because ``RunPlan.filter``
+    slices them by index too.
+    """
+    d = tmp_path / "in"
+    for rel in ("z.dcm", "aaa/a.dcm", "aaa/b.dcm", "mmm/c.dcm"):
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        write_dataset(make_dataset(rows=8, cols=8), d / rel)
+    (d / "z.zip").write_bytes(b"PK\x03\x04")
+    (d / "aaa" / "a.zip").write_bytes(b"PK\x03\x04")
+    walked = [os.path.join(r, f) for r, _d, fs in os.walk(d) for f in fs
+              if f.endswith(".dcm")]
+    assert walked != sorted(walked), "fixture cannot show the difference"
+    return str(d)
+
+
+def _reversed_walk(real_walk):
+    """``os.walk`` as a filesystem with no alphabetical habit might return it.
+
+    On Linux ext4 a directory's entries come back in hash order, not name
+    order, so the run's file order depended on which machine it ran on. This
+    reverses both the directories and each one's files -- as far from sorted
+    as a walk can get while still being a valid walk.
+    """
+    def walk(top, *args, **kwargs):
+        return [(root, dirs, list(reversed(files)))
+                for root, dirs, files in reversed(list(real_walk(top, *args,
+                                                                 **kwargs)))]
+    return walk
+
+
+class TestLocalDiscoveryIsSorted:
+    """Defect #31. The run listed local files in ``os.walk`` order.
+
+    ``list_s3_objects`` sorts, and says why in its docstring: selection slices
+    the list by index, so an unstable order makes ``--start-index`` and
+    ``--file-indices`` pick different files. The local branch never got the
+    same treatment. Found on 2026-09-30 while planning #30, by noticing that
+    the review sorted and the run did not -- with ``max_files=2`` the run took
+    ``b.dcm, a/y.dcm`` and the review ``a/y.dcm, a/z.dcm``.
+
+    It is not only a disagreement between two surfaces. ``os.walk`` order is
+    the filesystem's, so a local run resumed with ``start_index`` on a
+    different machine could resume on a different file.
+    """
+
+    def _plan(self, recipe, in_dir):
+        return DeidRunner(_cfg(recipe, in_dir, None),
+                          observer=NullObserver()).discover()
+
+    def test_the_run_lists_local_files_sorted(self, recipe, walk_trap):
+        plan = self._plan(recipe, walk_trap)
+        assert list(plan.dicom) == sorted(plan.dicom)
+        assert list(plan.archives) == sorted(plan.archives)
+
+    def test_the_order_does_not_depend_on_the_filesystem(
+            self, recipe, walk_trap, monkeypatch):
+        expected = self._plan(recipe, walk_trap)
+        monkeypatch.setattr(os, "walk", _reversed_walk(os.walk))
+        shuffled = self._plan(recipe, walk_trap)
+        assert shuffled.dicom == expected.dicom
+        assert shuffled.archives == expected.archives
+
+    def test_a_resume_lands_on_the_same_files_whatever_the_walk(
+            self, recipe, walk_trap, monkeypatch):
+        """The concrete harm: ``start_index`` resuming somewhere else."""
+        expected = self._plan(recipe, walk_trap).filter(start_index=1,
+                                                        max_files=2)
+        monkeypatch.setattr(os, "walk", _reversed_walk(os.walk))
+        resumed = self._plan(recipe, walk_trap).filter(start_index=1,
+                                                       max_files=2)
+        assert resumed.dicom == expected.dicom
+
+    def test_the_run_and_the_review_list_a_batch_identically(
+            self, recipe, walk_trap):
+        """The disagreement that exposed it, pinned directly."""
+        from deid_lab.triage import open_batch
+
+        plan = self._plan(recipe, walk_trap)
+        src = open_batch(walk_trap)
+        assert plan.dicom == src.names
+        assert plan.archives == src.archives
+
+
 # ───────────────────────────────────────────────────────────────────────────
 class TestRunning:
 
