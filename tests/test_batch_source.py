@@ -653,11 +653,19 @@ class TestTheReviewFollowsTheRunsSelection:
 
     def test_the_narrowing_is_reported(self, sel_recipe, sel_local):
         """"8 selected of 5,000 found", not "8 files" -- a wrong filter and a
-        small prefix must not read the same."""
+        small prefix must not read the same.
+
+        Since #35 ``path_filter`` narrows at listing, so its share of the
+        narrowing is ``matched`` of ``listed``; ``discovered`` is what the
+        positional settings then narrowed from."""
         cfg = _sel_cfg(sel_recipe, sel_local, path_filter=("aaa",))
         src = BatchSource.from_config(cfg)
-        assert len(src.names) == 2 and src.discovered == len(SEL_TREE)
-        assert len(src.archives) == 1 and src.discovered_archives == 2
+        assert len(src.names) == 2 and len(src.archives) == 1
+        assert (src.matched, src.listed) == (3, len(SEL_TREE) + len(SEL_ZIPS))
+        cfg = _sel_cfg(sel_recipe, sel_local, start_index=1)
+        src = BatchSource.from_config(cfg)
+        assert src.discovered == len(SEL_TREE)
+        assert src.discovered_archives == len(SEL_ZIPS)
 
     def test_open_batch_itself_selects_nothing(self, sel_local):
         """The low-level entry point stays raw; ``tools/inspect_batch.py``
@@ -678,18 +686,22 @@ class TestASelectionThatKeepsNothingSaysSo:
         return [r.getMessage() for r in caplog.records
                 if r.levelname == "WARNING"]
 
+    #: Since #35 a filter matching nothing is caught at listing, where the
+    #: count is names listed -- five files and two archives -- not DICOMs.
+    LISTED = "0 of 7"
+
     def test_the_review_warns(self, sel_recipe, sel_local, caplog):
         cfg = _sel_cfg(sel_recipe, sel_local, path_filter=("nope",))
         with caplog.at_level("WARNING", logger="deid_lab"):
             BatchSource.from_config(cfg)
         msgs = self._warnings(caplog)
-        assert msgs and "0 of 5" in msgs[0], msgs
+        assert msgs and self.LISTED in msgs[0], msgs
 
     def test_the_run_warns(self, sel_recipe, sel_local, caplog):
         cfg = _sel_cfg(sel_recipe, sel_local, path_filter=("nope",))
         with caplog.at_level("WARNING", logger="deid_lab"):
             _run_plan(cfg)
-        assert any("0 of 5" in m for m in self._warnings(caplog))
+        assert any(self.LISTED in m for m in self._warnings(caplog))
 
     def test_it_names_the_and_trap(self, sel_recipe, sel_local, caplog):
         cfg = _sel_cfg(sel_recipe, sel_local, path_filter=("aaa", "mmm"),
@@ -926,3 +938,222 @@ class TestSelectionIsReadInOnePlace:
             for where, attr in self._readers(ast.parse("".join(c["source"]))):
                 offenders.append(f"cell {i} reads .{attr}")
         assert not offenders, offenders
+
+
+# ───────────────────────────────────────────────────────────── defect #35 ──
+class TestOnlyMatchingNamesAreProbed:
+    """Defect #35. ``path_filter`` ran after the magic-byte probe.
+
+    Reported 2026-10-01: narrowed to a handful of patients, the run logged
+    ``Probing 480844 unrecognised keys for DICOM magic bytes`` -- one range
+    request per key under the prefix, in the review and again in the run,
+    for files the selection discarded a moment later. Discovery listed,
+    classified and probed everything; selection came afterwards.
+
+    ``path_filter`` is a test on the name alone and the probe is per key, so
+    filtering first selects **exactly the same files** and probes only the
+    ones that can be kept. The positional settings -- ``start_index``,
+    ``max_files``, ``file_indices`` -- count DICOMs, so they still need the
+    probe's answer and stay where they were.
+
+    Every key here is extension-less, the dominant form in the target data,
+    so name-based detection classifies none of them and every listed key
+    reaches the probe unless the filter stops it first.
+    """
+
+    N = 30
+    WANT = ("p03", "p17", "p29")
+
+    @pytest.fixture
+    def batch(self, s3):
+        for i in range(self.N):
+            put(s3, f"{SEL_PREFIX}p{i:02d}/IMG00412123")
+            put(s3, f"{SEL_PREFIX}p{i:02d}/NOTES", b"not a dicom")
+        return s3
+
+    @pytest.fixture
+    def local(self, tmp_path):
+        d = tmp_path / "flat"
+        for i in range(self.N):
+            (d / f"p{i:02d}").mkdir(parents=True)
+            (d / f"p{i:02d}" / "IMG00412123").write_bytes(a_file())
+            (d / f"p{i:02d}" / "NOTES").write_bytes(b"not a dicom")
+        return str(d)
+
+    def _sel(self):
+        return {"path_filter": tuple(f"/{w}/" for w in self.WANT),
+                "require_all_filters": False}
+
+    def _s3_cfg(self, recipe, **selection):
+        return _sel_cfg(recipe, f"s3://{BUCKET}/{SEL_PREFIX}",
+                        **(self._sel() if not selection else selection))
+
+    @staticmethod
+    def _spy(inner, probed):
+        class Spy:
+            def get_object(self, **kw):
+                if "Range" in kw:
+                    probed.append(kw["Key"])
+                return inner.get_object(**kw)
+
+            def __getattr__(self, name):
+                return getattr(inner, name)
+
+        return Spy()
+
+    @staticmethod
+    def _folders(names):
+        return {pathlib.PurePosixPath(n.replace("\\", "/")).parent.name
+                for n in names}
+
+    # ── the cost ─────────────────────────────────────────────────────────
+    def test_the_review_probes_only_matching_keys(self, sel_recipe, batch):
+        probed = []
+        src = BatchSource.from_config(self._s3_cfg(sel_recipe),
+                                      s3_client=self._spy(batch, probed))
+        assert self._folders(probed) == set(self.WANT), sorted(probed)
+        assert len(probed) == 2 * len(self.WANT)
+        assert self._folders(src.names) == set(self.WANT)
+
+    def test_the_run_probes_only_matching_keys(self, sel_recipe, batch):
+        probed = []
+        plan = _run_plan(self._s3_cfg(sel_recipe),
+                         s3_client=self._spy(batch, probed))
+        assert self._folders(probed) == set(self.WANT), sorted(probed)
+        assert self._folders(plan.dicom) == set(self.WANT)
+
+    def test_a_local_run_opens_only_matching_files(self, sel_recipe, local,
+                                                   monkeypatch):
+        """The local probe opens the file; on a mounted share that is the
+        same cost in another form."""
+        from deid_lab.runner import discovery
+
+        opened = []
+        real = discovery.is_dicom_file
+
+        def spy(path):
+            opened.append(path)
+            return real(path)
+
+        monkeypatch.setattr(discovery, "is_dicom_file", spy)
+        cfg = _sel_cfg(sel_recipe, local, **self._sel())
+        plan = _run_plan(cfg)
+        assert self._folders(opened) == set(self.WANT), sorted(opened)
+        opened.clear()
+        src = BatchSource.from_config(cfg)
+        assert self._folders(opened) == set(self.WANT), sorted(opened)
+        assert src.names == plan.dicom and len(plan.dicom) == len(self.WANT)
+
+    def test_surveying_the_whole_batch_still_probes_everything(
+            self, sel_recipe, batch):
+        """``apply_selection=False`` exists to see beyond the selection."""
+        probed = []
+        BatchSource.from_config(self._s3_cfg(sel_recipe),
+                                s3_client=self._spy(batch, probed),
+                                apply_selection=False)
+        assert len(probed) == 2 * self.N
+
+    # ── the answer does not change ───────────────────────────────────────
+    @pytest.mark.parametrize("label,selection", SELECTIONS,
+                             ids=[s[0] for s in SELECTIONS])
+    def test_the_same_files_as_filtering_afterwards_s3(
+            self, sel_recipe, sel_s3, label, selection):
+        """The reference is the old order -- discover everything, then
+        filter -- built from ``open_batch``, which applies no filter."""
+        from deid_lab.runner.runner import RunPlan
+
+        uri = f"s3://{BUCKET}/{SEL_PREFIX}"
+        cfg = _sel_cfg(sel_recipe, uri, **selection)
+        raw = open_batch(uri, s3_client=sel_s3)
+        want = RunPlan(dicom=raw.names, archives=raw.archives).filter(
+            **cfg.selection())
+        plan = _run_plan(cfg, s3_client=sel_s3)
+        src = BatchSource.from_config(cfg, s3_client=sel_s3)
+        assert plan.dicom == want.dicom and plan.archives == want.archives, label
+        assert src.names == want.dicom and src.archives == want.archives, label
+
+    @pytest.mark.parametrize("label,selection", SELECTIONS,
+                             ids=[s[0] for s in SELECTIONS])
+    def test_the_same_files_as_filtering_afterwards_local(
+            self, sel_recipe, sel_local, label, selection):
+        from deid_lab.runner.runner import RunPlan
+
+        cfg = _sel_cfg(sel_recipe, sel_local, **selection)
+        raw = open_batch(sel_local)
+        want = RunPlan(dicom=raw.names, archives=raw.archives).filter(
+            **cfg.selection())
+        plan = _run_plan(cfg)
+        src = BatchSource.from_config(cfg)
+        assert plan.dicom == want.dicom and plan.archives == want.archives, label
+        assert src.names == want.dicom and src.archives == want.archives, label
+
+    def test_and_on_the_extensionless_batch(self, sel_recipe, batch):
+        """Non-empty, and through the probe: the matrix above uses ``.dcm``
+        names, which name-based detection decides without one."""
+        from deid_lab.runner.runner import RunPlan
+
+        uri = f"s3://{BUCKET}/{SEL_PREFIX}"
+        cfg = self._s3_cfg(sel_recipe)
+        raw = open_batch(uri, s3_client=batch)
+        want = RunPlan(dicom=raw.names, archives=raw.archives).filter(
+            **cfg.selection())
+        assert want.dicom
+        assert _run_plan(cfg, s3_client=batch).dicom == want.dicom
+        assert BatchSource.from_config(cfg, s3_client=batch).names == want.dicom
+
+    # ── what it says ─────────────────────────────────────────────────────
+    def test_the_review_reports_what_the_filter_matched(self, sel_recipe,
+                                                        batch):
+        """"6 of 60 listed" -- the narrowing still has to be visible, now
+        that the unmatched names are never classified."""
+        src = BatchSource.from_config(self._s3_cfg(sel_recipe),
+                                      s3_client=batch)
+        assert (src.listed, src.matched) == (2 * self.N, 2 * len(self.WANT))
+
+    def test_the_run_reports_what_the_filter_matched(self, sel_recipe, batch):
+        from deid_lab.observer import NullObserver
+        from deid_lab.runner import DeidRunner
+
+        plan = DeidRunner(self._s3_cfg(sel_recipe), observer=NullObserver(),
+                          s3_client=batch).discover()
+        assert (plan.listed, plan.matched) == (2 * self.N, 2 * len(self.WANT))
+        assert (plan.listed, plan.matched) == (
+            plan.filter(start_index=1).listed, plan.filter(start_index=1).matched)
+
+    def test_no_filter_reports_no_match_count(self, sel_recipe, batch):
+        src = BatchSource.from_config(_sel_cfg(
+            sel_recipe, f"s3://{BUCKET}/{SEL_PREFIX}"), s3_client=batch)
+        assert src.listed == 2 * self.N and src.matched is None
+
+    def test_the_probe_log_counts_only_matching_keys(self, sel_recipe, batch,
+                                                     caplog):
+        """The line the operator reported, which is how they will check."""
+        with caplog.at_level("INFO", logger="deid_lab"):
+            BatchSource.from_config(self._s3_cfg(sel_recipe), s3_client=batch)
+        probing = [r.getMessage() for r in caplog.records
+                   if r.getMessage().startswith("Probing")]
+        assert probing == [f"Probing {2 * len(self.WANT)} unrecognised keys "
+                           "for DICOM magic bytes"], probing
+
+    def test_a_filter_matching_nothing_warns_once_with_the_hint(
+            self, sel_recipe, batch, caplog):
+        """The AND trap again. The plan reaching ``RunPlan.filter`` is now
+        empty, so its warning cannot fire -- discovery has to say it."""
+        cfg = self._s3_cfg(sel_recipe, path_filter=self._sel()["path_filter"],
+                           require_all_filters=True)
+        with caplog.at_level("WARNING", logger="deid_lab"):
+            src = BatchSource.from_config(cfg, s3_client=batch)
+        warned = [r.getMessage() for r in caplog.records
+                  if r.levelname == "WARNING"]
+        assert not src.names
+        assert len(warned) == 1, warned
+        assert f"0 of {2 * self.N}" in warned[0]
+        assert "require_all_filters" in warned[0]
+
+    def test_positions_that_keep_nothing_still_warn(self, sel_recipe, batch,
+                                                    caplog):
+        cfg = self._s3_cfg(sel_recipe, start_index=1000)
+        with caplog.at_level("WARNING", logger="deid_lab"):
+            BatchSource.from_config(cfg, s3_client=batch)
+        assert any("Selection kept 0 of" in r.getMessage()
+                   for r in caplog.records if r.levelname == "WARNING")

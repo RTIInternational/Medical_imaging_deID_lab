@@ -23,6 +23,7 @@ any of it looks is the surface's business (see :mod:`deid_lab.observer`).
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import time
@@ -35,11 +36,13 @@ from deid_lab.observer import RunProgress, resolve as resolve_observer
 from deid_lab.pipeline.batch import BatchPipeline
 from deid_lab.runner.config import RunConfig
 from deid_lab.runner.discovery import (
+    NameFilter,
     apply_filters_and_selection,
     discover_local_files,
     list_s3_objects,
     make_s3_client,
     parse_s3_uri,
+    require_all_hint,
 )
 from deid_lab.runner.export import export_csv
 from deid_lab.runner.processing import (
@@ -71,6 +74,11 @@ class RunPlan:
     #: Where paths are relative to -- a local directory, or an S3 prefix.
     root: str = ""
     bucket: str = ""
+    #: Names listed under the input, and how many ``path_filter`` kept, when
+    #: :meth:`DeidRunner.discover` applied it at listing (defect #35).
+    #: ``matched`` is ``None`` when there was no filter to apply.
+    listed: Optional[int] = None
+    matched: Optional[int] = None
 
     @property
     def total(self) -> int:
@@ -110,27 +118,23 @@ class RunPlan:
         here rather than at a call site so the notebook's review -- cell 8,
         before the models load -- and the run both say it. An empty batch is
         not warned about: "0 of 0" is an input problem, not a selection one.
+        Since #35 a ``path_filter`` that matches nothing is caught at listing
+        instead, where :class:`~deid_lab.runner.discovery.NameFilter` warns.
         """
-        narrowed = RunPlan(
+        narrowed = dataclasses.replace(
+            self,
             dicom=tuple(apply_filters_and_selection(
                 list(self.dicom), tuple(terms), require_all,
                 start_index, max_files, indices)),
             archives=tuple(apply_filters_and_selection(
                 list(self.archives), tuple(terms), require_all,
                 start_index, max_files, indices)),
-            skipped=self.skipped,
-            root=self.root,
-            bucket=self.bucket,
         )
         if (self.dicom or self.archives) and narrowed.is_empty:
-            hint = ""
-            if require_all and len(tuple(terms)) > 1:
-                hint = (" -- with require_all_filters=True a path must contain "
-                        "every term; for a list of IDs set "
-                        "require_all_filters=False")
             logger.warning(
                 "Selection kept 0 of %d file(s) and 0 of %d archive(s)%s",
-                len(self.dicom), len(self.archives), hint)
+                len(self.dicom), len(self.archives),
+                require_all_hint(terms, require_all))
         return narrowed
 
     def units(self) -> List[Tuple[str, str]]:
@@ -259,17 +263,28 @@ class DeidRunner:
 
     # ── the three steps ──────────────────────────────────────────────────
     def discover(self) -> RunPlan:
-        """Find every candidate under the configured input.
+        """Find every candidate under the configured input that the config's
+        ``path_filter`` admits.
 
-        Does not select or process. A caller that wants to see the damage
-        before committing can stop here.
+        Does not apply the positional settings or process. A caller that
+        wants to see the damage before committing can stop here.
+
+        ⚠️ **Defect #35.** ``path_filter`` is applied here, at listing, and
+        not only in :meth:`select`: it is a test on the name, so applying it
+        before the magic-byte probe selects the same files while probing only
+        those that can be kept. Before, a run narrowed to a few patients
+        probed every unrecognised key under the prefix -- 480,844 of them,
+        reported from the field. ``listed`` and ``matched`` on the plan say
+        what the filter did.
         """
         cfg = self.config
+        sel = cfg.selection()
+        names = NameFilter(sel["terms"], sel["require_all"])
         if cfg.is_s3_input:
             bucket, prefix = self._split_uri()
             dicom, archives, skipped = list_s3_objects(
                 bucket, prefix, cfg.exclude_dir, self.s3_client,
-                probe_magic=cfg.probe_magic,
+                probe_magic=cfg.probe_magic, name_filter=names,
             )
             plan = RunPlan(tuple(dicom), tuple(archives), skipped,
                            root=prefix, bucket=bucket)
@@ -278,9 +293,13 @@ class DeidRunner:
                 raise NotADirectoryError(
                     f"Local input is not a directory: {cfg.input_path}")
             dicom, archives = discover_local_files(
-                cfg.input_path, exclude_dir=cfg.exclude_dir)
+                cfg.input_path, exclude_dir=cfg.exclude_dir,
+                name_filter=names)
             plan = RunPlan(tuple(dicom), tuple(archives), 0,
                            root=cfg.input_path)
+        plan = dataclasses.replace(
+            plan, listed=names.listed,
+            matched=names.matched if names.terms else None)
 
         self.observer.on_discovery_complete(
             dicom=len(plan.dicom), archives=len(plan.archives),

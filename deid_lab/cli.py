@@ -452,6 +452,10 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
     except NotADirectoryError as exc:
         raise click.BadParameter(str(exc))
 
+    if discovered.matched is not None:
+        # #35: --path-filter is applied at listing, so only these were probed.
+        click.echo(f"  --path-filter matched {discovered.matched} of "
+                   f"{discovered.listed} listed")
     click.echo(f"  Found {len(discovered.dicom)} loose DICOM, "
                f"{len(discovered.archives)} archives")
     if discovered.skipped:

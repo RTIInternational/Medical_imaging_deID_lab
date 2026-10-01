@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-A ten-phase refactor of the 0.1.0 pipeline. Thirty-three defects were found and
-thirty fixed; the test suite went from 145 to roughly 1,950. Nothing here is
+A ten-phase refactor of the 0.1.0 pipeline. Thirty-four defects were found and
+thirty-one fixed; the test suite went from 145 to roughly 1,950. Nothing here is
 released yet.
 
 ### Added
@@ -45,6 +45,8 @@ released yet.
   before deciding how to narrow it, and `BatchSource.discovered` reports what
   a selection narrowed from, so "8 selected of 5,000" reads differently from
   "8 files".
+- `RunPlan.listed` / `.matched` and `BatchSource.listed` / `.matched`: how
+  many names were listed under the input and how many `path_filter` kept.
 
 ### Fixed
 
@@ -90,6 +92,12 @@ released yet.
   no audit directory set, the report cell raised, at the end of a completed
   run; and the cell listing failed files read a field that does not exist, so
   it raised exactly when there was a failure to explain.
+- **`path_filter` was applied after every name had been probed.** Narrowed
+  to a handful of patients, a run against a large S3 prefix logged
+  `Probing 480844 unrecognised keys for DICOM magic bytes` — one request
+  per key, in the notebook's review and again in the run, for files the
+  selection then discarded. The filter now runs as the input is listed, so
+  only matching names are probed. The files selected are unchanged.
 
 ### Changed
 
@@ -114,6 +122,10 @@ released yet.
   input and on S3. On S3 the only change is that a value containing `\` now
   matches `/`, where before it matched nothing. `path_filter` still ignores
   case; `exclude_dir` still does not.
+- `DeidRunner.discover()` applies the configuration's `path_filter`, and
+  `BatchSource.discovered` counts what the positional settings narrowed
+  from, after `path_filter`. A `path_filter` that matches nothing is now
+  reported as `path_filter matched 0 of N name(s) listed`.
 
 ### Removed
 

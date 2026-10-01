@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from deid_lab.utils.dicom_detection import (
     is_dicom_file as _is_dicom_file_util,
@@ -124,8 +124,81 @@ def path_is_excluded(path: str, exclude_dir: Optional[str]) -> bool:
     return _unify_separators(exclude_dir) in _unify_separators(path)
 
 
+def require_all_hint(terms: Sequence[str], require_all: bool) -> str:
+    """The likeliest reason a ``path_filter`` kept nothing, or ``""``.
+
+    The default ``require_all_filters=True`` turns a list of eight IDs into
+    "a path containing all eight", which is none of them. Shared by the two
+    warnings that can report it -- :class:`NameFilter`'s at listing and
+    ``RunPlan.filter``'s at selection -- so they give the same advice.
+    """
+    if require_all and len(tuple(terms)) > 1:
+        return (" -- with require_all_filters=True a path must contain "
+                "every term; for a list of IDs set require_all_filters=False")
+    return ""
+
+
+class NameFilter:
+    """``path_filter`` as a test on one name, counting what it was shown.
+
+    ⚠️ **Defect #35.** Discovery classified every name under the input --
+    one magic-byte range request per unrecognised S3 key, one file opened per
+    unrecognised local path -- and ``path_filter`` ran afterwards. Narrowed
+    to a handful of patients, a run logged ``Probing 480844 unrecognised
+    keys``, in the notebook's review and again in the run, for files the
+    selection discarded a moment later.
+
+    ``path_filter`` looks at the name alone and the probe decides each name
+    on its own, so filtering first selects **exactly the same files** while
+    probing only those that can be kept. Both discovery functions apply this
+    after ``exclude_dir`` and before classifying. ``RunPlan.filter`` still
+    applies the terms again, which changes nothing for a plan built this way
+    and keeps it correct for one built any other way. The positional
+    settings count *DICOMs*, so they need the probe's answer and stay in
+    ``RunPlan.filter``.
+
+    ``listed`` and ``matched`` are the counts a caller reports -- "6 of
+    480,900 listed" -- since the unmatched names are now never classified
+    and "selected from N DICOMs" can no longer be known without the cost
+    this removes.
+    """
+
+    def __init__(self, terms: Sequence[str] = (), require_all: bool = True):
+        self.terms = tuple(terms)
+        self.require_all = require_all
+        self._unified = [_unify_separators(t).lower() for t in self.terms]
+        self.listed = 0
+        self.matched = 0
+
+    def __call__(self, path: str) -> bool:
+        self.listed += 1
+        if self._unified:
+            text = _unify_separators(path).lower()
+            test = all if self.require_all else any
+            if not test(t in text for t in self._unified):
+                return False
+        self.matched += 1
+        return True
+
+    def report(self, where: str) -> None:
+        """Say what the filter did: INFO normally, WARNING if it kept nothing
+        of something -- the plan reaching ``RunPlan.filter`` is then empty,
+        and that method's own warning cannot fire."""
+        if not self.terms:
+            return
+        if self.listed and not self.matched:
+            logger.warning(
+                "path_filter matched 0 of %d name(s) listed under %s%s",
+                self.listed, where,
+                require_all_hint(self.terms, self.require_all))
+        else:
+            logger.info("path_filter matched %d of %d name(s) listed under %s",
+                        self.matched, self.listed, where)
+
+
 def discover_local_files(
-    root_dir: str, exclude_dir: Optional[str] = None,
+    root_dir: str, exclude_dir: Optional[str] = None, *,
+    name_filter: Optional[NameFilter] = None,
 ) -> Tuple[List[str], List[str]]:
     """Walk *root_dir* and return ``(dicom_files, archive_files)``, **sorted**.
 
@@ -151,6 +224,10 @@ def discover_local_files(
     beside ``a/``, the run took ``b.dcm, a/y.dcm`` and the review looked at
     ``a/y.dcm, a/z.dcm``. Sorting here, once, fixes every caller -- the run,
     :func:`deid_lab.triage.open_batch` and ``tools/check_box_rules.py``.
+
+    *name_filter* (defect #35) is tested after *exclude_dir* and before the
+    probe, so a path ``path_filter`` would discard is never opened. See
+    :class:`NameFilter`.
     """
     dicom_files: list[str] = []
     archive_files: list[str] = []
@@ -159,10 +236,14 @@ def discover_local_files(
             fpath = os.path.join(root, fname)
             if path_is_excluded(fpath, exclude_dir):
                 continue
+            if name_filter is not None and not name_filter(fpath):
+                continue
             if is_archive_file(fname):
                 archive_files.append(fpath)
             elif is_dicom_file(fpath):
                 dicom_files.append(fpath)
+    if name_filter is not None:
+        name_filter.report(root_dir)
     return sorted(dicom_files), sorted(archive_files)
 
 
@@ -172,6 +253,8 @@ def list_s3_objects(
     exclude_dir: Optional[str],
     s3_client,
     probe_magic: bool = True,
+    *,
+    name_filter: Optional[NameFilter] = None,
 ) -> Tuple[List[str], List[str], int]:
     """List S3 objects under *prefix* as ``(loose_dicom, archives, skipped)``.
 
@@ -192,6 +275,10 @@ def list_s3_objects(
     slices it by index, so a nondeterministic order would make
     ``--start-index`` and ``--file-indices`` select different files on every
     run -- see :func:`deid_lab.utils.dicom_detection.probe_s3_keys`.
+
+    *name_filter* (defect #35) is tested after *exclude_dir* and before
+    classification, so a key ``path_filter`` would discard costs no request.
+    ``skipped`` then counts only matching keys. See :class:`NameFilter`.
     """
     paginator = s3_client.get_paginator("list_objects_v2")
     loose: list[str] = []
@@ -204,6 +291,8 @@ def list_s3_objects(
                 continue
             if path_is_excluded(key, exclude_dir):
                 continue
+            if name_filter is not None and not name_filter(key):
+                continue
             fname = os.path.basename(key)
             if is_archive_file(fname):
                 archives.append(key)
@@ -215,6 +304,8 @@ def list_s3_objects(
             else:
                 unknown.append(key)
 
+    if name_filter is not None:
+        name_filter.report(f"s3://{bucket}/{prefix}")
     probed: set = set()
     if probe_magic and unknown:
         logger.info("Probing %d unrecognised keys for DICOM magic bytes",
@@ -246,15 +337,10 @@ def apply_filters_and_selection(
     and every forward-slash term on the real corpus did the same.
     """
     if path_filters:
-        terms = [_unify_separators(t).lower() for t in path_filters]
-
-        def text(p: str) -> str:
-            return _unify_separators(p).lower()
-
-        if require_all:
-            pool = [p for p in pool if all(t in text(p) for t in terms)]
-        else:
-            pool = [p for p in pool if any(t in text(p) for t in terms)]
+        # The same test discovery applies before probing (#35), so the two
+        # cannot drift apart.
+        keep = NameFilter(path_filters, require_all)
+        pool = [p for p in pool if keep(p)]
 
     if file_indices is not None:
         indices = [int(i.strip()) for i in file_indices.split(",") if i.strip()]

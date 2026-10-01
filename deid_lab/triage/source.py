@@ -46,6 +46,7 @@ from pydicom.dataset import Dataset
 
 from deid_lab.runner.discovery import (
     S3_SCHEME,
+    NameFilter,
     discover_local_files,
     list_s3_objects,
     make_s3_client,
@@ -83,14 +84,22 @@ class BatchSource:
     is_s3: bool = False
     bucket: Optional[str] = None
     prefix: Optional[str] = None
-    #: Loose files and archives discovery found **before** a config's
-    #: selection narrowed them. Set by :meth:`from_config`; ``None`` from
+    #: Loose files and archives discovery found **before** the positional
+    #: settings -- ``start_index``, ``max_files``, ``file_indices`` --
+    #: narrowed them. Set by :meth:`from_config`; ``None`` from
     #: :func:`open_batch`, which selects nothing. The count is the point, as
     #: with ``skipped``: "8 files" and "8 selected of 5,000" are different
     #: facts, and a filter that matched the wrong thing looks like a small
     #: prefix without it.
     discovered: Optional[int] = None
     discovered_archives: Optional[int] = None
+    #: Names listed under the input (after ``exclude_dir``), and how many
+    #: ``path_filter`` kept. Since defect #35 the filter is applied at
+    #: listing, before anything is probed, so this pair -- not
+    #: ``discovered`` -- is where its narrowing shows. ``matched`` is
+    #: ``None`` when no filter was applied.
+    listed: Optional[int] = None
+    matched: Optional[int] = None
 
     @classmethod
     def from_config(cls, cfg, *, s3_client=None,
@@ -115,11 +124,19 @@ class BatchSource:
         part of that: ``start_index`` and ``file_indices`` are positions,
         which is why #31's sorted local discovery had to land first.
 
+        ⚠️ **Defect #35.** ``path_filter`` is applied at listing, as
+        ``DeidRunner.discover`` applies it, so a name it would discard is
+        never probed. Before, the review probed every unrecognised key under
+        the prefix -- 480,844 range requests for a handful of patients --
+        and then the run did it again.
+
         Args:
             apply_selection: ``False`` returns the whole batch, for looking at
-                it before deciding how to narrow it. ``discovered`` is then
-                ``None``, since nothing was selected.
+                it before deciding how to narrow it -- probing every name,
+                which is that option's cost. ``discovered`` and ``matched``
+                are then ``None``, since nothing was selected.
         """
+        sel = cfg.selection()
         src = open_batch(
             cfg.input_path,
             s3_client=s3_client,
@@ -128,11 +145,13 @@ class BatchSource:
             aws_secret_access_key=cfg.aws_secret_access_key,
             exclude_dir=cfg.exclude_dir,
             probe_magic=cfg.probe_magic,
+            name_filter=(NameFilter(sel["terms"], sel["require_all"])
+                         if apply_selection else None),
         )
         if not apply_selection:
             return src
         plan = RunPlan(dicom=src.names, archives=src.archives,
-                       skipped=src.skipped).filter(**cfg.selection())
+                       skipped=src.skipped).filter(**sel)
         return dataclasses.replace(
             src, names=plan.dicom, archives=plan.archives,
             discovered=len(src.names), discovered_archives=len(src.archives))
@@ -150,6 +169,7 @@ def open_batch(
     aws_secret_access_key: Optional[str] = None,
     exclude_dir: Optional[str] = None,
     probe_magic: bool = True,
+    name_filter: Optional[NameFilter] = None,
 ) -> BatchSource:
     """Open *where* -- a local directory or an ``s3://bucket/prefix/`` -- for triage.
 
@@ -172,14 +192,19 @@ def open_batch(
     in different orders and index selection picked different files in each.
     One sort, in discovery, is what keeps them the same list.
 
+    *name_filter* is ``path_filter`` applied at listing (defect #35): the
+    names it rejects are never probed. ``None`` keeps every name; the batch
+    still reports ``listed`` either way.
+
     Raises ``NotADirectoryError`` for a local path that is not a directory.
     ``os.walk`` yields nothing for a path that does not exist, so without this
     a typo reads as **an empty batch** -- a clean report over zero files, which
     is the failure mode this whole package is written against.
     """
     where = str(where)
+    names = name_filter if name_filter is not None else NameFilter()
     if where.startswith(S3_SCHEME):
-        return _open_s3(
+        src = _open_s3(
             where,
             s3_client=s3_client,
             aws_region=aws_region,
@@ -187,19 +212,26 @@ def open_batch(
             aws_secret_access_key=aws_secret_access_key,
             exclude_dir=exclude_dir,
             probe_magic=probe_magic,
+            name_filter=names,
         )
-    return _open_local(where, exclude_dir=exclude_dir)
+    else:
+        src = _open_local(where, exclude_dir=exclude_dir, name_filter=names)
+    return dataclasses.replace(
+        src, listed=names.listed,
+        matched=names.matched if names.terms else None)
 
 
 # ───────────────────────────────────────────────────────────────────────────
-def _open_local(where: str, *, exclude_dir: Optional[str] = None) -> BatchSource:
+def _open_local(where: str, *, exclude_dir: Optional[str] = None,
+                name_filter: Optional[NameFilter] = None) -> BatchSource:
     if not os.path.isdir(where):
         raise NotADirectoryError(
             f"Local input is not a directory: {where!r}. Pass a directory or "
             f"an {S3_SCHEME}bucket/prefix/ URI."
         )
     # Defect #32: exclude_dir used to reach only the S3 branch.
-    dicom, archives = discover_local_files(where, exclude_dir=exclude_dir)
+    dicom, archives = discover_local_files(where, exclude_dir=exclude_dir,
+                                           name_filter=name_filter)
     logger.info("Opened %s: %d DICOM file(s), %d archive(s)",
                 where, len(dicom), len(archives))
     return BatchSource(
@@ -220,6 +252,7 @@ def _open_s3(
     aws_secret_access_key: Optional[str],
     exclude_dir: Optional[str],
     probe_magic: bool,
+    name_filter: Optional[NameFilter] = None,
 ) -> BatchSource:
     bucket, prefix = parse_s3_uri(uri)
     client = s3_client or make_s3_client(
@@ -228,7 +261,8 @@ def _open_s3(
         secret_key=aws_secret_access_key,
     )
     loose, archives, skipped = list_s3_objects(
-        bucket, prefix, exclude_dir, client, probe_magic=probe_magic)
+        bucket, prefix, exclude_dir, client, probe_magic=probe_magic,
+        name_filter=name_filter)
     logger.info("Opened %s: %d key(s), %d archive(s), %d skipped as non-DICOM",
                 uri, len(loose), len(archives), skipped)
     return BatchSource(

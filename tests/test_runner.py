@@ -945,6 +945,26 @@ class TestTheCliIsOnlyASurface:
 
         assert "Skipped 2 non-DICOM files" in result.output
 
+    def test_the_cli_echoes_what_the_path_filter_matched(self, recipe, s3):
+        """#35: --path-filter is applied at listing, so "Found N" counts only
+        matching keys -- the narrowing has to be said, or a filter that
+        matched the wrong patients reads as a small prefix."""
+        from click.testing import CliRunner
+
+        from deid_lab import cli
+
+        for name in ("p1/a.dcm", "p2/b.dcm", "p3/c.dcm"):
+            s3.put_object(Bucket=BUCKET, Key=PREFIX + name, Body=dicom_bytes())
+
+        result = CliRunner().invoke(cli.cli, [
+            "scan", "--input", f"s3://{BUCKET}/{PREFIX}", "--recipe", recipe,
+            "--no-ocr", "--aws-access-key-id", "t",
+            "--aws-secret-access-key", "t", "--path-filter", "/p2/",
+        ])
+
+        assert "--path-filter matched 1 of 3 listed" in result.output
+        assert "Found 1 loose DICOM" in result.output
+
     def test_the_library_does_not_import_the_cli(self):
         """The direction of the dependency is the point of the move."""
         from pathlib import Path

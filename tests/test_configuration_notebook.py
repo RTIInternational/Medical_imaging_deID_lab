@@ -336,6 +336,8 @@ class TestTheReviewIsTheRunsSelection:
         read = {n.attr for n in ast.walk(ast.parse(source))
                 if isinstance(n, ast.Attribute)}
         assert {"discovered", "discovered_archives"} <= read
+        # #35: path_filter narrows at listing, so its part is matched/listed.
+        assert {"matched", "listed"} <= read
 
     def test_the_whole_batch_view_is_documented(self):
         whole = "\n".join("".join(c["source"]) for c in cells()
