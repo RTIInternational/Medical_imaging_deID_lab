@@ -200,12 +200,19 @@ class DeidRunner:
     # ── S3 plumbing ──────────────────────────────────────────────────────
     @property
     def s3_client(self):
-        """Created on first use, so a local run never touches boto3."""
+        """Created on first use, so a local run never touches boto3.
+
+        ⚠️ The pool is sized to ``io_workers`` because :meth:`discover`
+        shares this one client across that many probe threads; at botocore's
+        default of 10 the rest would queue. An injected client is used as
+        given -- its pool is the caller's business.
+        """
         if self._s3_client is None:
             self._s3_client = make_s3_client(
                 region=self.config.aws_region,
                 access_key=self.config.aws_access_key_id,
                 secret_key=self.config.aws_secret_access_key,
+                max_pool_connections=self.config.io_workers,
             )
         return self._s3_client
 
@@ -285,6 +292,7 @@ class DeidRunner:
             dicom, archives, skipped = list_s3_objects(
                 bucket, prefix, cfg.exclude_dir, self.s3_client,
                 probe_magic=cfg.probe_magic, name_filter=names,
+                probe_workers=cfg.io_workers,
             )
             plan = RunPlan(tuple(dicom), tuple(archives), skipped,
                            root=prefix, bucket=bucket)

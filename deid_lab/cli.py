@@ -204,6 +204,16 @@ def _shared_options(fn):
         click.option("--probe-magic/--no-probe-magic", default=True,
                       help="Range-request unrecognised S3 keys for DICM magic bytes "
                            "(default: on; one 132-byte request per unrecognised key)"),
+        # Default read from RunConfig, not restated: two literals for one
+        # default is how the CLI and the notebook came to disagree before 4d.
+        click.option("--io-workers", type=int,
+                      default=RunConfig.io_workers,
+                      show_default=True,
+                      help="Concurrent S3 requests for the magic-byte probe, "
+                           "and the S3 client's connection pool size. "
+                           "Network-bound: ~40 ms a request, so 480,844 keys "
+                           "take ~40 min at 8 and ~10 at 32. Preflight warns "
+                           "above 128, where S3 throttles"),
         click.option("--strict/--no-strict", "strict", default=False,
                       help="Refuse to run when preflight reports any error "
                            "(default: report them and continue)"),
@@ -316,7 +326,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   smart_sampling_config, enhanced_small_text,
                   ocr_enhanced_config, use_gliner, use_builtin_patterns,
                   fill_color, header_mode, pixel_mode, pixel_scope,
-                  frame_sampling,
+                  frame_sampling, io_workers,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     # perf_counter: time.time() is 15.6 ms on Windows and adjustable, so
@@ -364,6 +374,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         pii_output_file=pii_output,
         exclude_dir=exclude_dir,
         probe_magic=probe_magic,
+        io_workers=io_workers,
         path_filter=path_filter,
         require_all_filters=require_all_filters,
         start_index=start_index,

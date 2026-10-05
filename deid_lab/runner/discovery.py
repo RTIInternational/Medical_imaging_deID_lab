@@ -12,6 +12,7 @@ import os
 from typing import List, Optional, Sequence, Tuple
 
 from deid_lab.utils.dicom_detection import (
+    S3_PROBE_WORKERS,
     is_dicom_file as _is_dicom_file_util,
     probe_s3_keys,
 )
@@ -49,6 +50,7 @@ def make_s3_client(
     region: Optional[str] = None,
     access_key: Optional[str] = None,
     secret_key: Optional[str] = None,
+    max_pool_connections: Optional[int] = None,
 ):
     """Build a boto3 S3 client. The **only** place this package constructs one.
 
@@ -60,14 +62,29 @@ def make_s3_client(
     Empty strings are normalised to ``None`` so that an unset credential falls
     through to boto3's own resolution -- environment, shared config, instance
     role -- rather than being sent as a literal empty key.
+
+    *max_pool_connections* sizes the client's HTTP connection pool. ⚠️ One
+    client is shared by every thread of the magic-byte probe, and botocore's
+    pool defaults to **10**: with ``io_workers=32`` the other 22 threads wait
+    for a socket, and urllib3 logs "Connection pool is full, discarding
+    connection" for the ones it opens anyway. So a caller building a client
+    from a ``RunConfig`` passes ``io_workers`` here. ``None`` leaves
+    botocore's default, so a caller that does not ask gets the client it
+    always got.
     """
     import boto3
 
+    config = None
+    if max_pool_connections is not None:
+        from botocore.config import Config
+
+        config = Config(max_pool_connections=max_pool_connections)
     return boto3.client(
         "s3",
         region_name=region or None,
         aws_access_key_id=access_key or None,
         aws_secret_access_key=secret_key or None,
+        config=config,
     )
 
 
@@ -255,6 +272,7 @@ def list_s3_objects(
     probe_magic: bool = True,
     *,
     name_filter: Optional[NameFilter] = None,
+    probe_workers: int = S3_PROBE_WORKERS,
 ) -> Tuple[List[str], List[str], int]:
     """List S3 objects under *prefix* as ``(loose_dicom, archives, skipped)``.
 
@@ -279,6 +297,13 @@ def list_s3_objects(
     *name_filter* (defect #35) is tested after *exclude_dir* and before
     classification, so a key ``path_filter`` would discard costs no request.
     ``skipped`` then counts only matching keys. See :class:`NameFilter`.
+
+    *probe_workers* is the probe's thread count -- ``RunConfig.io_workers``
+    from both surfaces, ``DeidRunner.discover`` and ``open_batch``. The
+    probe is network-bound, so this is the cost of discovery: ~40 ms a
+    request over 480,844 keys is ~40 minutes at 8 threads and ~10 at 32.
+    *s3_client*'s connection pool should be at least this big (see
+    :func:`make_s3_client`), or the extra threads only queue.
     """
     paginator = s3_client.get_paginator("list_objects_v2")
     loose: list[str] = []
@@ -310,7 +335,8 @@ def list_s3_objects(
     if probe_magic and unknown:
         logger.info("Probing %d unrecognised keys for DICOM magic bytes",
                     len(unknown))
-        probed = probe_s3_keys(s3_client, bucket, unknown)
+        probed = probe_s3_keys(s3_client, bucket, unknown,
+                               max_workers=probe_workers)
         loose.extend(probed)
 
     skipped = len(unknown) - len(probed)

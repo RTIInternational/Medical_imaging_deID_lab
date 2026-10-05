@@ -333,8 +333,10 @@ class TestFromConfig:
                         aws_access_key_id="AK", aws_secret_access_key="SK")
         with pytest.raises(RuntimeError):
             BatchSource.from_config(cfg)
+        # The pool is sized to io_workers (32 by default): the probe shares
+        # this client across that many threads -- see test_io_workers.py.
         assert seen == {"region": "eu-west-2", "access_key": "AK",
-                        "secret_key": "SK"}
+                        "secret_key": "SK", "max_pool_connections": 32}
 
 
 class TestItStaysOutOfTheWay:
@@ -445,7 +447,7 @@ class TestMakeS3Client:
         runner._s3_client = None
         assert runner.s3_client == "a-client"
         assert seen == {"region": "ap-south-1", "access_key": "AK",
-                        "secret_key": "SK"}
+                        "secret_key": "SK", "max_pool_connections": 32}
 
 
 class TestTheNotebookCanReachIt:

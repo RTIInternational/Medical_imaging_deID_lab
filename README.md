@@ -234,6 +234,7 @@ point.
 | `--strict` / `--no-strict` | Flag | `--no-strict` | Refuse to start when preflight reports any error. The default reports and continues, because several findings are legitimate in context. |
 | `--allow-overwrite` / `--no-allow-overwrite` | Flag | `--no-allow-overwrite` | Acknowledge that output replaces input in place. **Required** when `--output` equals `--input`. |
 | `--probe-magic` / `--no-probe-magic` | Flag | `--probe-magic` | Range-request unrecognised S3 keys for the `DICM` magic bytes — one 132-byte request per key. Off means extension-less keys are not discovered. |
+| `--io-workers N` | Integer | `32` | Concurrent S3 requests for that probe, and the S3 client's connection-pool size. The probe is network-bound — ~40 ms a request, so 480,844 keys take ~40 minutes at 8 and ~10 at 32. Preflight refuses less than 1 and warns above 128, where S3 throttles and a throttled probe reads as "not DICOM". |
 | `--mark-pii` / `--redact-pii` | Flag | `--redact-pii` | Legacy spelling of `--pixel-mode mark`. |
 
 ---

@@ -16,9 +16,17 @@ DICOM_EXTENSIONS = {".dcm", ".dicom", ".ima"}
 MAGIC_BYTE_COUNT = 132
 MAGIC_RANGE_HEADER = f"bytes=0-{MAGIC_BYTE_COUNT - 1}"
 
-# Concurrent range requests when probing S3 keys. Eight is the notebook's
-# long-standing value; the work is entirely network-bound.
-S3_PROBE_WORKERS = 8
+# Concurrent range requests when probing S3 keys -- the fallback for a caller
+# that reaches the probe without a RunConfig. A run sets it from
+# ``RunConfig.io_workers``, whose default this equals (pinned by test).
+#
+# It was 8, the archived notebook's value. The work is entirely network-bound
+# -- ~40 ms per 132-byte request -- so the thread count is the whole cost: on a
+# 480,844-key prefix, 8 threads is ~40 minutes of discovery and 32 is ~10.
+# ⚠️ Threads beyond the client's connection pool queue rather than run;
+# botocore's pool defaults to 10, which is why ``make_s3_client`` takes
+# ``max_pool_connections`` and every caller sizes it to the worker count.
+S3_PROBE_WORKERS = 32
 
 
 def has_dicom_magic(data: bytes) -> bool:
@@ -124,6 +132,9 @@ def probe_s3_keys(
         keys: Keys to probe.  Pass only those name-based detection could not
             classify -- probing a ``.dcm`` key is a wasted request.
         max_workers: Concurrent range requests.  The work is network-bound.
+            Must be at least 1 -- ``ThreadPoolExecutor`` raises on 0, which
+            is why ``validate()`` refuses ``io_workers < 1`` -- and is only
+            worth raising as far as *s3_client*'s connection pool.
 
     Returns:
         The keys that carry DICM at offset 128.

@@ -66,6 +66,11 @@ SMART_SAMPLING_KEYS = frozenset({
     "anchor_to_transition", "lookback", "pre_transition_frames",
 })
 
+#: Above this many ``io_workers`` preflight warns (check 22). At ~40 ms a
+#: request, 128 threads is ~3,200 GETs a second -- most of the 5,500 a second
+#: S3 documents per prefix before it answers ``503 SlowDown``.
+IO_WORKERS_WARN_ABOVE = 128
+
 
 @dataclass
 class RunConfig:
@@ -80,6 +85,14 @@ class RunConfig:
     mode: str = "redact"
     exclude_dir: Optional[str] = None
     probe_magic: bool = True
+    #: Concurrent S3 requests: the magic-byte probe during discovery, on both
+    #: surfaces, and the size of the client's connection pool. Not a pipeline
+    #: setting -- ``BatchPipeline`` processes one file at a time -- and not a
+    #: selection one: it changes how fast files are found, never which.
+    #: ~40 ms a request means 480,844 unrecognised keys take ~40 minutes at
+    #: the old 8 and ~10 at 32. ``validate()`` refuses < 1 and warns above
+    #: :data:`IO_WORKERS_WARN_ABOVE`, where S3 starts to throttle.
+    io_workers: int = 32
 
     # selection, applied after discovery and in this order
     path_filter: Tuple[str, ...] = ()
@@ -506,6 +519,45 @@ def _audit_is_not_inside_the_output(cfg: RunConfig):
     )]
 
 
+def _io_workers_is_a_usable_thread_count(cfg: RunConfig):
+    """Row 22. The probe's thread count, and the client's pool with it.
+
+    **Below one is an error**: ``probe_s3_keys`` hands it to
+    ``ThreadPoolExecutor``, which raises ``ValueError`` on 0 -- mid-discovery,
+    after the listing has paged through the whole prefix. A non-integer is
+    the same error by another route, and ⚠️ ``True`` is an ``int`` to Python:
+    a notebook writing ``io_workers=True`` would get one thread and no
+    complaint, so a bool is refused explicitly.
+
+    **Above** :data:`IO_WORKERS_WARN_ABOVE` **is a warning**: S3 answers a
+    prefix pushed past ~5,500 GETs a second with ``503 SlowDown``, and the
+    probe reads *any* failed request as "not DICOM" -- by design, so one
+    Glacier object cannot abort a listing. Throttling therefore does not
+    fail the run; it quietly moves real DICOMs into ``skipped``. A warning
+    rather than an error, because a bucket spread over many prefixes, or one
+    behind a slow link, can genuinely use more.
+    """
+    n = cfg.io_workers
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        return [Finding(
+            "invalid-io-workers", ERROR,
+            f"io_workers={n!r} is not a thread count of 1 or more, and the "
+            f"magic-byte probe raises ValueError on it mid-discovery",
+            remedy="Set io_workers to a whole number of 1 or more; the "
+                   "default is 32.",
+        )]
+    if n > IO_WORKERS_WARN_ABOVE:
+        return [Finding(
+            "io-workers-may-be-throttled", WARN,
+            f"io_workers={n} concurrent requests can exceed S3's per-prefix "
+            f"rate, and a throttled probe request reads as 'not DICOM' -- "
+            f"real files would be counted as skipped, not reported as errors",
+            remedy=f"Keep io_workers at {IO_WORKERS_WARN_ABOVE} or below "
+                   f"unless the keys are spread across many prefixes.",
+        )]
+    return []
+
+
 def _redacting_all_text_obscures_the_image(cfg: RunConfig):
     """Row 19 (7d-ii). ``redact`` + ``all_text`` blanks every text region.
 
@@ -859,4 +911,5 @@ _CHECKS = (
     _redacting_all_text_obscures_the_image,         # 19 -- 7d-ii
     _audit_goes_somewhere_writable,                 # 20 -- defect #27
     _audit_is_not_inside_the_output,                # 21 -- defect #27
+    _io_workers_is_a_usable_thread_count,           # 22 -- io_workers
 )

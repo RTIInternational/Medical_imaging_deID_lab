@@ -54,6 +54,7 @@ from deid_lab.runner.discovery import (
 )
 from deid_lab.runner.runner import RunPlan
 from deid_lab.triage.survey import local_header_reader, s3_header_reader
+from deid_lab.utils.dicom_detection import S3_PROBE_WORKERS
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,13 @@ class BatchSource:
     #: ``None`` when no filter was applied.
     listed: Optional[int] = None
     matched: Optional[int] = None
+    #: Concurrent requests this source was opened for: the probe's thread
+    #: count and, when the source built its own client, that client's pool
+    #: size. Carried so the header survey can run with the **same** number
+    #: -- ``survey_headers(..., workers=src.io_workers)`` -- since
+    #: ``header_reader`` shares the client, and more survey threads than the
+    #: pool has connections only queue.
+    io_workers: int = S3_PROBE_WORKERS
 
     @classmethod
     def from_config(cls, cfg, *, s3_client=None,
@@ -130,6 +138,10 @@ class BatchSource:
         the prefix -- 480,844 range requests for a handful of patients --
         and then the run did it again.
 
+        ``io_workers`` is forwarded too, so the review probes at the run's
+        speed. Dropping it would not fail anything -- the review would just
+        take four times as long at the library default of the past.
+
         Args:
             apply_selection: ``False`` returns the whole batch, for looking at
                 it before deciding how to narrow it -- probing every name,
@@ -147,6 +159,7 @@ class BatchSource:
             probe_magic=cfg.probe_magic,
             name_filter=(NameFilter(sel["terms"], sel["require_all"])
                          if apply_selection else None),
+            io_workers=cfg.io_workers,
         )
         if not apply_selection:
             return src
@@ -170,6 +183,7 @@ def open_batch(
     exclude_dir: Optional[str] = None,
     probe_magic: bool = True,
     name_filter: Optional[NameFilter] = None,
+    io_workers: int = S3_PROBE_WORKERS,
 ) -> BatchSource:
     """Open *where* -- a local directory or an ``s3://bucket/prefix/`` -- for triage.
 
@@ -196,6 +210,11 @@ def open_batch(
     names it rejects are never probed. ``None`` keeps every name; the batch
     still reports ``listed`` either way.
 
+    *io_workers* is the magic-byte probe's thread count and, when no client
+    is injected, the built client's connection pool size; it is kept on the
+    returned source as ``io_workers``. :meth:`BatchSource.from_config` passes
+    ``RunConfig.io_workers``.
+
     Raises ``NotADirectoryError`` for a local path that is not a directory.
     ``os.walk`` yields nothing for a path that does not exist, so without this
     a typo reads as **an empty batch** -- a clean report over zero files, which
@@ -213,12 +232,14 @@ def open_batch(
             exclude_dir=exclude_dir,
             probe_magic=probe_magic,
             name_filter=names,
+            io_workers=io_workers,
         )
     else:
         src = _open_local(where, exclude_dir=exclude_dir, name_filter=names)
     return dataclasses.replace(
         src, listed=names.listed,
-        matched=names.matched if names.terms else None)
+        matched=names.matched if names.terms else None,
+        io_workers=io_workers)
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -253,16 +274,22 @@ def _open_s3(
     exclude_dir: Optional[str],
     probe_magic: bool,
     name_filter: Optional[NameFilter] = None,
+    io_workers: int = S3_PROBE_WORKERS,
 ) -> BatchSource:
     bucket, prefix = parse_s3_uri(uri)
+    # ⚠️ Pool sized to the worker count: the probe and the header survey both
+    # share this one client across that many threads, and botocore's default
+    # pool of 10 would make the rest queue. An injected client is the
+    # caller's, pool included.
     client = s3_client or make_s3_client(
         region=aws_region,
         access_key=aws_access_key_id,
         secret_key=aws_secret_access_key,
+        max_pool_connections=io_workers,
     )
     loose, archives, skipped = list_s3_objects(
         bucket, prefix, exclude_dir, client, probe_magic=probe_magic,
-        name_filter=name_filter)
+        name_filter=name_filter, probe_workers=io_workers)
     logger.info("Opened %s: %d key(s), %d archive(s), %d skipped as non-DICOM",
                 uri, len(loose), len(archives), skipped)
     return BatchSource(
