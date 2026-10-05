@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 A ten-phase refactor of the 0.1.0 pipeline. Thirty-nine defects were found and
-thirty-two fixed; the test suite went from 145 to roughly 2,000. Nothing here is
+thirty-three fixed; the test suite went from 145 to roughly 2,000. Nothing here is
 released yet.
 
 ### Added
@@ -62,6 +62,19 @@ released yet.
   anything is read.
 - Survey progress in the log (`survey_progress`): count, rate and time left,
   at most every 15 seconds.
+- `OCREngine(det_limit_side_len=, drop_score=, strict=)`, keyword-only and
+  off by default, so DICOM behaviour is unchanged. The first stops PaddleOCR
+  shrinking a page to 960 px before detecting text, which loses small print on
+  a dense scanned form; the second stops it discarding readings below 0.5
+  confidence, which is how faint print disappears; `strict=True` raises
+  `OCRFailed` when OCR fails instead of returning no text. `TextBox.confidence`
+  now carries PaddleOCR's score. Built for the PDF review pipeline.
+- `PIIDetector.match_patterns(text)`: the regex patterns alone, now the only
+  place the pattern loop lives.
+- Discovery is one key lister (`list_keys`) plus a classifier per file type
+  (`classify_keys`, `DicomClassifier`), so another file type can reuse the
+  listing, `exclude_dir`, `path_filter` and probe-only-what-is-undecided
+  without a copy. DICOM results are byte-identical.
 
 ### Fixed
 
@@ -125,6 +138,10 @@ released yet.
   seen so far, so 100K files with 10K distinct study descriptions took 35 s
   to group. Headers are now read 32 at a time in input order, and grouping is
   linear (0.2 s on the same data) with byte-identical output.
+- **A GLiNER error skipped the regex patterns.** When the model raised on a
+  piece of text, the error was logged and the text reported as containing no
+  PII — the MRN, SSN and date patterns, which would have caught it, never ran.
+  The patterns now run after a model error.
 
 ### Changed
 
