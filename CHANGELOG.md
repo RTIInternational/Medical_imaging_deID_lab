@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-A ten-phase refactor of the 0.1.0 pipeline. Thirty-nine defects were found and
-thirty-three fixed; the test suite went from 145 to roughly 2,000. Nothing here is
+A ten-phase refactor of the 0.1.0 pipeline. Forty defects were found and
+thirty-four fixed; the test suite went from 145 to roughly 2,000. Nothing here is
 released yet.
 
 ### Added
@@ -105,6 +105,10 @@ released yet.
   The pattern now requires only that no digit sits either side. `PATIENT_ID` is
   now checked before `MRN`, so `PT001234` keeps its label; a value like
   `ID: 12345678` is now labelled `PATIENT_ID` rather than `MRN`.
+- **A phone number written with a space was missed.** The phone pattern
+  allowed `-`, `.` or nothing between groups, so `(919) 555-0155` — the
+  usual way to write a US number — and `555 123 4567` matched nothing. A
+  single space is now a separator too.
 - `18991231` scrubbed to `00000101`, losing the real year.
 - **The notebook's review looked at different files from the run.** Its batch
   scan, header review and pixel sample ignored every selection setting, so a

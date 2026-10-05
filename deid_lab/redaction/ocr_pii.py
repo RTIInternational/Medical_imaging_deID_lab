@@ -564,7 +564,10 @@ class OCREngine:
 #: run. On a burned-in overlay dense with measurements that is broad, and it is
 #: the first thing to narrow for a site whose reports read badly.
 DEFAULT_PII_PATTERNS: Dict[str, str] = {
-    "PHONE": r"\b(?:\+?1[-.]?)?\(?[0-9]{3}\)?[-.]?[0-9]{3}[-.]?[0-9]{4}\b",
+    # Defect #41: a single space is a separator too. PHONE allowed only "-",
+    # "." or nothing, so "(919) 555-0155" -- how most people write a US
+    # number -- and "555 123 4567" matched nothing.
+    "PHONE": r"\b(?:\+?1[-. ]?)?\(?[0-9]{3}\)?[-. ]?[0-9]{3}[-. ]?[0-9]{4}\b",
     "SSN": r"\b(?!000|666|9\d{2})\d{3}[-.]?(?!00)\d{2}[-.]?(?!0000)\d{4}\b",
     "EMAIL": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b",
     "ZIP": r"\b\d{5}(?:-\d{4})?\b",

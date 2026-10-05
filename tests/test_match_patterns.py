@@ -41,8 +41,9 @@ LOGGER = "deid_lab.redaction.ocr_pii"
 #: GLiNER error path, so with GLiNER off none of these may move.
 #:
 #: ⚠️ Some of these labels are today's quirks, recorded rather than endorsed:
-#: ``27709-1234`` (ZIP+4) reads as SSN because SSN is checked first, and
-#: ``(555) 123-4567`` is missed because PHONE allows no space after ``)``.
+#: ``27709-1234`` (ZIP+4) reads as SSN because SSN is checked first.
+#: ``(555) 123-4567`` was missed here -- PHONE allowed no space -- until #41
+#: changed it on purpose, which is why its row now says PHONE.
 #: Changing a pattern on purpose means updating this table on purpose.
 HAND_PICKED = [
     # #39: an MRN glued to its label, and its neighbours
@@ -62,7 +63,7 @@ HAND_PICKED = [
     ("id:12345678", "PATIENT_ID"),
     # the other examples
     ("555-123-4567", "PHONE"),
-    ("(555) 123-4567", None),
+    ("(555) 123-4567", "PHONE"),       # None before #41
     ("+1 555.123.4567", "PHONE"),
     ("123-45-6789", "SSN"),
     ("000-12-3456", None),

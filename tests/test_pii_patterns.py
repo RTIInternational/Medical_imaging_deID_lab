@@ -144,6 +144,48 @@ class TestAnMrnGluedToItsLabelIsStillAnMrn:
         assert detector.detect_pii("ID: 12345678") == "PATIENT_ID"
 
 
+class TestASpacedPhoneNumberIsStillAPhoneNumber:
+    r"""Defect #41. PHONE allowed ``-`` or ``.`` between groups, or nothing --
+    never a space. So ``(919) 555-0155``, the way most people write a US
+    number, matched nothing, and neither did ``555 123 4567`` or
+    ``+1 919 555 0155``; only GLiNER stood between them and the image. Found
+    by the PDF pipeline's 1b agent (2026-10-06) while tabling what each
+    pattern claims. A single space is now allowed wherever a separator is."""
+
+    @pytest.mark.parametrize("text", [
+        "(555) 123-4567",           # the reported form
+        "(919) 555-0155",
+        "Phone:(919) 555-0155",
+        "555 123 4567",
+        "Tel 919 555 0155",
+        "+1 919 555 0155",
+        "1 919 555 0155",
+        # worked before; must still
+        "919.555.0155",
+        "919-555-0155",
+        "(919)555-0155",
+        "5551234567",
+    ])
+    def test_found(self, detector, text):
+        assert detector.detect_pii(text) == "PHONE", text
+
+    @pytest.mark.parametrize("text,expected", [
+        ("123-45-6789", "SSN"),     # 3-2-4 is not 3-3-4
+        ("22618841", "MRN"),
+        ("20230418", "DATE_OF_BIRTH"),
+        ("12 345 6789", None),      # wrong grouping
+        ("2024 03 14", None),
+        ("LVEF 55%", None),
+        ("555  123  4567", None),   # one space, not a run of them
+    ])
+    def test_not_a_phone(self, detector, text, expected):
+        assert detector.detect_pii(text) == expected, text
+
+    def test_the_pattern_reads_as_intended(self):
+        assert DEFAULT_PII_PATTERNS["PHONE"] == (
+            r"\b(?:\+?1[-. ]?)?\(?[0-9]{3}\)?[-. ]?[0-9]{3}[-. ]?[0-9]{4}\b")
+
+
 class TestBuiltinsCanStillBeDisabled:
     def test_no_builtins_means_no_date_text(self):
         bare = PIIDetector(use_gliner=False, use_builtin_patterns=False)
