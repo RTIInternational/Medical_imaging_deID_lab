@@ -1,0 +1,430 @@
+"""PDF pipeline, Phase 1a: ``OCREngine`` options, ``TextBox.confidence``, strict.
+
+These are the first tests that build a real :class:`OCREngine`. Every other
+test stands in ``conftest.StubOCR`` for the whole class, so nothing checked
+what the engine hands PaddleOCR or what it does with PaddleOCR's answer.
+
+The PDF pipeline needs three things DICOM never asked for:
+
+- ``det_limit_side_len`` -- PaddleOCR's default of 960 downscales a 200-DPI
+  letter page to ~43% before detection (Phase 0, M1), losing small print.
+- ``drop_score`` -- PaddleOCR discards readings below 0.5, which loses faint
+  print and handwriting. The PDF pipeline passes 0 and records confidence
+  itself, which is what ``TextBox.confidence`` is for.
+- ``strict`` -- defect #38: an OCR crash returns ``[]``, which reads as "no
+  text on this page". A review pipeline must be able to tell the two apart.
+
+Every option defaults to today's behaviour, because ``DICOMProcessor`` builds
+this class and its output must not move.
+
+⚠️ PaddleOCR 2.10 accepts **any** keyword: unknown ones go through
+``params.__dict__.update`` and are silently ignored. A misspelt
+``det_limit_side_len`` would build an engine that just runs at 960. So the
+fake below records every constructor's keywords and the tests compare
+**exact** dicts -- ``in`` or ``>=`` would let a typo through. The fake also
+refuses unknown keys outright, which the real library does not.
+"""
+from __future__ import annotations
+
+import logging
+import sys
+import types
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from deid_lab.redaction import ocr_pii
+from deid_lab.redaction.ocr_pii import OCREngine, TextBox
+
+#: What ``OCREngine()`` passed PaddleOCR before this phase, byte for byte.
+DEFAULT_KWARGS = {"use_angle_cls": True, "lang": "en", "use_gpu": False}
+
+#: The keys this package may legitimately pass. Anything else is a typo.
+KNOWN_KEYS = {"use_angle_cls", "lang", "use_gpu", "det_limit_side_len",
+              "drop_score"}
+
+PTS = [[10.0, 20.0], [60.0, 20.0], [60.0, 40.0], [10.0, 40.0]]
+PTS2 = [[10.0, 50.0], [50.0, 50.0], [50.0, 62.0], [10.0, 62.0]]
+
+#: Small enough for the enhanced path's crops, big enough to hold PTS / 2.
+IMAGE = np.zeros((100, 200), dtype=np.uint8)
+
+#: Enhanced config for these tests. 2x upscale of a 100x200 image is 200x400,
+#: so the detection engine's computed limit is 400 + 32.
+ENHANCED = {"det_upscale": 2.0}
+COMPUTED_SIDE_LEN = 432
+
+
+class FakePaddle:
+    """A ``paddleocr`` module whose ``PaddleOCR`` records how it was built.
+
+    ``instances`` holds every engine that was successfully constructed, in
+    order, each with its ``kwargs``. Behaviour switches:
+
+    - ``reject_use_gpu`` -- raise ``ValueError`` mentioning ``use_gpu`` when
+      that key is passed, as newer PaddleOCR releases do. Exercises both
+      fallback branches (``__init__`` and ``_build``).
+    - ``results`` -- override the standard-mode result.
+    - ``raises`` -- exception every ``.ocr()`` call raises.
+    - ``cls_type_error`` -- ``.ocr(img, cls=True)`` raises ``TypeError``, so
+      ``_extract_standard`` takes its retry path.
+    - ``det_results`` -- override the detection-only result.
+    """
+
+    def __init__(self):
+        self.instances: list = []
+        self.reject_use_gpu = False
+        self.results = None
+        self.raises = None
+        self.cls_type_error = False
+        self.det_results = None
+        fake = self
+
+        class PaddleOCR:
+            def __init__(self, **kwargs):
+                unknown = set(kwargs) - KNOWN_KEYS
+                if unknown:
+                    raise TypeError(f"fake PaddleOCR: unknown key(s) {unknown}")
+                if fake.reject_use_gpu and "use_gpu" in kwargs:
+                    raise ValueError("Unknown argument: use_gpu")
+                self.kwargs = dict(kwargs)
+                self.calls: list = []
+                fake.instances.append(self)
+
+            def ocr(self, img, **kw):
+                self.calls.append(kw)
+                if fake.raises is not None:
+                    raise fake.raises
+                if kw.get("det") is True and kw.get("rec") is False:
+                    if fake.det_results is not None:
+                        return fake.det_results
+                    return [[PTS]]
+                if kw.get("det") is False:
+                    return [[("05NOV03", 0.42)]]
+                if fake.cls_type_error and "cls" in kw:
+                    raise TypeError("ocr() got an unexpected keyword 'cls'")
+                if fake.results is not None:
+                    return fake.results
+                return [[(PTS, ("JOHN", np.float32(0.987))),
+                         (PTS2, ("HR 72", 0.5))]]
+
+        self.PaddleOCR = PaddleOCR
+
+    @property
+    def kwargs(self) -> list:
+        return [inst.kwargs for inst in self.instances]
+
+
+@pytest.fixture
+def paddle(monkeypatch):
+    fake = FakePaddle()
+    monkeypatch.setitem(sys.modules, "paddleocr",
+                        SimpleNamespace(PaddleOCR=fake.PaddleOCR))
+    # OCREngine.__init__ imports torch first, inside try/except, for its DLL
+    # paths on Windows. A blank module keeps the real one from loading.
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+    return fake
+
+
+# ───────────────────────────────────────────────────────────────────────────
+class TestDefaultsAreToday:
+    """``None`` passes nothing: DICOM's engine must be built exactly as before."""
+
+    def test_default_passes_nothing(self, paddle):
+        engine = OCREngine()
+        assert paddle.kwargs == [DEFAULT_KWARGS]
+        assert engine._paddle_extra == {}
+        assert engine.strict is False
+
+    def test_explicit_none_passes_nothing(self, paddle):
+        OCREngine(det_limit_side_len=None, drop_score=None)
+        assert paddle.kwargs == [DEFAULT_KWARGS]
+
+    def test_none_leaves_enhanced_engines_as_today(self, paddle):
+        engine = OCREngine(enhanced_small_text=True, enhanced_config=ENHANCED)
+        engine.extract_text_boxes(IMAGE)
+        assert paddle.kwargs == [
+            DEFAULT_KWARGS,
+            {**DEFAULT_KWARGS, "det_limit_side_len": COMPUTED_SIDE_LEN},
+            {**DEFAULT_KWARGS, "drop_score": 0.0},
+        ]
+
+    def test_the_new_arguments_are_keyword_only(self, paddle):
+        with pytest.raises(TypeError):
+            OCREngine(False, False, None, 2000)
+
+
+class TestMainEngineGetsTheExtras:
+    def test_main_engine_gets_the_limit(self, paddle):
+        OCREngine(det_limit_side_len=2200)
+        assert paddle.kwargs == [{**DEFAULT_KWARGS, "det_limit_side_len": 2200}]
+
+    def test_main_engine_gets_drop_score(self, paddle):
+        OCREngine(drop_score=0.0)
+        assert paddle.kwargs == [{**DEFAULT_KWARGS, "drop_score": 0.0}]
+
+    def test_both(self, paddle):
+        engine = OCREngine(det_limit_side_len=2200, drop_score=0.25)
+        assert paddle.kwargs == [
+            {**DEFAULT_KWARGS, "det_limit_side_len": 2200, "drop_score": 0.25}
+        ]
+        assert engine._paddle_extra == {"det_limit_side_len": 2200,
+                                        "drop_score": 0.25}
+
+    def test_extras_survive_the_use_gpu_fallback(self, paddle):
+        """The fallback is a second constructor call -- easy to forget."""
+        paddle.reject_use_gpu = True
+        OCREngine(det_limit_side_len=2200, drop_score=0.0)
+        assert paddle.kwargs == [
+            {"use_angle_cls": True, "lang": "en",
+             "det_limit_side_len": 2200, "drop_score": 0.0}
+        ]
+
+    def test_default_fallback_is_unchanged(self, paddle):
+        paddle.reject_use_gpu = True
+        OCREngine()
+        assert paddle.kwargs == [{"use_angle_cls": True, "lang": "en"}]
+
+
+class TestEnhancedEnginesGetTheExtras:
+    """``_build`` serves ``_det_engine`` and ``_recognizer``.
+
+    The enhanced path's own settings win over the extras: the computed
+    ``det_limit_side_len`` because it is what stops PaddleOCR shrinking the
+    upscaled image straight back, and the recogniser's ``drop_score=0.0``
+    because it exists to keep every reading for the PII detector.
+    """
+
+    def test_extras_reach_both_engines_but_the_path_wins(self, paddle):
+        engine = OCREngine(enhanced_small_text=True, enhanced_config=ENHANCED,
+                           det_limit_side_len=4000, drop_score=0.3)
+        engine.extract_text_boxes(IMAGE)
+        main, det, rec = paddle.kwargs
+        assert main == {**DEFAULT_KWARGS, "det_limit_side_len": 4000,
+                        "drop_score": 0.3}
+        assert det == {**DEFAULT_KWARGS,
+                       "det_limit_side_len": COMPUTED_SIDE_LEN,
+                       "drop_score": 0.3}
+        assert rec == {**DEFAULT_KWARGS, "det_limit_side_len": 4000,
+                       "drop_score": 0.0}
+
+    def test_det_drop_score_wins_over_the_extra(self, paddle):
+        engine = OCREngine(
+            enhanced_small_text=True,
+            enhanced_config={**ENHANCED, "det_drop_score": 0.1},
+            drop_score=0.3,
+        )
+        engine.extract_text_boxes(IMAGE)
+        assert paddle.kwargs[1] == {**DEFAULT_KWARGS,
+                                    "det_limit_side_len": COMPUTED_SIDE_LEN,
+                                    "drop_score": 0.1}
+
+    def test_extras_survive_the_fallback_in_build(self, paddle):
+        paddle.reject_use_gpu = True
+        engine = OCREngine(enhanced_small_text=True, enhanced_config=ENHANCED,
+                           det_limit_side_len=4000, drop_score=0.3)
+        engine.extract_text_boxes(IMAGE)
+        no_gpu = {"use_angle_cls": True, "lang": "en"}
+        assert paddle.kwargs == [
+            {**no_gpu, "det_limit_side_len": 4000, "drop_score": 0.3},
+            {**no_gpu, "det_limit_side_len": COMPUTED_SIDE_LEN,
+             "drop_score": 0.3},
+            {**no_gpu, "det_limit_side_len": 4000, "drop_score": 0.0},
+        ]
+
+
+class TestValidation:
+    """Rejected before PaddleOCR is touched -- a bad value builds nothing."""
+
+    @pytest.mark.parametrize("bad", [0, -1, True, False, 1.5, "960", 960.0])
+    def test_rejects_a_bad_limit(self, paddle, bad):
+        with pytest.raises(ValueError, match="det_limit_side_len"):
+            OCREngine(det_limit_side_len=bad)
+        assert paddle.instances == []
+
+    @pytest.mark.parametrize("bad", [-0.01, 1.01, True, False, "0.5",
+                                     float("nan")])
+    def test_rejects_a_bad_drop_score(self, paddle, bad):
+        with pytest.raises(ValueError, match="drop_score"):
+            OCREngine(drop_score=bad)
+        assert paddle.instances == []
+
+    @pytest.mark.parametrize("ok", [0, 1, 0.0, 1.0, 0.5])
+    def test_accepts_the_drop_score_bounds(self, paddle, ok):
+        engine = OCREngine(drop_score=ok)
+        assert engine._paddle_extra == {"drop_score": float(ok)}
+        assert type(engine._paddle_extra["drop_score"]) is float
+
+    def test_accepts_a_numpy_int_limit_as_a_python_int(self, paddle):
+        engine = OCREngine(det_limit_side_len=np.int64(1700))
+        assert type(paddle.kwargs[0]["det_limit_side_len"]) is int
+        assert engine._paddle_extra == {"det_limit_side_len": 1700}
+
+
+# ───────────────────────────────────────────────────────────────────────────
+class TestConfidence:
+    def test_textbox_confidence_is_the_last_field_and_defaults_to_none(self):
+        import dataclasses
+
+        names = [f.name for f in dataclasses.fields(TextBox)]
+        assert names[-1] == "confidence"
+        # Positional construction of the older fields still lines up.
+        box = TextBox(1, 2, 3, 4, "t", "PII", ["t"])
+        assert box.candidates == ["t"] and box.confidence is None
+
+    def test_confidence_is_copied_as_a_python_float(self, paddle):
+        boxes = OCREngine().extract_text_boxes(IMAGE)
+        assert [b.text for b in boxes] == ["JOHN", "HR 72"]
+        assert type(boxes[0].confidence) is float      # not np.float32
+        assert boxes[0].confidence == pytest.approx(0.987, abs=1e-6)
+        assert boxes[1].confidence == 0.5
+
+    def test_confidence_on_the_type_error_retry_path(self, paddle):
+        paddle.cls_type_error = True
+        engine = OCREngine()
+        boxes = engine.extract_text_boxes(IMAGE)
+        assert engine.ocr.calls == [{"cls": True}, {}]
+        assert [type(b.confidence) for b in boxes] == [float, float]
+        assert boxes[0].confidence == pytest.approx(0.987, abs=1e-6)
+
+    @pytest.mark.parametrize("score", ["n/a", None, object(), [0.5]])
+    def test_an_unparseable_confidence_keeps_the_box(self, paddle, score):
+        """One bad score must not empty the page."""
+        paddle.results = [[(PTS, ("JOHN", score)), (PTS2, ("HR 72", 0.5))]]
+        boxes = OCREngine().extract_text_boxes(IMAGE)
+        assert [b.text for b in boxes] == ["JOHN", "HR 72"]
+        assert boxes[0].confidence is None
+        assert boxes[1].confidence == 0.5
+
+    def test_the_helper(self):
+        assert ocr_pii._as_confidence(np.float32(0.25)) == 0.25
+        assert type(ocr_pii._as_confidence(np.float32(0.25))) is float
+        assert ocr_pii._as_confidence("x") is None
+        assert ocr_pii._as_confidence(None) is None
+
+    def test_enhanced_leaves_confidence_none(self, paddle):
+        engine = OCREngine(enhanced_small_text=True, enhanced_config=ENHANCED)
+        boxes = engine.extract_text_boxes(IMAGE)
+        assert [b.text for b in boxes] == ["05NOV03"]
+        assert boxes[0].confidence is None
+
+    def test_box_geometry_is_unchanged(self, paddle):
+        box = OCREngine().extract_text_boxes(IMAGE)[0]
+        assert (box.x, box.y, box.width, box.height) == (10, 20, 50, 20)
+        assert box.candidates == ["JOHN"] and box.pii_type is None
+
+
+# ───────────────────────────────────────────────────────────────────────────
+class TestStrict:
+    """``strict=True`` turns all three ``[]``-on-failure exits into a raise."""
+
+    def test_ocr_failed_is_a_runtime_error(self):
+        assert issubclass(ocr_pii.OCRFailed, RuntimeError)
+
+    def test_not_exported_from_redaction(self):
+        import deid_lab.redaction as redaction
+
+        assert not hasattr(redaction, "OCRFailed")
+
+    def test_strict_raises_when_the_engine_is_missing(self, paddle):
+        engine = OCREngine(strict=True)
+        engine.ocr = None
+        with pytest.raises(ocr_pii.OCRFailed, match="not available"):
+            engine.extract_text_boxes(IMAGE)
+
+    def test_strict_raises_on_a_standard_crash(self, paddle, caplog):
+        boom = RuntimeError("boom")
+        paddle.raises = boom
+        engine = OCREngine(strict=True)
+        with caplog.at_level(logging.ERROR, logger=ocr_pii.__name__):
+            with pytest.raises(ocr_pii.OCRFailed) as info:
+                engine.extract_text_boxes(IMAGE)
+        assert info.value.__cause__ is boom
+        assert any("Error during OCR" in r.getMessage() for r in caplog.records)
+
+    def test_strict_raises_on_an_enhanced_crash(self, paddle, caplog):
+        boom = RuntimeError("boom")
+        paddle.raises = boom
+        engine = OCREngine(enhanced_small_text=True, enhanced_config=ENHANCED,
+                           strict=True)
+        with caplog.at_level(logging.ERROR, logger=ocr_pii.__name__):
+            with pytest.raises(ocr_pii.OCRFailed) as info:
+                engine.extract_text_boxes(IMAGE)
+        assert info.value.__cause__ is boom
+        assert any("Error during enhanced OCR" in r.getMessage()
+                   for r in caplog.records)
+
+    def test_strict_blank_page_is_not_a_failure(self, paddle):
+        paddle.results = [None]
+        assert OCREngine(strict=True).extract_text_boxes(IMAGE) == []
+
+    def test_strict_blank_page_enhanced_is_not_a_failure(self, paddle):
+        paddle.det_results = [None]
+        engine = OCREngine(enhanced_small_text=True, enhanced_config=ENHANCED,
+                           strict=True)
+        assert engine.extract_text_boxes(IMAGE) == []
+
+    def test_strict_with_text_returns_it(self, paddle):
+        boxes = OCREngine(strict=True).extract_text_boxes(IMAGE)
+        assert [b.text for b in boxes] == ["JOHN", "HR 72"]
+
+    def test_strict_is_stored_as_a_bool(self, paddle):
+        assert OCREngine(strict=1).strict is True
+
+
+class TestDefect38IsPinned:
+    """Defect #38, deliberately NOT fixed: an OCR crash still returns ``[]``.
+
+    A frame whose OCR crashed keeps its burned-in text, and the file reports
+    success; only an ERROR log line says otherwise. The operator decided on
+    2026-10-02 to log #38 and fix it later, separately from the PDF work, so
+    the non-strict default keeps it exactly.
+
+    ⚠️ This test pins the defect on purpose. **Fixing #38 will make it fail**
+    -- that is the signal to update it alongside the fix, not to revert one.
+    """
+
+    def test_standard_crash_returns_empty_and_logs(self, paddle, caplog):
+        paddle.raises = RuntimeError("boom")
+        with caplog.at_level(logging.ERROR, logger=ocr_pii.__name__):
+            assert OCREngine().extract_text_boxes(IMAGE) == []
+        assert any("Error during OCR" in r.getMessage() for r in caplog.records)
+
+    def test_enhanced_crash_returns_empty_and_logs(self, paddle, caplog):
+        paddle.raises = RuntimeError("boom")
+        engine = OCREngine(enhanced_small_text=True, enhanced_config=ENHANCED)
+        with caplog.at_level(logging.ERROR, logger=ocr_pii.__name__):
+            assert engine.extract_text_boxes(IMAGE) == []
+        assert any("Error during enhanced OCR" in r.getMessage()
+                   for r in caplog.records)
+
+    def test_missing_engine_returns_empty(self, paddle):
+        engine = OCREngine()
+        engine.ocr = None
+        assert engine.extract_text_boxes(IMAGE) == []
+
+
+# ───────────────────────────────────────────────────────────────────────────
+class TestDicomBuildsTheDefaultEngine:
+    """``DICOMProcessor`` is the existing caller; its engine must not move."""
+
+    def test_dicom_processor_passes_exactly_the_defaults(self, paddle,
+                                                         monkeypatch):
+        import deid_lab.processors.dicom as dicom_mod
+        from deid_lab.types import Recipe
+
+        class StubDetector:
+            def __init__(self, **kwargs):
+                self.use_gliner = False
+                self.use_builtin_patterns = True
+                self.custom_pii_patterns = {}
+
+        monkeypatch.setattr(dicom_mod, "PIIDetector", StubDetector)
+
+        processor = dicom_mod.DICOMProcessor(Recipe(), enable_ocr=True)
+
+        assert isinstance(processor.ocr_engine, OCREngine)
+        assert paddle.kwargs == [DEFAULT_KWARGS]
+        assert processor.ocr_engine.strict is False
+        assert processor.ocr_engine._paddle_extra == {}

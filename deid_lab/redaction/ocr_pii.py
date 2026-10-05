@@ -29,6 +29,12 @@ class TextBox:
     them as a union: if *any* reading is PII, the box is PII.  This matters for
     text near the OCR resolution floor, where a single reading is unreliable
     (e.g. a 10px-tall "NOV" read variously as "NOY" or "NOW").
+
+    ``confidence`` is PaddleOCR's recognition score for ``text``, as a plain
+    Python float, from the standard path only -- the enhanced path keeps
+    several readings and no single score describes them, so it leaves None.
+    None also means the score could not be read. It is the **last** field so
+    that positional construction of the older fields still lines up.
     """
 
     x: int
@@ -38,6 +44,21 @@ class TextBox:
     text: str
     pii_type: Optional[str] = None
     candidates: Optional[List[str]] = None
+    confidence: Optional[float] = None
+
+
+def _as_confidence(value) -> Optional[float]:
+    """PaddleOCR's score as a Python float, or None if it is not a number.
+
+    PaddleOCR hands back ``np.float32``, which ``json`` refuses to serialise.
+    A score that will not convert gives None rather than raising: the call
+    sits inside ``_extract_standard``'s catch-all, so one malformed score
+    would otherwise drop **every** box on the page.
+    """
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 # Default recognition variant: a single plain reading, no binarisation and no
@@ -84,6 +105,15 @@ TESTED_SMALL_TEXT_CONFIG = {
 }
 
 
+class OCRFailed(RuntimeError):
+    """OCR crashed, as opposed to finding no text. Raised only when strict.
+
+    Without ``strict`` both read as ``[]`` -- defect #38 -- which is why a
+    review pipeline that must tell "blank page" from "page not read" opts in.
+    The original exception is ``__cause__``.
+    """
+
+
 class OCREngine:
     """Wrapper for PaddleOCR text detection.
 
@@ -122,6 +152,10 @@ class OCREngine:
         use_gpu: bool = False,
         enhanced_small_text: bool = False,
         enhanced_config: Optional[dict] = None,
+        *,
+        det_limit_side_len: Optional[int] = None,
+        drop_score: Optional[float] = None,
+        strict: bool = False,
     ):
         """Initialize OCR engine (CPU-only by default).
 
@@ -157,8 +191,51 @@ class OCREngine:
                     Preprocessing variants recognised per box.
 
                 :data:`TESTED_SMALL_TEXT_CONFIG` is a calibrated set.
+            det_limit_side_len: PaddleOCR's detection resize limit. None
+                leaves its default of 960, which downscales a 200-DPI letter
+                page (1700x2200) to ~43% before detection and loses small
+                print. Positive int.
+            drop_score: PaddleOCR's recognition-confidence floor. None leaves
+                its default of 0.5, below which readings are discarded
+                outright -- faint print and handwriting among them. 0 keeps
+                everything; ``TextBox.confidence`` then carries the score.
+                Between 0 and 1.
+            strict: Raise :class:`OCRFailed` where a failure would otherwise
+                return ``[]``. ⚠️ The default keeps defect #38: a crash and a
+                blank page are indistinguishable except in the ERROR log.
+
+        The last three are keyword-only and all default to today's
+        behaviour: ``None`` passes nothing to PaddleOCR, so
+        ``DICOMProcessor``'s engine is built exactly as before. They reach
+        **every** PaddleOCR this class builds -- see :meth:`_build` for how
+        they combine with the enhanced path's own settings.
         """
         self.use_gpu = use_gpu
+        self.strict = bool(strict)
+        # Only what was asked for. PaddleOCR 2.10 accepts unknown keywords
+        # silently, so passing None-valued keys would be harmless today --
+        # but "nothing passed" is the only form that is provably today's
+        # behaviour, whatever the library version.
+        self._paddle_extra: Dict[str, object] = {}
+        if det_limit_side_len is not None:
+            if (isinstance(det_limit_side_len, bool)
+                    or not isinstance(det_limit_side_len, (int, np.integer))
+                    or det_limit_side_len <= 0):
+                raise ValueError(
+                    "det_limit_side_len must be a positive int, got "
+                    f"{det_limit_side_len!r}"
+                )
+            self._paddle_extra["det_limit_side_len"] = int(det_limit_side_len)
+        if drop_score is not None:
+            if (isinstance(drop_score, bool)
+                    or not isinstance(drop_score, (int, float, np.integer,
+                                                   np.floating))
+                    or not 0 <= drop_score <= 1):   # NaN fails this too
+                raise ValueError(
+                    f"drop_score must be between 0 and 1, got {drop_score!r}"
+                )
+            self._paddle_extra["drop_score"] = float(drop_score)
+
         cfg = dict(enhanced_config or {})
 
         # Both are required -- see the docstring.
@@ -211,11 +288,15 @@ class OCREngine:
                     use_angle_cls=True,
                     lang="en",
                     use_gpu=use_gpu,
+                    **self._paddle_extra,
                 )
                 logger.info("PaddleOCR initialized (GPU: %s)", use_gpu)
             except ValueError as e:
                 if "use_gpu" in str(e):
-                    self.ocr = PaddleOCR(use_angle_cls=True, lang="en")
+                    # ⚠️ A second constructor: the extras must be here too.
+                    self.ocr = PaddleOCR(
+                        use_angle_cls=True, lang="en", **self._paddle_extra
+                    )
                     logger.info("PaddleOCR initialized (CPU-only fallback)")
                 else:
                     raise
@@ -248,9 +329,28 @@ class OCREngine:
     # Engine construction for the enhanced path
     # ------------------------------------------------------------------
     def _build(self, **kwargs):
+        """A PaddleOCR for the enhanced path, with the constructor's extras.
+
+        Precedence, lowest first: library defaults, then
+        ``det_limit_side_len`` / ``drop_score`` from the constructor, then
+        *kwargs*. The enhanced path's own values win on purpose:
+
+        - ``_det_engine`` sets ``det_limit_side_len`` to the upscaled image's
+          longest side + 32. A caller's smaller limit would make PaddleOCR
+          shrink the upscaled image straight back, cancelling the upscale;
+          the computed value never shrinks it, so it is always right here.
+        - ``_recognizer`` sets ``drop_score=0.0`` to keep every reading for
+          the PII detector. A caller's floor would discard the very
+          low-confidence variants the union rule exists to try.
+        - ``det_drop_score`` from ``enhanced_config`` is the more specific
+          setting for the detection engine, so it beats ``drop_score``.
+
+        ⚠️ Applying the extras *after* kwargs would silently undo all three.
+        """
         from paddleocr import PaddleOCR
 
         base = dict(use_angle_cls=True, lang="en", use_gpu=self.use_gpu)
+        base.update(self._paddle_extra)
         base.update(kwargs)
         try:
             return PaddleOCR(**base)
@@ -280,9 +380,16 @@ class OCREngine:
 
     # ------------------------------------------------------------------
     def extract_text_boxes(self, image: np.ndarray) -> List[TextBox]:
-        """Extract text boxes from image using PaddleOCR."""
+        """Extract text boxes from image using PaddleOCR.
+
+        A page with no text is ``[]`` in both modes. A failure is ``[]``
+        too unless ``strict`` -- defect #38 -- in which case it raises
+        :class:`OCRFailed`.
+        """
         if self.ocr is None:
             logger.warning("OCR not available, skipping text extraction")
+            if self.strict:
+                raise OCRFailed("OCR engine not available")
             return []
         if self.enhanced_small_text:
             return self._extract_enhanced(image)
@@ -302,7 +409,7 @@ class OCREngine:
                     if line is None:
                         continue
                     for word_info in line:
-                        points, (text, _confidence) = word_info
+                        points, (text, confidence) = word_info
                         x_coords = [p[0] for p in points]
                         y_coords = [p[1] for p in points]
 
@@ -315,6 +422,7 @@ class OCREngine:
                             TextBox(
                                 x=x, y=y, width=width, height=height,
                                 text=text, candidates=[text],
+                                confidence=_as_confidence(confidence),
                             )
                         )
 
@@ -322,7 +430,9 @@ class OCREngine:
 
         except Exception as e:
             logger.error("Error during OCR: %s", e)
-            return []
+            if self.strict:
+                raise OCRFailed(f"OCR failed: {e}") from e
+            return []   # ⚠️ defect #38: indistinguishable from a blank page
 
     def _detect_regions(self, image: np.ndarray) -> List[tuple]:
         """Detection pass.  Returns (x0, y0, x1, y1) in ORIGINAL coordinates."""
@@ -436,7 +546,9 @@ class OCREngine:
             return text_boxes
         except Exception as e:
             logger.error("Error during enhanced OCR: %s", e)
-            return []
+            if self.strict:
+                raise OCRFailed(f"Enhanced OCR failed: {e}") from e
+            return []   # ⚠️ defect #38: indistinguishable from a blank page
 
 
 #: A small **example** set of PII regexes, used to seed
