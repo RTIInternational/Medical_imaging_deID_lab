@@ -55,6 +55,14 @@ dependencies = [
     "boto3>=1.26.0",
     "packaging==24.1",
     "backports.tarfile>=1.2",
+    # PDF review pipeline (deid_lab/pdf/), decided by Phase 0's M4: pypdfium2
+    # renders pages and reads the text layer, annotations and forms; pypdf
+    # reads XMP and the full information dictionary, which pdfium cannot.
+    # cryptography is what pypdf decrypts AES with -- the owner-password-only
+    # files Acrobat writes are AES, and open without a password.
+    "pypdfium2>=5.7,<6",
+    "pypdf>=6.19,<7",
+    "cryptography>=3.1",
 ]
 
 [project.urls]
@@ -84,11 +92,8 @@ dev = [
     "pyyaml>=6.0",
     # tests/pdf_synth.py builds the PDF review pipeline's synthetic test PDFs:
     # reportlab draws them, pypdfium2 rasterises them into "scans", pypdf adds
-    # metadata, annotations and encryption. pypdfium2 was installed here and
-    # declared nowhere, like matplotlib and pyyaml above. Whether pypdf and
-    # pypdfium2 also become runtime dependencies is decided in Phase 0 (M4).
-    "pypdfium2>=5.7",
-    "pypdf>=6.19",
+    # metadata, annotations and encryption. pypdfium2 and pypdf are runtime
+    # dependencies since Phase 2b (above); reportlab stays test-only.
     "reportlab>=5.0",
 ]
 
