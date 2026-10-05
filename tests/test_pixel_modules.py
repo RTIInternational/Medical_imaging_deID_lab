@@ -87,12 +87,28 @@ class TestTheEncodeLockIsShared:
     def test_it_is_still_a_real_lock(self):
         assert isinstance(compression._ENCODE_LOCK, type(threading.Lock()))
 
-    def test_the_package_constructs_exactly_one_lock(self):
+    #: Every ``threading.Lock()`` the package constructs, and the job it does.
+    #: Exactly one may be an encode lock. A new entry needs a reason that is
+    #: *not* "serialise the encoder" -- that job already has its lock.
+    LOCKS = {
+        "processors/compression.py": "the encode lock, shared with dicom.py",
+        "triage/survey.py": (
+            "the S3 header reader's request tally, bumped from the survey's "
+            "thread pool. Serialises a Counter, never an encoder."
+        ),
+    }
+
+    def test_the_package_constructs_only_the_listed_locks(self):
         """Counted in the source, so a second one cannot appear unnoticed.
 
         Identity above proves the two *known* names agree; this proves nobody
         added a third module with its own ``threading.Lock()`` for the same
-        job.
+        job. Each lock is listed with what it is for, and each module may
+        construct one.
+
+        ⚠️ This was "exactly one lock in the package" until the concurrent
+        header survey needed a lock for an unrelated counter. Widened by name,
+        not loosened: a second lock anywhere else still fails.
         """
         constructions = []
         for path in sorted(PACKAGE.rglob("*.py")):
@@ -105,9 +121,9 @@ class TestTheEncodeLockIsShared:
                         and node.func.attr == "Lock"):
                     constructions.append(path.relative_to(PACKAGE).as_posix())
 
-        assert constructions == ["processors/compression.py"], (
-            f"expected exactly one threading.Lock() in the package, and only "
-            f"in compression.py; found {constructions}"
+        assert constructions == sorted(self.LOCKS), (
+            f"expected exactly these threading.Lock() constructions, one each: "
+            f"{sorted(self.LOCKS)}; found {constructions}"
         )
 
 
