@@ -4,12 +4,19 @@ Lifted out of ``cli.py`` in Phase 4f so the runner does not have to import
 from a command-line surface that Phase 7 deletes. The bodies are unchanged --
 they carry four phases of detail that a retype would quietly lose, so they
 were moved by AST span rather than transcribed.
+
+PDF pipeline 1c split the two discovery functions into one key lister
+(:func:`list_keys`) and a classifier per file type (:class:`KeyClassifier`,
+:class:`DicomClassifier`); the functions keep their signatures and results.
 """
 from __future__ import annotations
 
 import logging
 import os
-from typing import List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import (
+    Dict, List, Mapping, NamedTuple, Optional, Protocol, Sequence, Tuple,
+)
 
 from deid_lab.utils.dicom_detection import (
     S3_PROBE_WORKERS,
@@ -213,6 +220,242 @@ class NameFilter:
                         self.matched, self.listed, where)
 
 
+# ─────────────────────────────────────── listing, then classifying (1c) ──
+# Discovery is two steps. :func:`list_keys` walks or paginates, skips S3
+# folder markers, applies ``exclude_dir`` and then ``path_filter``, and
+# decides nothing about what a file *is*. A :class:`KeyClassifier` -- one per
+# file type -- then decides, through :func:`classify_keys`. The two DICOM
+# wrappers below are built on them; a PDF pipeline plugs in its own
+# classifier and gets the walk, the #32/#33 exclusion and the #35
+# filter-before-probe ordering without a second copy of any of them.
+#
+# Everything stays in this module: a separate one would import NameFilter
+# from here while these wrappers imported it back, and tests monkeypatch
+# ``discovery.is_dicom_file`` and ``discovery.os.walk`` by this module's name.
+
+#: Kinds :class:`DicomClassifier` assigns.
+DICOM = "dicom"
+ARCHIVE = "archive"
+
+
+class ListedKey(NamedTuple):
+    """One listed file: *key* is the local path or S3 key **exactly as
+    listed**, *name* its basename -- what name-based checks look at."""
+
+    key: str
+    name: str
+
+
+@dataclass(frozen=True)
+class KeyListing:
+    """What :func:`list_keys` found, in listing order.
+
+    *listed* counts the names that survived ``exclude_dir`` -- the ones
+    offered to the name filter -- and *matched* those the filter kept (equal
+    to *listed* with no filter). *label* is where the listing was made,
+    ``s3://bucket/prefix`` or the local root; *bucket* is ``None`` locally.
+    """
+
+    keys: Tuple[ListedKey, ...]
+    listed: int
+    matched: int
+    label: str
+    bucket: Optional[str] = None
+
+
+def list_keys(
+    root: str,
+    *,
+    bucket: Optional[str] = None,
+    s3_client=None,
+    exclude_dir: Optional[str] = None,
+    name_filter: Optional[NameFilter] = None,
+) -> KeyListing:
+    """List every file under *root* -- a local directory, or with *bucket*
+    an S3 prefix -- that *exclude_dir* and *name_filter* let through.
+
+    ⚠️ **The only walk and the only S3 pagination in this module** (a
+    structural test holds them here; ``BatchPipeline._discover_files`` is a
+    separate, older walker with no sort and no *exclude_dir*). In this
+    order, which each took a defect to get right:
+
+    1. S3 folder markers (keys ending ``/``) are skipped, never counted.
+    2. *exclude_dir* (#32, #33 -- see :func:`path_is_excluded`).
+    3. *name_filter* (#35) -- so an excluded name is never offered to it,
+       and an unmatched one is never classified, opened or probed.
+
+    It opens no file and requests no object: what a key *is* is a
+    :class:`KeyClassifier`'s question. It knows no file types -- not even
+    archives, whose check is per type (a PDF classifier must look for
+    ``%PDF-`` before trying archive formats).
+
+    Keys come back exactly as listed: ``os.walk`` order joined with
+    ``os.path.join`` locally (callers sort), listing order on S3, and never
+    with separators unified -- that is for matching only.
+
+    *name_filter* reports once, after the whole listing, under the label.
+    """
+    if bucket is not None and s3_client is None:
+        raise ValueError("an S3 listing needs s3_client")
+    keys: List[ListedKey] = []
+    listed = 0
+
+    def offer(key: str, name: str) -> None:
+        nonlocal listed
+        if path_is_excluded(key, exclude_dir):
+            return
+        listed += 1
+        if name_filter is not None and not name_filter(key):
+            return
+        keys.append(ListedKey(key, name))
+
+    if bucket is None:
+        label = root
+        for dirpath, _dirs, files in os.walk(root):
+            for fname in files:
+                offer(os.path.join(dirpath, fname), fname)
+    else:
+        label = f"s3://{bucket}/{root}"
+        paginator = s3_client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=bucket, Prefix=root):
+            for obj in page.get("Contents", []):
+                key = obj["Key"]
+                if key.endswith("/"):
+                    continue
+                offer(key, os.path.basename(key))
+
+    if name_filter is not None:
+        name_filter.report(label)
+    return KeyListing(tuple(keys), listed, len(keys), label, bucket)
+
+
+class KeyClassifier(Protocol):
+    """Decides what kind of file a listed key is -- one per file type.
+
+    Each method returns a kind (``"dicom"``, ``"archive"``, ...) or ``None``
+    for "not mine / cannot tell"; the kinds are the classifier's own, and
+    archive recognition belongs here because its place in the order is
+    per type. Structural, like ``RunObserver``: anything with these three
+    methods is one.
+    """
+
+    def classify_local(self, key: ListedKey) -> Optional[str]:
+        """A local file: name first, and it may open the file."""
+        ...
+
+    def classify_name(self, key: ListedKey) -> Optional[str]:
+        """An S3 key, by its name alone -- no I/O, local or remote. The
+        object is not on disk, so opening ``key.name`` would read whatever
+        local file shares the basename."""
+        ...
+
+    def probe_s3(self, s3_client, bucket: str, keys: List[str], *,
+                 max_workers: int) -> Mapping[str, str]:
+        """The keys :meth:`classify_name` left undecided, in **one** batched
+        call: return ``{key: kind}`` for those recognised by content."""
+        ...
+
+
+@dataclass(frozen=True)
+class Classified:
+    """Every listed key, once: *found* by kind and *unrecognised*, each in
+    listing order. Together they partition the listing."""
+
+    found: Mapping[str, Tuple[str, ...]]
+    unrecognised: Tuple[str, ...]
+
+    def of(self, kind: str) -> Tuple[str, ...]:
+        """The keys classified as *kind*; empty if none were."""
+        return self.found.get(kind, ())
+
+
+def classify_keys(
+    listing: KeyListing,
+    classifier: KeyClassifier,
+    *,
+    s3_client=None,
+    probe: bool = True,
+    probe_workers: int = S3_PROBE_WORKERS,
+) -> Classified:
+    """Classify each key of *listing* exactly once with *classifier*.
+
+    Locally, :meth:`~KeyClassifier.classify_local` per key. On S3,
+    :meth:`~KeyClassifier.classify_name` per key, then the keys it left
+    undecided go to :meth:`~KeyClassifier.probe_s3` in one call, in listing
+    order, with ``max_workers=probe_workers`` -- and not at all if *probe* is
+    off or nothing is undecided. A probed key the classifier does not claim
+    is unrecognised.
+    """
+    kinds: Dict[str, Optional[str]] = {}
+    if listing.bucket is None:
+        for item in listing.keys:
+            kinds[item.key] = classifier.classify_local(item)
+    else:
+        undecided: List[str] = []
+        for item in listing.keys:
+            kind = classifier.classify_name(item)
+            kinds[item.key] = kind
+            if kind is None:
+                undecided.append(item.key)
+        if probe and undecided:
+            if s3_client is None:
+                # probe_s3_keys reads a failing request as "not DICOM", so a
+                # missing client would be an empty batch rather than an error.
+                raise ValueError("probing an S3 listing needs s3_client")
+            hits = classifier.probe_s3(s3_client, listing.bucket, undecided,
+                                       max_workers=probe_workers)
+            for key in undecided:
+                kinds[key] = hits.get(key)
+
+    found: Dict[str, List[str]] = {}
+    unrecognised: List[str] = []
+    for item in listing.keys:
+        kind = kinds[item.key]
+        if kind is None:
+            unrecognised.append(item.key)
+        else:
+            found.setdefault(kind, []).append(item.key)
+    return Classified({k: tuple(v) for k, v in found.items()},
+                      tuple(unrecognised))
+
+
+class DicomClassifier:
+    """DICOM and archives, in the order discovery has always used: an
+    archive name first, then DICOM.
+
+    Locally, DICOM is :func:`is_dicom_file` -- looked up as this module's
+    global at call time, so a test or corpus spy on
+    ``discovery.is_dicom_file`` sees every file opened. On S3 the name step
+    never touches disk, and the probe is :func:`probe_s3_keys`' 132-byte
+    range request per key.
+    """
+
+    def classify_local(self, key: ListedKey) -> Optional[str]:
+        if is_archive_file(key.name):
+            return ARCHIVE
+        if is_dicom_file(key.key):
+            return DICOM
+        return None
+
+    def classify_name(self, key: ListedKey) -> Optional[str]:
+        if is_archive_file(key.name):
+            return ARCHIVE
+        if _is_dicom_file_util(key.name, probe_content=False):
+            # Name-based only here: the object is not on disk, so an
+            # on-disk probe would read whatever local file shares the
+            # basename. The real probe is the range request.
+            return DICOM
+        return None
+
+    def probe_s3(self, s3_client, bucket: str, keys: List[str], *,
+                 max_workers: int) -> Mapping[str, str]:
+        logger.info("Probing %d unrecognised keys for DICOM magic bytes",
+                    len(keys))
+        return dict.fromkeys(
+            probe_s3_keys(s3_client, bucket, keys, max_workers=max_workers),
+            DICOM)
+
+
 def discover_local_files(
     root_dir: str, exclude_dir: Optional[str] = None, *,
     name_filter: Optional[NameFilter] = None,
@@ -245,23 +488,15 @@ def discover_local_files(
     *name_filter* (defect #35) is tested after *exclude_dir* and before the
     probe, so a path ``path_filter`` would discard is never opened. See
     :class:`NameFilter`.
+
+    Since 1c the walk, the exclusion and the filter are :func:`list_keys`'s
+    and the archive-then-DICOM decision is :class:`DicomClassifier`'s; this
+    is the DICOM view of the two, with the same result.
     """
-    dicom_files: list[str] = []
-    archive_files: list[str] = []
-    for root, _dirs, files in os.walk(root_dir):
-        for fname in files:
-            fpath = os.path.join(root, fname)
-            if path_is_excluded(fpath, exclude_dir):
-                continue
-            if name_filter is not None and not name_filter(fpath):
-                continue
-            if is_archive_file(fname):
-                archive_files.append(fpath)
-            elif is_dicom_file(fpath):
-                dicom_files.append(fpath)
-    if name_filter is not None:
-        name_filter.report(root_dir)
-    return sorted(dicom_files), sorted(archive_files)
+    listing = list_keys(root_dir, exclude_dir=exclude_dir,
+                        name_filter=name_filter)
+    found = classify_keys(listing, DicomClassifier())
+    return sorted(found.of(DICOM)), sorted(found.of(ARCHIVE))
 
 
 def list_s3_objects(
@@ -304,46 +539,22 @@ def list_s3_objects(
     request over 480,844 keys is ~40 minutes at 8 threads and ~10 at 32.
     *s3_client*'s connection pool should be at least this big (see
     :func:`make_s3_client`), or the extra threads only queue.
+
+    Since 1c the pagination, the exclusion and the filter are
+    :func:`list_keys`'s, and the name step and probe are
+    :class:`DicomClassifier`'s; this is the DICOM view of the two, with the
+    same result and the same log lines.
     """
-    paginator = s3_client.get_paginator("list_objects_v2")
-    loose: list[str] = []
-    archives: list[str] = []
-    unknown: list[str] = []
-    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-        for obj in page.get("Contents", []):
-            key = obj["Key"]
-            if key.endswith("/"):
-                continue
-            if path_is_excluded(key, exclude_dir):
-                continue
-            if name_filter is not None and not name_filter(key):
-                continue
-            fname = os.path.basename(key)
-            if is_archive_file(fname):
-                archives.append(key)
-            elif _is_dicom_file_util(fname, probe_content=False):
-                # Name-based only here: the object is not on disk, so an
-                # on-disk probe would read whatever local file shares the
-                # basename. The real probe is the range request below.
-                loose.append(key)
-            else:
-                unknown.append(key)
+    listing = list_keys(prefix, bucket=bucket, s3_client=s3_client,
+                        exclude_dir=exclude_dir, name_filter=name_filter)
+    found = classify_keys(listing, DicomClassifier(), s3_client=s3_client,
+                          probe=probe_magic, probe_workers=probe_workers)
 
-    if name_filter is not None:
-        name_filter.report(f"s3://{bucket}/{prefix}")
-    probed: set = set()
-    if probe_magic and unknown:
-        logger.info("Probing %d unrecognised keys for DICOM magic bytes",
-                    len(unknown))
-        probed = probe_s3_keys(s3_client, bucket, unknown,
-                               max_workers=probe_workers)
-        loose.extend(probed)
-
-    skipped = len(unknown) - len(probed)
+    skipped = len(found.unrecognised)
     if skipped:
         logger.info("Skipped %d non-DICOM keys under %s", skipped, prefix)
 
-    return sorted(loose), archives, skipped
+    return sorted(found.of(DICOM)), list(found.of(ARCHIVE)), skipped
 
 
 def apply_filters_and_selection(
