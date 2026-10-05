@@ -828,53 +828,109 @@ class PIIDetector:
     # it was pre-existing public surface. That was a frozen-API argument,
     # and the freeze was lifted for this phase.
 
+    def match_patterns(self, text: str) -> Optional[str]:
+        """The regex step on its own: the first pattern that matches, or None.
+
+        This *is* :meth:`detect_pii`'s regex step, given a name so the PDF
+        review can ask "would a pattern flag this?" without the model (PDF
+        pipeline, Phase 1b). The loop over :attr:`custom_pii_patterns` exists
+        here and nowhere else -- a second copy would drift, and disagree only
+        on the strings nobody tested.
+
+        First match wins, in dict order, which is why the order in
+        ``__init__`` matters: supplied patterns before the examples, and
+        ``PATIENT_ID`` before ``MRN`` (#39). Case is ignored because OCR's case
+        is unreliable. Blank text is None even if a pattern matches the empty
+        string (``.*`` does) -- OCR emits empty boxes routinely.
+
+        ⚠️ Nothing is caught. A non-string raises rather than reading as "no
+        PII", and so does a pattern that fails at search time. ``detect_pii``
+        still catches the latter (see its docstring); a caller of this method
+        finds out.
+        """
+        if not text or not text.strip():
+            return None
+        # One dictionary since 6d -- the "built-in" / "custom" split was two
+        # priorities around the model, not two kinds of thing.
+        for pii_type, pattern in self.custom_pii_patterns.items():
+            if re.search(pattern, text, re.IGNORECASE):
+                return pii_type
+        return None
+
     def detect_pii(self, text: str) -> Optional[str]:
+        """GLiNER, then :meth:`match_patterns` for the PII GLiNER cannot capture.
+
+        A GLiNER prediction wins and the patterns are not consulted. Otherwise
+        -- no model, no prediction, or a GLiNER error -- the answer is
+        :meth:`match_patterns`'s.
+
+        ⚠️ Defect #40 (found 2026-10-05 by the PDF plan review; the operator
+        decided 2026-10-06 to fix it in Phase 1b). The GLiNER call and the
+        pattern loop used to share one ``try``, so when GLiNER raised, the
+        ``except`` returned None and the patterns never ran: an MRN, SSN or
+        date a pattern would have caught was reported as no PII. The DICOM
+        pipeline shares this method, so that burned-in text stayed on the
+        frame and the file reported success. GLiNER now has its own ``try``;
+        its failure is logged at ERROR and the patterns run. Behaviour changes
+        only after a GLiNER error, and only by adding detections. A malformed
+        prediction (no ``"label"``) counts as a GLiNER failure for the same
+        reason.
+
+        ⚠️ Still fail-open, on purpose: an exception from
+        :meth:`match_patterns` itself -- a pattern assigned straight into
+        :attr:`custom_pii_patterns` that does not compile, say -- is logged at
+        ERROR and returns None, as before 1b. #40 is the GLiNER path only
+        (operator, 2026-10-06). Patterns loaded through ``__init__`` are
+        compiled at load, so this needs a pattern that skipped that check.
+        """
         if not text or not text.strip():
             return None
 
-        try:
-            if self.use_gliner and self.model:
-                entities = [
-                    "name",
-                    "address",
-                    "social security number",
-                    "phone number",
-                    "email address",
-                    "medical record number",
-                    "vehicle identification number",
-                    "vin",
-                    "license plate number",
-                    "url",
-                    "ip address",
-                    "health plan id",
-                    "insurance id",
-                    "account id",
-                    "certificate number",
-                    "license number",
-                    "date",
-                    "date of birth",
-                    "zip code",
-                    "postal code",
-                    "zip",
-                    "id",
-                    "city",
-                    "state",
-                    "country",
-                    "province",
-                    "nationality",
-                ]
+        if self.use_gliner and self.model:
+            entities = [
+                "name",
+                "address",
+                "social security number",
+                "phone number",
+                "email address",
+                "medical record number",
+                "vehicle identification number",
+                "vin",
+                "license plate number",
+                "url",
+                "ip address",
+                "health plan id",
+                "insurance id",
+                "account id",
+                "certificate number",
+                "license number",
+                "date",
+                "date of birth",
+                "zip code",
+                "postal code",
+                "zip",
+                "id",
+                "city",
+                "state",
+                "country",
+                "province",
+                "nationality",
+            ]
+            try:
                 predictions = self.model.predict_entities(text, entities, threshold=0.5)
                 if predictions:
                     return predictions[0]["label"]
+            except Exception as e:
+                # #40: fall through to the patterns rather than return None.
+                logger.error(
+                    "GLiNER failed during PII detection (%s: %s); falling back "
+                    "to the regex patterns for this text",
+                    type(e).__name__,
+                    e,
+                )
 
-            # The regex net, for the PII GLiNER cannot capture. One dictionary
-            # since 6d -- the "built-in" / "custom" split was two priorities
-            # around the model, not two kinds of thing, and nothing needed it.
-            for pii_type, pattern in self.custom_pii_patterns.items():
-                if re.search(pattern, text, re.IGNORECASE):
-                    return pii_type
-
-            return None
+        try:
+            return self.match_patterns(text)
         except Exception as e:
             logger.error("Error during PII detection: %s", e)
             return None
