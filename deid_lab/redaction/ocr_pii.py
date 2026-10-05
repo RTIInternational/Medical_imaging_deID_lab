@@ -474,8 +474,17 @@ DEFAULT_PII_PATTERNS: Dict[str, str] = {
     # match, or "MV Dec Slope" -- mitral-valve deceleration -- gets blacked
     # out.
     "DATE_TEXT": MONTH_NAME_DATE_RE.pattern,
-    "MRN": r"\b\d{6,10}\b",
+    # PATIENT_ID sits before MRN since #39: first match wins, and the generic
+    # MRN now also matches digits glued to letters, so it would claim
+    # PT001234's digits and relabel it. The specific pattern goes first, as
+    # supplied patterns already do.
     "PATIENT_ID": r"\bPT\d{6,8}\b|ID\s*:?\s*\d{6,10}\b",
+    # ⚠️ Defect #39: "no digit either side", not \b. OCR glues a label to its
+    # value -- MRN 22618841 reads as MRN22618841 -- and there is no word
+    # boundary between N and 2, so \b\d{6,10}\b missed every one (5 of 5 on
+    # the PDF pipeline's small-print sweep; GLiNER missed them too). The
+    # digit lookarounds still refuse to slice an MRN out of a longer run.
+    "MRN": r"(?<!\d)\d{6,10}(?!\d)",
 }
 
 

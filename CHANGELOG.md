@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-A ten-phase refactor of the 0.1.0 pipeline. Thirty-four defects were found and
-thirty-one fixed; the test suite went from 145 to roughly 1,950. Nothing here is
+A ten-phase refactor of the 0.1.0 pipeline. Thirty-nine defects were found and
+thirty-two fixed; the test suite went from 145 to roughly 2,000. Nothing here is
 released yet.
 
 ### Added
@@ -71,6 +71,12 @@ released yet.
   nothing, not even the directory.
 - A date like `05NOV03` — a routine OCR reading with the spaces lost — matched
   no pattern and stayed on the image.
+- **An MRN glued to its label was missed.** OCR routinely reads `MRN 22618841`
+  as `MRN22618841`, and the MRN pattern required a word boundary that a letter
+  next to a digit does not give, so every such reading stayed on the image.
+  The pattern now requires only that no digit sits either side. `PATIENT_ID` is
+  now checked before `MRN`, so `PT001234` keeps its label; a value like
+  `ID: 12345678` is now labelled `PATIENT_ID` rather than `MRN`.
 - `18991231` scrubbed to `00000101`, losing the real year.
 - **The notebook's review looked at different files from the run.** Its batch
   scan, header review and pixel sample ignored every selection setting, so a

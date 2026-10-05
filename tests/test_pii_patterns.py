@@ -91,6 +91,59 @@ class TestExistingPatternsUnchanged:
         assert detector.detect_pii("   ") is None
 
 
+class TestAnMrnGluedToItsLabelIsStillAnMrn:
+    r"""Defect #39. OCR drops the space between a label and its value.
+
+    Found in the PDF pipeline's Phase 0 (M5b): on a small-print sweep OCR read
+    ``MRN 22618841`` as ``MRN22618841`` on every line, and ``MRN`` was
+    ``\b\d{6,10}\b``. There is no word boundary between ``N`` and ``2`` --
+    both are word characters -- so 5 of 5 were missed, and GLiNER missed them
+    too. ``MRN:80979912`` was caught only because the colon makes a boundary.
+    The same failure class as 6c's ``05NOV03``: a routine OCR reading with the
+    spaces lost, and the identifier stays on the image.
+
+    The anchors are now "no digit either side", so a run of 6-10 digits is
+    found whatever letters it is glued to, and a longer run is still not
+    sliced into an MRN.
+    """
+
+    @pytest.mark.parametrize("text", [
+        "MRN22618841",          # the reported reading
+        "MRN:80979912",         # worked before; must still
+        "MRN 1234567",
+        "Record reference MRN22618841 confirmed",
+        "ID22618841X",          # glued on both sides
+        "1234567",
+    ])
+    def test_found(self, detector, text):
+        assert detector.detect_pii(text) == "MRN", text
+
+    @pytest.mark.parametrize("text", [
+        "12345",                # five digits: too short (ZIP claims it)
+        "MRN12345",
+        "12345678901",          # eleven digits: not sliced (PHONE claims it)
+        "A12345678901B",        # eleven, glued: still not sliced
+        "Visit_2",
+        "LVEF 55%",
+    ])
+    def test_not_an_mrn(self, detector, text):
+        # "Not an MRN", not "nothing": other patterns may rightly claim these.
+        assert detector.detect_pii(text) != "MRN", text
+
+    def test_the_pattern_reads_as_intended(self):
+        """A pinned spelling, so the boundary rule cannot drift back to ``\\b``
+        through a well-meant tidy-up without this test saying why."""
+        assert DEFAULT_PII_PATTERNS["MRN"] == r"(?<!\d)\d{6,10}(?!\d)"
+
+    def test_the_specific_id_is_checked_before_the_generic_one(self, detector):
+        """Glued digits now match MRN, so MRN must come after PATIENT_ID or it
+        claims ``PT001234``. First match wins (6c)."""
+        order = list(DEFAULT_PII_PATTERNS)
+        assert order.index("PATIENT_ID") < order.index("MRN")
+        assert detector.detect_pii("PT001234") == "PATIENT_ID"
+        assert detector.detect_pii("ID: 12345678") == "PATIENT_ID"
+
+
 class TestBuiltinsCanStillBeDisabled:
     def test_no_builtins_means_no_date_text(self):
         bare = PIIDetector(use_gliner=False, use_builtin_patterns=False)
