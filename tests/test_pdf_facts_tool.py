@@ -73,6 +73,33 @@ class TestCountsOnly:
             assert name not in out and name not in err, name
         assert str(folder) not in out
 
+    def test_rendering_the_first_pages_is_counted(self, tool, synth, capsys):
+        folder, manifest = synth
+        code, out, _err = _run(tool, capsys, folder, "--render", "first", "--dpi", "72")
+        assert code == 0
+        summary = tool.survey(folder, render="first", dpi=72)
+        opened = summary["documents"]["opened"]
+        assert summary["rendering"]["pages_rendered"] == opened
+        assert summary["rendering"].get("stepped_down", 0) == 0
+        assert summary["rendering"]["pixels"] >= opened * 612 * 792 - 1
+        assert summary["page_errors"] == {}
+        assert "pages_rendered" in out and "render_seconds" in out
+
+    def test_rendering_every_page_is_counted(self, tool, synth):
+        folder, _ = synth
+        summary = tool.survey(folder, render="all", dpi=72)
+        assert summary["rendering"]["pages_rendered"] == summary["pages"]
+
+    def test_a_step_down_is_counted(self, tool, tmp_path):
+        from reportlab.pdfgen import canvas
+
+        c = canvas.Canvas(str(tmp_path / "big.pdf"), pagesize=(3000, 3000), invariant=1)
+        c.showPage()
+        c.save()
+        summary = tool.survey(tmp_path, render="first")
+        assert summary["rendering"] == {"pages_rendered": 1, "stepped_down": 1,
+                                        "pixels": 36_000_000}
+
     def test_subfolders_are_not_read(self, tool, synth, tmp_path, capsys):
         folder, _ = synth
         (tmp_path / "review").mkdir()

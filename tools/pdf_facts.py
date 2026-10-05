@@ -1,11 +1,15 @@
 """Counts of what the PDFs in a local folder are, and whether they open.
 
-    python tools/pdf_facts.py <folder> [--out <dir>]
+    python tools/pdf_facts.py <folder> [--render first|all] [--dpi 200] [--out <dir>]
 
 Opens every ``*.pdf`` directly inside ``<folder>`` (not its subfolders) with
 :class:`deid_lab.pdf.document.PdfDocumentHandle` and prints **counts only**:
 how many opened, how many failed and why, how many are encrypted or
 incomplete. Never a file name -- file names are PHI.
+
+``--render first`` also renders the first page of each document (``all``:
+every page) with :func:`deid_lab.pdf.render.iter_page_images` and counts the
+pages rendered, the pixel-cap step-downs and the page errors by kind.
 
 ``--out`` also writes the counts as ``pdf_facts_summary.json`` into ``<dir>``,
 which must be outside every git checkout.
@@ -24,19 +28,35 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
+from deid_lab.pdf.render import PageError, iter_page_images
 from deid_lab.utils.output_guard import OutputInsideRepositoryError, refuse_if_in_git_repo
+
+SECTIONS = ("documents", "errors", "problems", "pdf_versions", "rendering", "page_errors")
 
 
 def _pdfs(folder: Path) -> List[Path]:
     return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".pdf")
 
 
-def survey(folder: Path) -> Dict[str, object]:
+def _render(handle: PdfDocumentHandle, counts: Dict[str, Counter], render: str,
+            dpi: int) -> None:
+    pages = None if render == "all" else [1]
+    for result in iter_page_images(handle, dpi=dpi, pages=pages):
+        if isinstance(result, PageError):
+            counts["page_errors"][result.kind.value] += 1
+            continue
+        counts["rendering"]["pages_rendered"] += 1
+        if result.stepped_down:
+            counts["rendering"]["stepped_down"] += 1
+        counts["rendering"]["pixels"] += result.pixels.shape[0] * result.pixels.shape[1]
+
+
+def survey(folder: Path, *, render: Optional[str] = None, dpi: int = 200) -> Dict[str, object]:
     """Open each PDF in *folder* and count what happened. No names kept."""
-    counts: Dict[str, Counter] = {"documents": Counter(), "errors": Counter(),
-                                  "problems": Counter(), "pdf_versions": Counter()}
+    counts: Dict[str, Counter] = {name: Counter() for name in SECTIONS}
     pages = 0
     started = time.perf_counter()
+    render_seconds = 0.0
     for path in _pdfs(folder):
         counts["documents"]["found"] += 1
         try:
@@ -58,31 +78,37 @@ def survey(folder: Path) -> Dict[str, object]:
                 counts["documents"]["repaired_by_pypdf"] += 1
             if handle.pypdf is not None:
                 counts["pdf_versions"][handle.pypdf.pdf_header.lstrip("%")] += 1
-    return {
-        "documents": dict(counts["documents"]),
-        "errors": dict(counts["errors"]),
-        "problems": dict(counts["problems"]),
-        "pdf_versions": dict(counts["pdf_versions"]),
-        "pages": pages,
-        "seconds": round(time.perf_counter() - started, 3),
-    }
+            if render:
+                tick = time.perf_counter()
+                _render(handle, counts, render, dpi)
+                render_seconds += time.perf_counter() - tick
+    summary: Dict[str, object] = {name: dict(counts[name]) for name in SECTIONS}
+    summary["pages"] = pages
+    summary["seconds"] = round(time.perf_counter() - started, 3)
+    if render:
+        summary["render_seconds"] = round(render_seconds, 3)
+    return summary
 
 
 def format_summary(summary: Dict[str, object]) -> str:
     lines = []
-    for section in ("documents", "errors", "problems", "pdf_versions"):
+    for section in SECTIONS:
         values = summary[section]
         lines.append(f"{section}:" + ("" if values else " none"))
         for key, value in sorted(values.items()):
             lines.append(f"  {key:<28}{value:>8,}")
-    lines.append(f"pages: {summary['pages']:,}")
-    lines.append(f"seconds: {summary['seconds']}")
+    for key in ("pages", "seconds", "render_seconds"):
+        if key in summary:
+            lines.append(f"{key}: {summary[key]:,}")
     return "\n".join(lines)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("folder", type=Path)
+    parser.add_argument("--render", choices=("first", "all"), default=None,
+                        help="also render the first page of each document, or every page")
+    parser.add_argument("--dpi", type=int, default=200)
     parser.add_argument("--out", type=Path, default=None,
                         help="write pdf_facts_summary.json here (outside any repository)")
     args = parser.parse_args(argv)
@@ -98,7 +124,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("the input is not a folder", file=sys.stderr)
         return 2
 
-    summary = survey(args.folder)
+    summary = survey(args.folder, render=args.render, dpi=args.dpi)
     print(format_summary(summary))
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
