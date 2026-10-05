@@ -26,6 +26,7 @@ from collections import Counter
 from typing import Optional, Sequence
 
 from deid_lab.pdf.discover import discover_pdfs
+from deid_lab.pdf.workdir import Payload, WorkDir
 from deid_lab.runner.discovery import (
     S3_PROBE_WORKERS,
     S3_SCHEME,
@@ -37,6 +38,7 @@ from deid_lab.utils.output_guard import (
     OutputInsideRepositoryError,
     refuse_if_in_git_repo,
 )
+from deid_lab.utils.run_stamp import new_run_id
 
 
 def _arguments(argv: Optional[Sequence[str]]) -> argparse.Namespace:
@@ -63,6 +65,18 @@ def _print_counts(title: str, counts: Counter) -> None:
         print(f"  {name:<24} {counts[name]:>8}")
 
 
+def _check_work_folder(work: WorkDir) -> bool:
+    """Write, read back and delete one file in the run folder.
+
+    A run spills large objects there and must be able to delete them again;
+    a synced or scanned folder that holds files open shows up here, before
+    any PHI is written.
+    """
+    with Payload(path=work.spill(b"%PDF-probe"), work=work) as probe:
+        readable = probe.head(5) == b"%PDF-"
+    return readable and not work.failures
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _arguments(argv)
     try:
@@ -70,6 +84,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except OutputInsideRepositoryError as exc:
         sys.exit(str(exc))
 
+    with WorkDir(args.review_dir, new_run_id()) as work:
+        print(f"work folder check: {'ok' if _check_work_folder(work) else 'FAILED'}")
+        return _inventory(args)
+
+
+def _inventory(args: argparse.Namespace) -> int:
     name_filter = NameFilter(args.path_filter, require_all=not args.any)
     if args.input.startswith(S3_SCHEME):
         bucket, prefix = parse_s3_uri(args.input)
