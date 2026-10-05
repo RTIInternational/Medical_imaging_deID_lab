@@ -14,7 +14,7 @@ released yet.
 ### Added
 
 - **`RunConfig` — one configuration schema** behind the CLI, the notebook and
-  the Python API, with a `validate()` preflight returning twenty-one checks as
+  the Python API, with a `validate()` preflight returning twenty-two checks as
   a report rather than raising. `--strict` refuses to start on an error.
 - **`DeidRunner`** — discovery, selection and processing as three steps.
 - **Four capability axes**: `--header-mode`, `--pixel-mode`, `--pixel-scope`
@@ -47,6 +47,21 @@ released yet.
   "8 files".
 - `RunPlan.listed` / `.matched` and `BatchSource.listed` / `.matched`: how
   many names were listed under the input and how many `path_filter` kept.
+- **`io_workers`** (`--io-workers`, default 32): how many S3 requests run at
+  once — the DICOM probe, the notebook's header survey, and the S3 client's
+  connection pool, which is sized to match. boto3's default pool is 10, which
+  would have capped 32 threads at 10 connections. Preflight rejects values
+  below 1 and warns above 128, where S3 starts throttling and a throttled probe
+  would count a real DICOM as non-DICOM.
+- **Header surveys can be saved and reused.** `survey_headers(...,
+  saved=path)` writes the survey as a CSV; `reuse_saved=True` reads it back
+  instead of surveying again, but only for exactly the same files in the same
+  order and the same tags. Reuse is never the default, because unchanged names
+  do not mean unchanged headers — an in-place run rewrites them. The file holds
+  original header values, so a path inside a git repository is refused before
+  anything is read.
+- Survey progress in the log (`survey_progress`): count, rate and time left,
+  at most every 15 seconds.
 
 ### Fixed
 
@@ -104,6 +119,12 @@ released yet.
   per key, in the notebook's review and again in the run, for files the
   selection then discarded. The filter now runs as the input is listed, so
   only matching names are probed. The files selected are unchanged.
+- **The notebook's batch scan took hours on a large batch.** It read one
+  header at a time — one S3 request after another, roughly 4-5 hours for 400K
+  files — and its grouping compared each value against every distinct value
+  seen so far, so 100K files with 10K distinct study descriptions took 35 s
+  to group. Headers are now read 32 at a time in input order, and grouping is
+  linear (0.2 s on the same data) with byte-identical output.
 
 ### Changed
 
@@ -123,6 +144,9 @@ released yet.
 - ⚠️ **Local runs that use `start_index`, `max_files` or `file_indices` now
   count files in sorted order.** An index worked out against the old order
   selects a different file. S3 runs are unaffected.
+- The S3 DICOM probe runs 32 requests at once, not 8.
+- A header reader that raises no longer ends a survey: that file is recorded
+  as unreadable and counted, so one bad object cannot lose hours of reads.
 - ⚠️ **Local runs that set `exclude_dir` now exclude those paths.**
 - **`/` and `\` mean the same in `path_filter` and `exclude_dir`**, on local
   input and on S3. On S3 the only change is that a value containing `\` now

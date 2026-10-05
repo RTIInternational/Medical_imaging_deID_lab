@@ -795,6 +795,11 @@ class TestASurveyNeverLandsInARepository:
 
 
 class TestSurveyHeadersReusesASavedSurvey:
+    """Reuse is opt-in: ``reuse_saved=True``. A saved survey records header
+    values, and the same names in the same order can still hold different
+    contents -- an in-place redaction run rewrites every header without
+    renaming anything. Reusing by default would show the pre-redaction values
+    as if they were current. So ``saved=`` alone always reads and rewrites."""
 
     def _counting(self):
         calls = []
@@ -815,7 +820,7 @@ class TestSurveyHeadersReusesASavedSurvey:
         assert path.exists() and len(calls) == 3
 
         again = survey_headers(names, reader, tags=TAGS, workers=2,
-                               progress=False, saved=path)
+                               progress=False, saved=path, reuse_saved=True)
         assert len(calls) == 3, "a matching saved survey was read again"
         assert again == first
 
@@ -829,7 +834,7 @@ class TestSurveyHeadersReusesASavedSurvey:
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger=SURVEY_LOGGER):
             survey_headers(names, raising_on_bad, tags=TAGS, progress=False,
-                           saved=path)
+                           saved=path, reuse_saved=True)
         assert "1 of 3 file(s) had no readable header" in caplog.text
 
     def test_a_different_selection_is_surveyed_and_saved_afresh(self, tmp_path):
@@ -838,11 +843,31 @@ class TestSurveyHeadersReusesASavedSurvey:
         survey_headers(["a", "b"], reader, tags=TAGS, progress=False,
                        saved=path)
         rows = survey_headers(["a", "c"], reader, tags=TAGS, progress=False,
-                              saved=path)
+                              saved=path, reuse_saved=True)
 
         assert calls == ["a", "b", "a", "c"]
         assert [r.name for r in rows] == ["a", "c"]
         assert load_survey(path, ["a", "c"], tags=TAGS) == rows
+
+    def test_by_default_a_matching_survey_is_read_again_and_rewritten(
+            self, tmp_path):
+        """The header values may have changed under the same names -- e.g. an
+        in-place run. Without ``reuse_saved`` the saved file is refreshed,
+        never trusted."""
+        names = ["a", "b"]
+        path = tmp_path / "survey.csv"
+        calls, reader = self._counting()
+        survey_headers(names, reader, tags=TAGS, progress=False, saved=path)
+        stamp = path.stat().st_mtime_ns
+        path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        survey_headers(names, reader, tags=TAGS, progress=False, saved=path)
+        assert calls == ["a", "b", "a", "b"], "reused without being asked"
+        assert path.stat().st_mtime_ns >= stamp
+
+    def test_reuse_needs_a_saved_path(self):
+        with pytest.raises(ValueError):
+            survey_headers(["a"], ds_for, tags=TAGS, progress=False,
+                           reuse_saved=True)
 
     def test_no_saved_path_writes_nothing(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

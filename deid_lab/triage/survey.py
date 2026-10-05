@@ -60,10 +60,11 @@ reasons, both fixed here:
 - :func:`group_rows` scanned a list per row for each report tag, quadratic
   in the distinct values: 100K rows x 10K ``StudyDescription`` took 35.4 s.
 
-A survey can also be saved (:func:`save_survey`) and reused
-(:func:`load_survey`, or ``survey_headers(..., saved=path)``) -- but only for
-exactly the same ordered names and tags, because a stale one reviews other
-files than the run processes.
+A survey can also be saved (:func:`save_survey`, or ``survey_headers(...,
+saved=path)``) and, on request, reused (:func:`load_survey`, or
+``reuse_saved=True``) -- but only for exactly the same ordered names and tags,
+because a stale one reviews other files than the run processes; and never by
+default, because unchanged names do not mean unchanged headers.
 """
 from __future__ import annotations
 
@@ -312,6 +313,7 @@ def survey_headers(
     workers: int = SURVEY_WORKERS,
     progress=None,
     saved=None,
+    reuse_saved: bool = False,
 ) -> List[SurveyRow]:
     """Read *tags* from every name, once.
 
@@ -351,16 +353,26 @@ def survey_headers(
     as ``observer=None`` means the default bar in the runner; ``False`` is
     silence. A callback that raises is dropped, never fatal.
 
-    *saved*, a CSV path, makes the survey reusable: if it holds a survey of
-    exactly these names in this order and these tags, it is returned and
-    nothing is read; otherwise the survey runs and is written there. See
-    :func:`load_survey` for why "exactly" is the whole point, and note it
-    refuses a path inside a git repository *before* reading anything.
+    *saved*, a CSV path: the survey is written there when it finishes. It
+    is refused if inside a git repository, *before* anything is read.
+
+    ⚠️ **Reuse is opt-in: ``reuse_saved=True``.** Then a saved survey of
+    exactly these names in this order and these tags is returned and nothing
+    is read (see :func:`load_survey` for why "exactly"). Not the default,
+    because the same names can hold different contents -- an in-place
+    redaction run rewrites every header and renames nothing, and a reused
+    survey would show the pre-redaction values as current. Reuse only when
+    the files are known not to have changed since the survey was saved.
     """
     if workers < 1:
         raise ValueError(f"workers must be at least 1, not {workers}")
+    if reuse_saved and saved is None:
+        raise ValueError("reuse_saved=True needs a saved= path to reuse")
     names = list(names)
-    if saved is not None:
+    if saved is not None and not reuse_saved:
+        # Fails here, not after hours of reading, if the path is unsafe.
+        refuse_if_in_git_repo(saved, what="header survey")
+    if saved is not None and reuse_saved:
         reused = load_survey(saved, names, tags=tags)
         if reused is not None:
             _warn_unreadable(reused)
