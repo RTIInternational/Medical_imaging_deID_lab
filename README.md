@@ -565,6 +565,16 @@ deid_lab/triage/candidates.py        propose bounding boxes from OCR
 deid_lab/triage/validate.py          check a rule before trusting it
 deid_lab/triage/review.py            one directory per triage pass
 
+deid_lab/pdf/discover.py             PDF review pipeline: what a file is, by signature
+deid_lab/pdf/workdir.py              a guarded run folder for temporary files
+deid_lab/pdf/containers.py           ZIP and tar walking, within limits
+deid_lab/pdf/records.py              one record per document or refusal
+deid_lab/pdf/source.py               every PDF in a batch, archives included
+deid_lab/pdf/document.py             open a PDF with pdfium and pypdf; error kinds
+deid_lab/pdf/render.py               one page at a time, under a pixel cap
+deid_lab/pdf/geometry.py             render pixels <-> PDF page points
+deid_lab/pdf/facts.py                a plain record of each document
+
 deid_lab/pipeline/batch.py           job orchestration
 deid_lab/pipeline/archive_handler.py       local archives
 deid_lab/pipeline/s3_archive_handler.py    archives on S3

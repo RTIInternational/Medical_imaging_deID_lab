@@ -53,10 +53,11 @@ class TestTheInventory:
         assert tool.main([str(corpus), str(review)]) == 0
         out = capsys.readouterr().out
         assert "work folder check: ok" in out
-        assert "keys listed 18, matched 18, not PDF or archive 1" in out
+        # 19 keys since S10 joined the generator (2b-3).
+        assert "keys listed 19, matched 19, not PDF or archive 1" in out
         got = counts(out)
-        assert got["pdf"] == 14 and got["archive"] == 3          # listed keys
-        assert got["pdf ok"] == 16          # 14 listed, less the fake, plus 3 members
+        assert got["pdf"] == 15 and got["archive"] == 3          # listed keys
+        assert got["pdf ok"] == 17          # 15 listed, less the fake, plus 3 members
         assert got["pdf not_pdf"] == 1
         assert got["archive ok"] == 4       # three listed archives and inner.zip
         assert "records with an unsafe member name: 0" in out
@@ -84,9 +85,9 @@ class TestTheInventory:
         tool.main([str(corpus), str(tmp_path / "review"), "--path-filter", "s8_",
                    "--exclude-dir", "s8_in"])
         out = capsys.readouterr().out
-        # 18 keys less s8_in.zip and s8_in.tar.gz; then s8_misnamed.bin,
+        # 19 keys less s8_in.zip and s8_in.tar.gz; then s8_misnamed.bin,
         # s8_nested.zip and s8_not_really.pdf match.
-        assert "keys listed 16, matched 3" in out
+        assert "keys listed 17, matched 3" in out
         got = counts(out)
         assert got["archive ok"] == 2 and got["pdf ok"] == 2 and got["pdf not_pdf"] == 1
 

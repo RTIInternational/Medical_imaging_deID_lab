@@ -75,6 +75,26 @@ released yet.
   (`classify_keys`, `DicomClassifier`), so another file type can reuse the
   listing, `exclude_dir`, `path_filter` and probe-only-what-is-undecided
   without a copy. DICOM results are byte-identical.
+- **The PDF review pipeline's foundations** (`deid_lab/pdf/`), a separate,
+  review-only pipeline for scanned PDFs. Not yet runnable end to end; this is
+  what finds and opens documents:
+  - finding PDFs locally, on S3 and inside ZIP and tar archives, including
+    nested ones (`discover.py`, `containers.py`, `source.py`). A file is typed
+    by its signature, fixed-position ones first, so a ZIP or tar whose first
+    member is a PDF is not misread as one PDF. Archives are walked within
+    limits — depth 3, 1 GiB per member, 8 GiB per archive, 100,000 entries,
+    100:1 compression measured on bytes actually decompressed — and members
+    are never extracted by name. Every document and every refusal becomes a
+    record, so nothing is dropped silently;
+  - a run folder for temporary files under the review directory, never the
+    system temp folder, with files closed before deletion (`workdir.py`);
+  - opening with pdfium and pypdf, with encrypted, corrupt and
+    page-count-mismatch documents recorded as errors, never as clean
+    (`document.py`); rendering one page at a time under a 36-megapixel cap
+    (`render.py`); one coordinate frame, PDF page points, checked against
+    pdfium (`geometry.py`); and a facts record per document (`facts.py`);
+  - `tools/pdf_inventory.py` and `tools/pdf_facts.py`, which print counts
+    only.
 
 ### Fixed
 
@@ -165,6 +185,9 @@ released yet.
 - ⚠️ **Local runs that use `start_index`, `max_files` or `file_indices` now
   count files in sorted order.** An index worked out against the old order
   selects a different file. S3 runs are unaffected.
+- ⚠️ **New runtime dependencies:** `pypdfium2`, `pypdf` and `cryptography`,
+  for the PDF review pipeline. All three have permissive licences; PyMuPDF
+  was not used because it is AGPL.
 - The S3 DICOM probe runs 32 requests at once, not 8.
 - A header reader that raises no longer ends a survey: that file is recorded
   as unreadable and counted, so one bad object cannot lose hours of reads.

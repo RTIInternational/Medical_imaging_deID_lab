@@ -139,7 +139,9 @@ def s3_objects(corpus: Path) -> dict:
 # ─────────────────────────────────────────────────────────── shapes ──
 def expected_identities(top: str, sep: str) -> list:
     j = lambda name: top + sep + name if top else name  # noqa: E731
+    # s10_ sorts before s1_baseline ("0" < "_"). S10 arrived with 2b-3.
     return [
+        j("s10_rotate_crop_content.pdf"),
         j("s1_baseline.pdf"), j("s2_mixed_rotation.pdf"), j("s3_rotate_flag.pdf"),
         j("s4_hidden_text.pdf"), j("s4_text_layer.pdf"), j("s5_metadata.pdf"),
         j("s5_metadata_clean.pdf"), j("s6_annotations.pdf"), j("s7_small_print.pdf"),
@@ -328,7 +330,7 @@ class TestS3:
         client = FakeS3(s3_objects(corpus))
         found = discover_pdfs(PREFIX, bucket="b", s3_client=client)
         res = drain(iter_documents(found, work=work, s3_client=client))
-        assert len(res) == 21
+        assert len(res) == 22
         assert any(key == "p/s8_nested.zip" and rng is None for key, rng in client.calls)
 
     def test_s3_without_a_client_is_an_error(self, corpus, work):
@@ -370,11 +372,11 @@ class TestPayloadLifetime:
         it = iter_documents(discover_pdfs(str(corpus)), work=work,
                             limits=ArchiveLimits(spill_bytes=100))
         items = []
-        for item in it:
-            items.append(item)
-            if len(items) == 12:          # s8_in.zip!/docs/scan.pdf, spilled
-                break
-        member = items[11]
+        for item in it:                   # found by identity, not position,
+            items.append(item)            # so a new fixture cannot move it
+            if item.record.chain[-1] == "docs/scan.pdf":
+                break                     # s8_in.zip!/docs/scan.pdf, spilled
+        member = items[-1]
         assert member.record.chain[-1] == "docs/scan.pdf"
         spilled = member.payload.path
         assert spilled.exists()

@@ -378,6 +378,7 @@ class TestDiscoverPdfs:
         out = discover_pdfs(str(corpus))
         kinds = {os.path.basename(k): v for k, v in out.units}
         assert kinds == {
+            "s10_rotate_crop_content.pdf": PDF,   # added with 2b-3
             "s1_baseline.pdf": PDF, "s2_mixed_rotation.pdf": PDF,
             "s3_rotate_flag.pdf": PDF, "s4_hidden_text.pdf": PDF,
             "s4_text_layer.pdf": PDF, "s5_metadata.pdf": PDF,
@@ -390,7 +391,7 @@ class TestDiscoverPdfs:
             "s9_user_password.pdf": PDF,
         }
         assert [os.path.basename(k) for k in out.unrecognised] == ["manifest.json"]
-        assert out.listed == out.matched == 18
+        assert out.listed == out.matched == 19          # 18 + S10 (2b-3)
         assert out.label == str(corpus) and out.bucket is None
 
     def test_one_list_sorted_by_key_pdfs_and_archives_interleaved(self, tmp_path, pdf):
