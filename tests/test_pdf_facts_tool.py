@@ -66,6 +66,19 @@ class TestCountsOnly:
                                        if d["expected_error"] is None and d["is_pdf"])
         assert "encrypted" in out and "corrupt" in out
 
+    def test_it_counts_forms_encryption_and_rotations(self, tool, synth):
+        folder, manifest = synth
+        summary = tool.survey(folder)
+        opened = summary["documents"]["opened"]
+        assert summary["form_types"] == {"none": opened - 1, "acroform": 1}     # S6
+        assert summary["encryption"] == {"none": opened - 1, "AESV2 R4": 1}
+        assert sum(summary["rotations"].values()) == summary["pages"]
+        # S3 carries /Rotate 90, 180 and 270; S10 another 90.
+        assert summary["rotations"]["90"] == 2
+        assert summary["rotations"]["180"] == summary["rotations"]["270"] == 1
+        assert summary["pdf_versions"] == {"1.3": opened}
+        assert summary["versions"]["pypdf"]
+
     def test_it_prints_no_file_name(self, tool, synth, capsys):
         folder, _manifest = synth
         _code, out, err = _run(tool, capsys, folder)
@@ -125,6 +138,6 @@ class TestTheSummaryFile:
             encoding="utf-8"))
         assert written["documents"]["found"] == sum(
             d["file"].endswith(".pdf") for d in manifest["documents"])
-        assert written["pdf_versions"] == {"PDF-1.3": written["documents"]["opened"]}
+        assert sum(written["pdf_versions"].values()) == written["documents"]["opened"]
         for name in _names(folder):
             assert name not in json.dumps(written), name

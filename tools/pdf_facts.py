@@ -5,7 +5,10 @@
 Opens every ``*.pdf`` directly inside ``<folder>`` (not its subfolders) with
 :class:`deid_lab.pdf.document.PdfDocumentHandle` and prints **counts only**:
 how many opened, how many failed and why, how many are encrypted or
-incomplete. Never a file name -- file names are PHI.
+incomplete; from :func:`deid_lab.pdf.facts.document_facts`, counts by format
+version, form type, encryption method and page rotation, and how many
+documents carry warnings; and the PDF libraries' versions. Never a file
+name -- file names are PHI.
 
 ``--render first`` also renders the first page of each document (``all``:
 every page) with :func:`deid_lab.pdf.render.iter_page_images` and counts the
@@ -28,10 +31,12 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
+from deid_lab.pdf.facts import document_facts, library_versions
 from deid_lab.pdf.render import PageError, iter_page_images
 from deid_lab.utils.output_guard import OutputInsideRepositoryError, refuse_if_in_git_repo
 
-SECTIONS = ("documents", "errors", "problems", "pdf_versions", "rendering", "page_errors")
+SECTIONS = ("documents", "errors", "problems", "pdf_versions", "form_types", "encryption",
+            "rotations", "rendering", "page_errors")
 
 
 def _pdfs(folder: Path) -> List[Path]:
@@ -76,13 +81,21 @@ def survey(folder: Path, *, render: Optional[str] = None, dpi: int = 200) -> Dic
                 counts["problems"][problem.kind.value] += 1
             if handle.pypdf_notes:
                 counts["documents"]["repaired_by_pypdf"] += 1
-            if handle.pypdf is not None:
-                counts["pdf_versions"][handle.pypdf.pdf_header.lstrip("%")] += 1
+            facts = document_facts(handle)
+            counts["pdf_versions"][facts.pdf_version or "unknown"] += 1
+            counts["form_types"][facts.form_type] += 1
+            counts["encryption"][facts.encryption or "none"] += 1
+            for page in facts.pages:
+                counts["rotations"]["unknown" if page.rotate is None else str(page.rotate)] += 1
+            if facts.warnings:
+                counts["documents"]["with_warnings"] += 1
+                counts["documents"]["warnings"] += len(facts.warnings)
             if render:
                 tick = time.perf_counter()
                 _render(handle, counts, render, dpi)
                 render_seconds += time.perf_counter() - tick
     summary: Dict[str, object] = {name: dict(counts[name]) for name in SECTIONS}
+    summary["versions"] = library_versions()
     summary["pages"] = pages
     summary["seconds"] = round(time.perf_counter() - started, 3)
     if render:
@@ -100,6 +113,7 @@ def format_summary(summary: Dict[str, object]) -> str:
     for key in ("pages", "seconds", "render_seconds"):
         if key in summary:
             lines.append(f"{key}: {summary[key]:,}")
+    lines.append("versions: " + ", ".join(f"{k} {v}" for k, v in summary["versions"].items()))
     return "\n".join(lines)
 
 
