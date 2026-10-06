@@ -59,7 +59,7 @@ PDF_MAGIC = b"%PDF-"
 
 #: ``(offset, magic, sniffed kind, compression)``, checked in this order and
 #: before ``%PDF-`` anywhere. ``compression`` names the stream format of a
-#: ``"compressed"`` file.
+#: ``"compressed"`` file, for :func:`compression_of`.
 SIGNATURES: Tuple[Tuple[int, bytes, str, Optional[str]], ...] = (
     (0, PDF_MAGIC, "pdf", None),
     (0, b"PK\x03\x04", "zip", None),
@@ -100,6 +100,14 @@ def sniff(head: bytes) -> Optional[str]:
             return kind
     if PDF_MAGIC in head:
         return "pdf"
+    return None
+
+
+def compression_of(head: bytes) -> Optional[str]:
+    """``"gzip"``, ``"bz2"`` or ``"xz"`` for a compressed stream, else ``None``."""
+    for offset, magic, _kind, compression in SIGNATURES:
+        if compression and head[offset:offset + len(magic)] == magic:
+            return compression
     return None
 
 

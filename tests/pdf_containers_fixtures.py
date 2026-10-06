@@ -103,6 +103,29 @@ def raw_zip(entries: Iterable[RawEntry]) -> bytes:
     return out.getvalue()
 
 
+def patch_member(data: bytes, index: int, *, flags: Optional[int] = None,
+                 method: Optional[int] = None) -> bytes:
+    """Overwrite member *index*'s flag bits and/or method in **both** its
+    local header and its central-directory entry -- how an encrypted or AES
+    member looks to a reader that cannot decrypt it."""
+    buf = bytearray(data)
+    eocd = buf.rfind(b"PK\x05\x06")
+    count, _size, cd = struct.unpack("<HII", buf[eocd + 10:eocd + 20])
+    pos = cd
+    for i in range(count):
+        assert buf[pos:pos + 4] == b"PK\x01\x02"
+        name_len, extra_len, comment_len = struct.unpack("<HHH", buf[pos + 28:pos + 34])
+        local = struct.unpack("<I", buf[pos + 42:pos + 46])[0]
+        if i == index:
+            for at, off_flags, off_method in ((pos, 8, 10), (local, 6, 8)):
+                if flags is not None:
+                    struct.pack_into("<H", buf, at + off_flags, flags)
+                if method is not None:
+                    struct.pack_into("<H", buf, at + off_method, method)
+        pos += 46 + name_len + extra_len + comment_len
+    return bytes(buf)
+
+
 def tar_bytes(members: Sequence, *, compression: Optional[str] = None) -> bytes:
     """A ustar archive. Each member is ``(name, data)`` or a ready ``TarInfo``
     (for links, devices and FIFOs, whose data is empty)."""

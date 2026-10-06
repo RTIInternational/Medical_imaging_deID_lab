@@ -25,7 +25,8 @@ import sys
 from collections import Counter
 from typing import Optional, Sequence
 
-from deid_lab.pdf.discover import discover_pdfs
+from deid_lab.pdf.containers import ArchiveBudget, ArchiveLimits, walk
+from deid_lab.pdf.discover import ARCHIVE, discover_pdfs
 from deid_lab.pdf.workdir import Payload, WorkDir
 from deid_lab.runner.discovery import (
     S3_PROBE_WORKERS,
@@ -86,10 +87,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     with WorkDir(args.review_dir, new_run_id()) as work:
         print(f"work folder check: {'ok' if _check_work_folder(work) else 'FAILED'}")
-        return _inventory(args)
+        return _inventory(args, work)
 
 
-def _inventory(args: argparse.Namespace) -> int:
+def _walk_local_archives(found, work: WorkDir) -> Counter:
+    """Every member record of every local archive, counted by kind and
+    status. S3 archives are counted once 2a-4 downloads them."""
+    counts: Counter = Counter()
+    for key, kind in found.units:
+        if kind != ARCHIVE or found.bucket is not None:
+            continue
+        source = Payload(path=key)
+        for item in walk(source, [key], [0], ArchiveBudget(ArchiveLimits()), work):
+            counts[f"{item.record.kind} {item.record.status}"] += 1
+            if item.payload is not None:
+                item.payload.close()
+    return counts
+
+
+def _inventory(args: argparse.Namespace, work: WorkDir) -> int:
     name_filter = NameFilter(args.path_filter, require_all=not args.any)
     if args.input.startswith(S3_SCHEME):
         bucket, prefix = parse_s3_uri(args.input)
@@ -107,6 +123,8 @@ def _inventory(args: argparse.Namespace) -> int:
     print(f"listed {found.listed}, matched {found.matched}, "
           f"not PDF or archive {len(found.unrecognised)}")
     _print_counts("listed keys by kind:", Counter(kind for _key, kind in found.units))
+    _print_counts("archive records by kind and status:",
+                  _walk_local_archives(found, work))
     return 0
 
 
