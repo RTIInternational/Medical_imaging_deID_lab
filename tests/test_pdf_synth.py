@@ -65,7 +65,7 @@ class TestTheManifestDescribesTheFiles:
     def test_every_set_is_present(self, corpus):
         _, manifest = corpus
         sets = {d["set"] for d in manifest["documents"]}
-        assert sets == {"S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9"}
+        assert sets == {"S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10"}
 
     def test_every_listed_file_exists(self, corpus):
         out, manifest = corpus
@@ -161,7 +161,7 @@ class TestRotationIsRecordedTheRightWayRound:
         del ref
         return max(scores, key=scores.get)
 
-    @pytest.mark.parametrize("set_name", ["S2", "S3"])
+    @pytest.mark.parametrize("set_name", ["S2", "S3", "S10"])
     def test_rendered_pages_match_their_recorded_rotation(self, corpus, set_name):
         out, manifest = corpus
         checked = 0
@@ -175,7 +175,7 @@ class TestRotationIsRecordedTheRightWayRound:
                 assert self._best_angle(rendered, upright) == p["displayed_rotation"], (
                     d["file"], p["page"])
                 checked += 1
-        assert checked >= 3
+        assert checked >= (1 if set_name == "S10" else 3)   # S10 is one page
 
     def test_s2_mixes_all_four_rotations_and_the_no_text_pages(self, corpus):
         _, manifest = corpus
@@ -183,6 +183,26 @@ class TestRotationIsRecordedTheRightWayRound:
         assert {p["displayed_rotation"] for p in pages if p["kind"] == "form"} == {
             0, 90, 180, 270}
         assert {"blank", "photo"} <= {p["kind"] for p in pages}
+
+    def test_s3_stores_sideways_pages_sideways(self, corpus):
+        """The MediaBox is the stored image's shape, so nothing is cut off,
+        and /Rotate turns it back to a portrait page.
+
+        ⚠️ Until 2b-3 it was not: reportlab swaps the MediaBox for /Rotate 90
+        and 270, so the 90 and 270 pages had a portrait MediaBox with the
+        landscape image overflowing it by 180 pt, and displayed landscape.
+        The correlation test above could not see it -- it compares 48 x 48
+        thumbnails, which squash both shapes to a square.
+        """
+        out, manifest = corpus
+        for d in _docs(manifest, "S3"):
+            doc = _open(out, d)
+            for p in d["pages"]:
+                page = doc[p["page"] - 1]
+                x0, y0, x1, y1 = page.get_mediabox(fallback_ok=False)
+                stored = (792, 612) if p["stored_rotation"] in (90, 270) else (612, 792)
+                assert (x1 - x0, y1 - y0) == stored, (p["page"], p["stored_rotation"])
+                assert page.get_size() == (612, 792), p["page"]
 
     def test_s3_uses_the_rotate_flag_and_displays_upright(self, corpus):
         out, manifest = corpus
@@ -192,6 +212,110 @@ class TestRotationIsRecordedTheRightWayRound:
                 assert p["rotate_flag"] in (90, 180, 270)
                 assert doc[p["page"] - 1].get_rotation() == p["rotate_flag"]
                 assert p["displayed_rotation"] == 0
+
+
+class TestS10EveryFrameAtOnce:
+    """S10 is PageGeometry's fixture: /Rotate 90, an offset CropBox, a MediaBox
+    not at the origin, and content stored upside down. Its manifest claims are
+    checked against what pdfium and pypdf read from the file."""
+
+    def _s10(self, corpus):
+        out, manifest = corpus
+        [doc] = _docs(manifest, "S10")
+        return out / doc["file"], doc["pages"][0]
+
+    def test_rotation_flags_are_as_recorded(self, corpus):
+        path, page = self._s10(corpus)
+        assert (page["stored_rotation"], page["rotate_flag"], page["displayed_rotation"]) == (
+            180, 90, 270)
+        doc = pypdfium2.PdfDocument(str(path))
+        assert doc[0].get_rotation() == 90
+
+    def test_the_boxes_are_as_recorded(self, corpus):
+        path, page = self._s10(corpus)
+        p = pypdfium2.PdfDocument(str(path))[0]
+        assert list(p.get_mediabox(fallback_ok=False)) == page["mediabox"] == [-12, -6, 690, 870]
+        assert list(p.get_cropbox(fallback_ok=False)) == page["cropbox"] == [30, 21, 660, 843]
+        assert list(p.get_bbox()) == page["cropbox"]
+        r = pypdf.PdfReader(str(path)).pages[0]
+        assert [float(v) for v in r.mediabox] == page["mediabox"]
+        assert [float(v) for v in r.cropbox] == page["cropbox"]
+        assert page["content_matrix"] == [-1, 0, 0, -1, 648, 828]
+
+    @staticmethod
+    def _glyph_boxes(page, text, near=None):
+        """Per-character boxes of *text* on a pdfium page (nearest to *near*)."""
+        tp = page.get_textpage()
+        full = tp.get_text_range()
+        candidates, at = [], full.find(text)
+        while at >= 0:
+            candidates.append([tp.get_charbox(i) for i in range(at, at + len(text))
+                               if not full[i].isspace()])
+            at = full.find(text, at + 1)
+        assert candidates, text
+        if near is None:
+            return candidates
+        return min(candidates, key=lambda boxes: abs(min(b[0] for b in boxes) - near[0])
+                   + abs(min(b[1] for b in boxes) - near[1]))
+
+    def test_every_glyph_is_the_upright_glyph_turned_by_the_content_matrix(self, corpus):
+        """The formula, checked exactly: each S10 character box equals the
+        same character's box on the upright vector page, mapped through
+        (x, y) -> (648 - x, 828 - y)."""
+        path, page = self._s10(corpus)
+        s10 = pypdfium2.PdfDocument(str(path))[0]
+        spec = pdf_synth.form_page_spec(page["form_seed"], page["page_seed"])
+        upright = pypdfium2.PdfDocument(pdf_synth.vector_form_pdf(spec)[0])[0]
+        layer = [x for x in page["planted"] if x["layer"] == "text_layer"]
+        assert len(layer) >= 10
+        for item in layer:
+            x0, top, x1, bottom = item["bbox_pt"]
+            mine = self._glyph_boxes(upright, item["text"], near=(x0, 792 - bottom))
+            ux0, uy0, _ux1, _uy1 = item["bbox_user_pt"]
+            theirs = self._glyph_boxes(s10, item["text"], near=(ux0, uy0))
+            assert len(mine) == len(theirs)
+            for (l, b, r, t), got in zip(mine, theirs):
+                want = (648 - r, 828 - t, 648 - l, 828 - b)
+                assert max(abs(g - w) for g, w in zip(got, want)) < 0.01, (item, got, want)
+
+    def test_recorded_user_space_boxes_hold_the_glyphs(self, corpus):
+        """``bbox_user_pt`` spans the advance widths and the font's ascent and
+        descent, so the inked glyphs sit inside it (side bearings, up to ~2 pt
+        for a final '1' at 11 pt, keep them from touching its ends)."""
+        path, page = self._s10(corpus)
+        s10 = pypdfium2.PdfDocument(str(path))[0]
+        for item in (x for x in page["planted"] if x["layer"] == "text_layer"):
+            x_min, y_min, x_max, y_max = item["bbox_user_pt"]
+            boxes = self._glyph_boxes(s10, item["text"], near=(x_min, y_min))
+            left, bottom = min(b[0] for b in boxes), min(b[1] for b in boxes)
+            right, top = max(b[2] for b in boxes), max(b[3] for b in boxes)
+            slack = 0.5
+            assert x_min - slack <= left < right <= x_max + slack, (item, left, right)
+            assert y_min - slack <= bottom < top <= y_max + slack, (item, bottom, top)
+            assert (right - left) >= 0.75 * (x_max - x_min), item
+
+    def test_the_content_really_is_upside_down(self, corpus):
+        """Reading order runs right to left in user space."""
+        path, page = self._s10(corpus)
+        p = pypdfium2.PdfDocument(str(path))[0]
+        tp = p.get_textpage()
+        full = tp.get_text_range()
+        name = next(x for x in page["planted"] if x["layer"] == "text_layer"
+                    and x["kind"] == "name")["text"]
+        at = full.find(name)
+        first, last = tp.get_charbox(at), tp.get_charbox(at + len(name) - 1)
+        assert first[0] > last[0]
+
+    def test_every_planted_item_has_a_user_space_box(self, corpus):
+        _path, page = self._s10(corpus)
+        for item in page["planted"]:
+            x0, top, x1, bottom = item["bbox_pt"]
+            assert item["bbox_user_pt"] == [round(648 - x1, 2), round(36 + top, 2),
+                                            round(648 - x0, 2), round(36 + bottom, 2)]
+            # Inside the visible (crop) box.
+            cx0, cy0, cx1, cy1 = page["cropbox"]
+            ux0, uy0, ux1, uy1 = item["bbox_user_pt"]
+            assert cx0 <= ux0 < ux1 <= cx1 and cy0 <= uy0 < uy1 <= cy1, item
 
 
 # ───────────────────────────────────────────────────────── the text layer ──

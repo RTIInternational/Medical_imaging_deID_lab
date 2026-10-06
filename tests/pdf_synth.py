@@ -33,7 +33,9 @@ Rotation, recorded three ways per page
     displays upright.
 
 Boxes are always in the *upright* page frame, points, origin top-left:
-``[x0, top, x1, bottom]``.
+``[x0, top, x1, bottom]``. S10, whose content is stored upside down inside a
+larger, cropped page, also records ``bbox_user_pt``: the same box in PDF user
+space (points, y up, unrotated), ``[x_min, y_min, x_max, y_max]``.
 
 Determinism: the same seed and profile give byte-identical files, except the
 two encrypted S9 files, whose AES salts are random by design.
@@ -277,10 +279,15 @@ def _image_page(c, im: Image.Image, stored_rotation: int, rotate_flag: int = 0):
     arr = np.rot90(np.asarray(im), k=-(stored_rotation // 90))
     rotated = Image.fromarray(np.ascontiguousarray(arr), "L")
     size = (PAGE_H, PAGE_W) if stored_rotation in (90, 270) else (PAGE_W, PAGE_H)
-    c.setPageSize(size)
+    # ⚠️ reportlab takes the page size as the *displayed* size: with /Rotate 90
+    # or 270 it writes the MediaBox swapped (pdfdoc.PDFPage). Until 2b-3 this
+    # passed the stored size, so S3's sideways pages got a portrait MediaBox
+    # with the landscape image overflowing it -- 180 pt of content cut off,
+    # and the page displayed landscape. And the rotation persists to later
+    # pages, so it is set on every page, 0 included.
+    c.setPageRotation(rotate_flag)
+    c.setPageSize(size[::-1] if rotate_flag in (90, 270) else size)
     c.drawImage(ImageReader(io.BytesIO(_jpeg(rotated))), 0, 0, size[0], size[1])
-    if rotate_flag:
-        c.setPageRotation(rotate_flag)
 
 
 # ───────────────────────────────────────────────────────── the documents ──
@@ -456,6 +463,70 @@ def _targz_bytes(members: List[Tuple[str, bytes]]) -> bytes:
     return out.getvalue()
 
 
+#: S10's page: bigger than the content, so the content can sit off-centre.
+S10_PAGE = (684.0, 864.0)
+#: Where the upright content lands: rotated 180 degrees about the origin, then
+#: moved by (648, 828) -- a content point (x, y) is user point (648 - x, 828 - y).
+S10_CONTENT_MATRIX = [-1.0, 0.0, 0.0, -1.0, 648.0, 828.0]
+S10_CROPBOX = [30.0, 21.0, 660.0, 843.0]
+#: Set afterwards with pypdf: reportlab writes a MediaBox at the origin, and
+#: the point is one that is not.
+S10_MEDIABOX = [-12.0, -6.0, 690.0, 870.0]
+
+
+def _rotated_cropped_doc(seed: int, prof: Dict) -> Tuple[bytes, List[Dict]]:
+    """S10: every frame at once -- the coordinate fixture for PageGeometry.
+
+    An S4-style page (scan image plus an invisible text layer at the same
+    positions) stored **upside down** inside a larger page, with an offset
+    CropBox, a MediaBox that does not start at the origin, and ``/Rotate 90``.
+    A box that comes out right here has had every term of the mapping right:
+    the visible box's origin, the y flip, the page rotation and the content
+    rotation.
+
+    Each planted item also gets ``bbox_user_pt``: its box in PDF user space
+    (points, y up, unrotated -- the frame pdfium's character boxes use),
+    ``[x_min, y_min, x_max, y_max]``. From the upright box ``[x0, top, x1,
+    bottom]`` that is ``[648 - x1, 36 + top, 648 - x0, 36 + bottom]``: the
+    180-degree turn mirrors x about 648, and a content height ``792 - top``
+    lands at ``828 - (792 - top)``.
+    """
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import RectangleObject
+    from reportlab.lib.utils import ImageReader
+
+    doc_seed, page_seed = "S10", "S10-1"
+    spec = form_page_spec(seed, page_seed)
+    _, image_planted = vector_form_pdf(spec)
+    im = _scan_image("form", spec, prof["scan_dpi"], (seed, doc_seed, 1), 0.0)
+    buf = io.BytesIO()
+    c = _canvas(buf, pagesize=S10_PAGE)
+    c.saveState()
+    c.translate(S10_CONTENT_MATRIX[4], S10_CONTENT_MATRIX[5])
+    c.rotate(180)
+    c.drawImage(ImageReader(io.BytesIO(_jpeg(im))), 0, 0, PAGE_W, PAGE_H)
+    layer: List[Dict] = []
+    _form_content(c, spec, layer, layer="text_layer", invisible=True)
+    c.restoreState()
+    c.setCropBox(tuple(S10_CROPBOX))
+    c.setPageRotation(90)
+    c.showPage()
+    c.save()
+
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(buf.getvalue())))
+    writer.pages[0].mediabox = RectangleObject(S10_MEDIABOX)
+    planted = [dict(item) for item in image_planted + layer]
+    for item in planted:
+        x0, top, x1, bottom = item["bbox_pt"]
+        item["bbox_user_pt"] = [round(648 - x1, 2), round(36 + top, 2),
+                                round(648 - x0, 2), round(36 + bottom, 2)]
+    entry = _page_entry(1, "form", seed, page_seed, planted, stored=180, flag=90,
+                        dpi=prof["scan_dpi"])
+    entry.update(page_size_pt=list(S10_PAGE), mediabox=list(S10_MEDIABOX),
+                 cropbox=list(S10_CROPBOX), content_matrix=list(S10_CONTENT_MATRIX))
+    return _pypdf_bytes(writer), [entry]
+
+
 def _encrypted(pdf_bytes: bytes, user: str, owner: str) -> bytes:
     from pypdf import PdfReader, PdfWriter
 
@@ -466,7 +537,7 @@ def _encrypted(pdf_bytes: bytes, user: str, owner: str) -> bytes:
 
 # ──────────────────────────────────────────────────────────────── corpus ──
 def build_corpus(out_dir, *, seed: int = 0, profile: str = "small") -> Dict:
-    """Write every set S1-S9 into ``out_dir`` plus ``manifest.json``; return it."""
+    """Write every set S1-S10 into ``out_dir`` plus ``manifest.json``; return it."""
     prof = PROFILES[profile]
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -546,6 +617,11 @@ def build_corpus(out_dir, *, seed: int = 0, profile: str = "small") -> Dict:
     docs.append(_doc_entry("s9_owner_only.pdf", "S9", s1_pages, owner_password_only=True))
     write("s9_truncated.pdf", s1[: len(s1) // 3])
     docs.append(_doc_entry("s9_truncated.pdf", "S9", s1_pages, expected_error="corrupt"))
+
+    # S10 -- /Rotate 90, offset CropBox, shifted MediaBox, content upside down.
+    s10, s10_pages = _rotated_cropped_doc(seed, prof)
+    write("s10_rotate_crop_content.pdf", s10)
+    docs.append(_doc_entry("s10_rotate_crop_content.pdf", "S10", s10_pages))
 
     manifest = {"generator": "tests/pdf_synth.py", "seed": seed, "profile": profile,
                 "page_size_pt": [PAGE_W, PAGE_H], "documents": docs}

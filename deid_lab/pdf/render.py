@@ -39,18 +39,22 @@ abandoning the iterator leaves nothing behind.
 A page error never ends the document
 ------------------------------------
 A page that will not load, render or fit is yielded as a :class:`PageError`
-and the next page is tried. pdfium is not thread-safe: iterate on the thread
+and the next page is tried. So is a page whose :class:`PageGeometry` -- the
+mapping between its pixels and PDF user space -- disagrees with pdfium's own
+converter by more than a pixel (BAD_GEOMETRY): positions recorded from it
+would be wrong, so it is not scanned as though they were right. pdfium is not thread-safe: iterate on the thread
 that opened the handle.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable, Iterator, List, Optional, Union
+from typing import Iterable, Iterator, List, Optional, Tuple, Union
 
 import numpy as np
 
 from .document import PdfDocumentHandle, PdfErrorKind
+from .geometry import SELF_CHECK_TOLERANCE_PX, PageGeometry, pdfium_disagreement
 
 __all__ = ["PageError", "PageImage", "iter_page_images"]
 
@@ -66,7 +70,8 @@ class PageImage:
 
     ``page_number`` counts from 1. ``pixels`` is HxWx3 ``uint8`` BGR, owned
     and read-only. ``det_limit_side_len`` is what to pass to ``OCREngine``
-    for this page.
+    for this page. ``geometry`` converts between its pixels and PDF user
+    space, and has been checked against pdfium's own converter.
     """
 
     page_number: int
@@ -74,6 +79,7 @@ class PageImage:
     dpi_requested: int
     dpi_used: int
     det_limit_side_len: int
+    geometry: PageGeometry
 
     @property
     def stepped_down(self) -> bool:
@@ -127,11 +133,14 @@ def _render_one(pdf, number: int, dpi: int, max_pixels: int,
                              f"pdfium could not render the page ({type(exc).__name__})")
         try:
             pixels = np.array(bitmap.to_numpy(), dtype=np.uint8, copy=True)
+            geometry, wrong = _checked_geometry(page, bitmap)
         finally:
             bitmap.close()
         if pixels.ndim != 3 or pixels.shape[2] != 3:
             return PageError(number, PdfErrorKind.RENDER_FAILED,
                              f"unexpected bitmap layout {pixels.shape}")
+        if wrong:
+            return PageError(number, PdfErrorKind.BAD_GEOMETRY, wrong)
         pixels.setflags(write=False)
         return PageImage(
             page_number=number,
@@ -139,9 +148,24 @@ def _render_one(pdf, number: int, dpi: int, max_pixels: int,
             dpi_requested=dpi,
             dpi_used=used,
             det_limit_side_len=max(pixels.shape[:2]) + DET_LIMIT_MARGIN,
+            geometry=geometry,
         )
     finally:
         page.close()
+
+
+def _checked_geometry(page, bitmap) -> Tuple[Optional[PageGeometry], Optional[str]]:
+    """``(geometry, None)``, or ``(None, why)`` when it can't be trusted."""
+    try:
+        geometry = PageGeometry(tuple(page.get_bbox()), page.get_rotation(),
+                                bitmap.width, bitmap.height)
+    except ValueError as exc:
+        return None, f"unusable page box: {exc}"
+    off = pdfium_disagreement(geometry, bitmap.get_posconv(page))
+    if off > SELF_CHECK_TOLERANCE_PX:
+        return None, (f"coordinates disagree with pdfium's by {off:.1f} px "
+                      f"(tolerance {SELF_CHECK_TOLERANCE_PX:g} px)")
+    return geometry, None
 
 
 def iter_page_images(handle: PdfDocumentHandle, *, dpi: int = 200,
