@@ -571,6 +571,7 @@ deid_lab/pdf/containers.py           ZIP and tar walking, within limits
 deid_lab/pdf/records.py              one record per document or refusal
 deid_lab/pdf/source.py               every PDF in a batch, archives included
 deid_lab/pdf/document.py             open a PDF with pdfium and pypdf; error kinds
+deid_lab/pdf/pages.py                one check for a list of page numbers
 deid_lab/pdf/render.py               one page at a time, under a pixel cap
 deid_lab/pdf/geometry.py             render pixels <-> PDF page points
 deid_lab/pdf/facts.py                a plain record of each document

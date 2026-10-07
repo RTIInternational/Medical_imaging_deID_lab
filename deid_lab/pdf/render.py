@@ -49,12 +49,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable, Iterator, List, Optional, Tuple, Union
+from typing import Iterable, Iterator, Optional, Tuple, Union
 
 import numpy as np
 
 from .document import PdfDocumentHandle, PdfErrorKind
 from .geometry import SELF_CHECK_TOLERANCE_PX, PageGeometry, pdfium_disagreement
+from .pages import check_page_numbers
 
 __all__ = ["PageError", "PageImage", "iter_page_images"]
 
@@ -175,8 +176,10 @@ def iter_page_images(handle: PdfDocumentHandle, *, dpi: int = 200,
     """Render each page of *handle* in turn; see the module docstring.
 
     *pages* chooses pages by number, counting from 1, in the order given;
-    ``None`` is every page. Arguments are checked now, not on the first
-    ``next()``, so a mistake is reported before anything renders.
+    ``None`` is every page. It is checked by :func:`check_page_numbers`
+    (repeats, ``True``, floats and strings are refused). Arguments are checked
+    now, not on the first ``next()``, so a mistake is reported before anything
+    renders.
     """
     handle.pdfium                    # raises ValueError if the handle is closed
     if not (isinstance(min_dpi, int) and min_dpi >= 1):
@@ -185,11 +188,7 @@ def iter_page_images(handle: PdfDocumentHandle, *, dpi: int = 200,
         raise ValueError(f"dpi must be a whole number of at least min_dpi={min_dpi}, not {dpi!r}")
     if not (isinstance(max_pixels, int) and max_pixels > 0):
         raise ValueError(f"max_pixels must be a positive whole number, not {max_pixels!r}")
-    numbers: List[int] = (list(range(1, handle.page_count + 1)) if pages is None
-                          else [int(n) for n in pages])
-    bad = [n for n in numbers if not 1 <= n <= handle.page_count]
-    if bad:
-        raise ValueError(f"page numbers {bad} are outside 1..{handle.page_count}")
+    numbers = check_page_numbers(pages, handle.page_count)
 
     def generate() -> Iterator[Union[PageImage, PageError]]:
         for number in numbers:

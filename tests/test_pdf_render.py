@@ -341,6 +341,23 @@ class TestPageSelection:
             with pytest.raises(ValueError):
                 iter_page_images(handle, **kwargs)
 
+    @pytest.mark.parametrize("pages", [[1, 1], [1.7], [True], "12", 2])
+    def test_page_lists_that_used_to_slip_through_are_refused(self, synth, pages):
+        """Before commit 0: [1, 1] rendered page 1 twice, [1.7] and [True]
+        became page 1, and "12" became pages 1 and 2."""
+        with _open(synth, "s2_mixed_rotation.pdf") as handle:
+            with pytest.raises(ValueError):
+                iter_page_images(handle, dpi=72, pages=pages)
+
+    def test_an_empty_page_list_renders_nothing(self, synth, monkeypatch):
+        loads = []
+        real_get_page = pypdfium2.PdfDocument.get_page
+        monkeypatch.setattr(pypdfium2.PdfDocument, "get_page",
+                            lambda self, i: loads.append(i) or real_get_page(self, i))
+        with _open(synth, "s2_mixed_rotation.pdf") as handle:
+            assert list(iter_page_images(handle, dpi=72, pages=[])) == []
+        assert loads == []
+
     def test_a_closed_document_is_refused(self, synth):
         handle = _open(synth, "s1_baseline.pdf")
         handle.close()
