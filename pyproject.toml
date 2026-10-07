@@ -126,5 +126,6 @@ line_length = 100
 testpaths = ["tests"]
 markers = [
     "slow: exercises a real API boundary and takes seconds; skip with -m 'not slow'",
+    "models: loads real PaddleOCR or GLiNER; skipped unless DEID_MODEL_TESTS=1",
 ]
 python_files = "test_*.py"

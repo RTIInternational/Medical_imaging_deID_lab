@@ -32,6 +32,15 @@ from deid_lab.types import (
 SECONDARY_CAPTURE_SOP = "1.2.840.10008.5.1.4.1.1.7"
 
 
+def pytest_collection_modifyitems(config, items):
+    """Skip ``@pytest.mark.models`` tests unless DEID_MODEL_TESTS=1 (see model_tests)."""
+    import os
+
+    from model_tests import skip_model_tests
+
+    skip_model_tests(items, os.environ)
+
+
 # ───────────────────────────────────────────────────────────────────────────
 # Synthetic DICOM builder
 # ───────────────────────────────────────────────────────────────────────────
