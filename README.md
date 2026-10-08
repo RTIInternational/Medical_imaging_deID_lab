@@ -575,6 +575,7 @@ deid_lab/pdf/pages.py                one check for a list of page numbers
 deid_lab/pdf/render.py               one page at a time, under a pixel cap
 deid_lab/pdf/geometry.py             render pixels <-> PDF page points
 deid_lab/pdf/facts.py                a plain record of each document
+deid_lab/pdf/ocr_engines.py          one OCR engine per page size, not per page
 
 deid_lab/pipeline/batch.py           job orchestration
 deid_lab/pipeline/archive_handler.py       local archives

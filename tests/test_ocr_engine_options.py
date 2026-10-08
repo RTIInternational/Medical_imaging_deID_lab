@@ -70,6 +70,10 @@ class FakePaddle:
     - ``cls_type_error`` -- ``.ocr(img, cls=True)`` raises ``TypeError``, so
       ``_extract_standard`` takes its retry path.
     - ``det_results`` -- override the detection-only result.
+
+    Every ``.ocr()`` call is recorded on its engine: the keywords in
+    ``calls`` (so ``det`` / ``rec`` / ``cls`` are checked exactly) and the
+    image -- or list of images -- in ``images``.
     """
 
     def __init__(self):
@@ -90,10 +94,12 @@ class FakePaddle:
                     raise ValueError("Unknown argument: use_gpu")
                 self.kwargs = dict(kwargs)
                 self.calls: list = []
+                self.images: list = []
                 fake.instances.append(self)
 
             def ocr(self, img, **kw):
                 self.calls.append(kw)
+                self.images.append(img)
                 if fake.raises is not None:
                     raise fake.raises
                 if kw.get("det") is True and kw.get("rec") is False:
@@ -428,3 +434,92 @@ class TestDicomBuildsTheDefaultEngine:
         assert paddle.kwargs == [DEFAULT_KWARGS]
         assert processor.ocr_engine.strict is False
         assert processor.ocr_engine._paddle_extra == {}
+
+
+# ───────────────────────────────────────────────────────────────────────────
+#: A tilted quad, as PaddleOCR returns for slightly skewed text: no single
+#: corner is both the leftmost and the topmost, so a box from one corner, or
+#: with min and max mixed up, comes out wrong.
+TILTED = [[12.0, 20.0], [60.0, 24.0], [58.0, 40.0], [10.0, 36.0]]
+
+
+class TestDetectTextRegions:
+    """PDF pipeline 3-1: detection only, for page orientation.
+
+    Orientation needs to know *where* text is before it knows which way up
+    the page is, so it detects once and reads only a few boxes. Recognising
+    here would cost the time the step exists to save, and the angle
+    classifier would turn upside-down crops the right way up -- hiding the
+    very thing being measured.
+    """
+
+    def test_detection_only_on_the_main_engine(self, paddle):
+        engine = OCREngine(det_limit_side_len=1056, drop_score=0.0, strict=True)
+        engine.detect_text_regions(IMAGE)
+        assert len(paddle.instances) == 1               # nothing new was built
+        assert engine.ocr.calls == [{"det": True, "rec": False, "cls": False}]
+
+    def test_a_box_is_the_quad_extremes(self, paddle):
+        paddle.det_results = [[TILTED, PTS2]]
+        regions = OCREngine().detect_text_regions(IMAGE)
+        assert regions == [(10.0, 20.0, 60.0, 40.0), (10.0, 50.0, 50.0, 62.0)]
+        assert all(type(v) is float for box in regions for v in box)
+
+    def test_no_text_is_an_empty_list(self, paddle):
+        """PaddleOCR says "no boxes" as ``[None]``, not ``[[]]``."""
+        paddle.det_results = [None]
+        assert OCREngine(strict=True).detect_text_regions(IMAGE) == []
+        paddle.det_results = []
+        assert OCREngine(strict=True).detect_text_regions(IMAGE) == []
+
+    def test_a_none_answer_is_no_text(self, paddle):
+        engine = OCREngine(strict=True)
+        engine.ocr.ocr = lambda img, **kw: None
+        assert engine.detect_text_regions(IMAGE) == []
+
+    def test_greyscale_is_handed_over_as_three_channels(self, paddle):
+        engine = OCREngine()
+        engine.detect_text_regions(IMAGE)
+        [seen] = engine.ocr.images
+        assert seen.shape == IMAGE.shape + (3,)
+
+    def test_colour_is_handed_over_untouched(self, paddle):
+        colour = np.zeros((40, 30, 3), dtype=np.uint8)
+        engine = OCREngine()
+        engine.detect_text_regions(colour)
+        assert engine.ocr.images[0] is colour
+
+    def test_strict_raises_with_the_cause(self, paddle, caplog):
+        boom = RuntimeError("boom")
+        paddle.raises = boom
+        with caplog.at_level(logging.ERROR, logger=ocr_pii.__name__):
+            with pytest.raises(ocr_pii.OCRFailed) as info:
+                OCREngine(strict=True).detect_text_regions(IMAGE)
+        assert info.value.__cause__ is boom
+        assert any("text detection" in r.getMessage() for r in caplog.records)
+
+    def test_strict_raises_on_a_malformed_answer(self, paddle):
+        paddle.det_results = [[[[1.0, 2.0], "nonsense"]]]
+        with pytest.raises(ocr_pii.OCRFailed):
+            OCREngine(strict=True).detect_text_regions(IMAGE)
+
+    def test_not_strict_returns_empty_and_logs(self, paddle, caplog):
+        paddle.raises = RuntimeError("boom")
+        with caplog.at_level(logging.ERROR, logger=ocr_pii.__name__):
+            assert OCREngine().detect_text_regions(IMAGE) == []
+        assert [r.levelno for r in caplog.records
+                if "text detection" in r.getMessage()] == [logging.ERROR]
+
+    def test_a_missing_engine(self, paddle):
+        engine = OCREngine(strict=True)
+        engine.ocr = None
+        with pytest.raises(ocr_pii.OCRFailed, match="not available"):
+            engine.detect_text_regions(IMAGE)
+        engine.strict = False
+        assert engine.detect_text_regions(IMAGE) == []
+
+    def test_extract_text_boxes_is_unchanged(self, paddle):
+        """The DICOM path still runs detection *and* recognition."""
+        engine = OCREngine()
+        engine.extract_text_boxes(IMAGE)
+        assert engine.ocr.calls == [{"cls": True}]

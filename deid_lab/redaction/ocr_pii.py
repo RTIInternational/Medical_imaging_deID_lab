@@ -550,6 +550,46 @@ class OCREngine:
                 raise OCRFailed(f"Enhanced OCR failed: {e}") from e
             return []   # ⚠️ defect #38: indistinguishable from a blank page
 
+    # ------------------------------------------------------------------
+    # Detection and recognition apart (PDF pipeline, page orientation)
+    # ------------------------------------------------------------------
+    def detect_text_regions(
+        self, image: np.ndarray
+    ) -> List[Tuple[float, float, float, float]]:
+        """Where text is on *image*, without reading it.
+
+        One detection pass on the main engine -- ``det=True, rec=False,
+        cls=False`` -- so the constructor's ``det_limit_side_len`` applies.
+        Each region is ``(x0, y0, x1, y1)`` in pixels of *image*: the extremes
+        of PaddleOCR's quadrilateral, which is tilted when the text is.
+        Greyscale is handed over as three channels.
+
+        A page with no text is ``[]``. A failure is ``[]`` too, logged at
+        ERROR, unless ``strict``, when it raises :class:`OCRFailed` with the
+        original exception as ``__cause__``.
+
+        Not used by the DICOM path; :meth:`extract_text_boxes` is unchanged.
+        """
+        if self.ocr is None:
+            logger.warning("OCR not available, skipping text detection")
+            if self.strict:
+                raise OCRFailed("OCR engine not available")
+            return []
+        try:
+            raw = self.ocr.ocr(self._to_bgr(image), det=True, rec=False, cls=False)
+            regions: List[Tuple[float, float, float, float]] = []
+            for page in (raw or []):
+                for points in (page or []):
+                    xs = [float(p[0]) for p in points]
+                    ys = [float(p[1]) for p in points]
+                    regions.append((min(xs), min(ys), max(xs), max(ys)))
+            return regions
+        except Exception as e:
+            logger.error("Error during text detection: %s", e)
+            if self.strict:
+                raise OCRFailed(f"Text detection failed: {e}") from e
+            return []
+
 
 #: A small **example** set of PII regexes, used to seed
 #: :attr:`PIIDetector.custom_pii_patterns`.
