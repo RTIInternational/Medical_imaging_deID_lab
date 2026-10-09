@@ -590,6 +590,53 @@ class OCREngine:
                 raise OCRFailed(f"Text detection failed: {e}") from e
             return []
 
+    def recognize_crops(
+        self, crops: List[np.ndarray]
+    ) -> List[Tuple[str, Optional[float]]]:
+        """Read each crop as it is: ``(text, confidence)`` per crop, in order.
+
+        *crops* may be any sequence of HxW or HxWx3 ``uint8`` arrays.
+
+        Recognition only, in one batched call on the main engine --
+        ``det=False, rec=True, cls=False`` with a list. ⚠️ No crop is turned:
+        PaddleOCR's full path turns any crop 1.5 times taller than wide by 90
+        degrees before reading it, which makes a sideways page read like an
+        upright one -- the opposite of what page orientation needs.
+
+        A crop under 4 pixels on either side gives ``("", None)`` and is not
+        handed to PaddleOCR; if none is left, PaddleOCR is not called at all.
+        Greyscale crops go as three channels, views as contiguous copies.
+        ``confidence`` is a Python float, or None if it could not be read.
+
+        A failure -- including a reply with the wrong number of readings --
+        is ``[]``, logged at ERROR, unless ``strict``, when it raises
+        :class:`OCRFailed` with the original exception as ``__cause__``.
+        """
+        results: List[Tuple[str, Optional[float]]] = [("", None)] * len(crops)
+        usable = [i for i, crop in enumerate(crops) if min(crop.shape[:2]) >= 4]
+        if not usable:
+            return results
+        if self.ocr is None:
+            logger.warning("OCR not available, skipping text recognition")
+            if self.strict:
+                raise OCRFailed("OCR engine not available")
+            return []
+        try:
+            batch = [np.ascontiguousarray(self._to_bgr(crops[i])) for i in usable]
+            raw = self.ocr.ocr(batch, det=False, rec=True, cls=False)
+            readings = raw[0] if raw else None
+            if readings is None or len(readings) != len(usable):
+                got = "no" if readings is None else len(readings)
+                raise RuntimeError(f"{got} readings for {len(usable)} crops")
+            for i, (text, confidence) in zip(usable, readings):
+                results[i] = (str(text), _as_confidence(confidence))
+            return results
+        except Exception as e:
+            logger.error("Error during text recognition: %s", e)
+            if self.strict:
+                raise OCRFailed(f"Text recognition failed: {e}") from e
+            return []
+
 
 #: A small **example** set of PII regexes, used to seed
 #: :attr:`PIIDetector.custom_pii_patterns`.

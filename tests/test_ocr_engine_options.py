@@ -70,6 +70,8 @@ class FakePaddle:
     - ``cls_type_error`` -- ``.ocr(img, cls=True)`` raises ``TypeError``, so
       ``_extract_standard`` takes its retry path.
     - ``det_results`` -- override the detection-only result.
+    - ``batch_results`` / ``read`` -- override a batch's whole answer, or how
+      each crop of a batch is read.
 
     Every ``.ocr()`` call is recorded on its engine: the keywords in
     ``calls`` (so ``det`` / ``rec`` / ``cls`` are checked exactly) and the
@@ -83,6 +85,9 @@ class FakePaddle:
         self.raises = None
         self.cls_type_error = False
         self.det_results = None
+        self.batch_results = None
+        #: How the fake reads one crop of a batch: its width as the text.
+        self.read = lambda crop: (f"W{crop.shape[1]}", np.float32(0.75))
         fake = self
 
         class PaddleOCR:
@@ -102,6 +107,12 @@ class FakePaddle:
                 self.images.append(img)
                 if fake.raises is not None:
                     raise fake.raises
+                if isinstance(img, list):
+                    # A batch: recognition only, as PaddleOCR 2.10 requires.
+                    assert kw.get("det") is False, "a list needs det=False"
+                    if fake.batch_results is not None:
+                        return fake.batch_results
+                    return [[fake.read(crop) for crop in img]]
                 if kw.get("det") is True and kw.get("rec") is False:
                     if fake.det_results is not None:
                         return fake.det_results
@@ -523,3 +534,112 @@ class TestDetectTextRegions:
         engine = OCREngine()
         engine.extract_text_boxes(IMAGE)
         assert engine.ocr.calls == [{"cls": True}]
+
+
+def _crop(h, w, channels=3, value=200):
+    shape = (h, w, channels) if channels else (h, w)
+    return np.full(shape, value, dtype=np.uint8)
+
+
+class TestRecognizeCrops:
+    """PDF pipeline 3-2: read given crops as they are, in one batch.
+
+    ⚠️ PaddleOCR's full path turns any crop at least 1.5 times taller than
+    wide by 90 degrees before reading it. For orientation that is fatal: a
+    sideways page's lines become tall crops, get turned upright, and score
+    like an upright page (found in Phase 0). Recognition-only on a list does
+    not turn -- and must stay that way.
+    """
+
+    def test_one_batched_recognition_call(self, paddle):
+        engine = OCREngine(strict=True)
+        crops = [_crop(20, 100), _crop(30, 60), _crop(12, 200)]
+        engine.recognize_crops(crops)
+        assert engine.ocr.calls == [{"det": False, "rec": True, "cls": False}]
+        [batch] = engine.ocr.images
+        assert [c.shape for c in batch] == [c.shape for c in crops]
+
+    def test_one_result_per_crop_in_order(self, paddle):
+        crops = [_crop(20, 100), _crop(30, 60), _crop(12, 200)]
+        readings = OCREngine().recognize_crops(crops)
+        assert readings == [("W100", 0.75), ("W60", 0.75), ("W200", 0.75)]
+        assert all(type(conf) is float for _text, conf in readings)
+
+    def test_tall_crops_are_not_turned(self, paddle):
+        tall = _crop(120, 10)
+        tall[:5] = 0                                  # a mark at the top
+        engine = OCREngine()
+        assert engine.recognize_crops([tall]) == [("W10", 0.75)]
+        [[seen]] = engine.ocr.images
+        assert seen.shape == (120, 10, 3)
+        assert (seen[:5] == 0).all() and (seen[5:] == 200).all()
+
+    def test_crops_under_four_pixels_are_not_read(self, paddle):
+        crops = [_crop(3, 100), _crop(20, 100), _crop(40, 3), _crop(4, 4)]
+        engine = OCREngine()
+        readings = engine.recognize_crops(crops)
+        assert readings == [("", None), ("W100", 0.75), ("", None), ("W4", 0.75)]
+        [batch] = engine.ocr.images
+        assert [c.shape for c in batch] == [(20, 100, 3), (4, 4, 3)]
+
+    def test_only_tiny_crops_call_nothing(self, paddle):
+        engine = OCREngine(strict=True)
+        assert engine.recognize_crops([_crop(2, 50), _crop(50, 1)]) == [("", None)] * 2
+        assert engine.ocr.calls == []
+
+    def test_no_crops(self, paddle):
+        engine = OCREngine(strict=True)
+        assert engine.recognize_crops([]) == []
+        assert engine.ocr.calls == []
+
+    def test_greyscale_crops_are_handed_over_as_three_channels(self, paddle):
+        engine = OCREngine()
+        engine.recognize_crops([_crop(20, 50, channels=0), _crop(20, 60)])
+        [batch] = engine.ocr.images
+        assert [c.shape for c in batch] == [(20, 50, 3), (20, 60, 3)]
+
+    def test_views_are_handed_over_contiguous(self, paddle):
+        """np.rot90 returns a view with negative strides."""
+        turned = np.rot90(_crop(20, 50))
+        engine = OCREngine()
+        engine.recognize_crops([turned])
+        [[seen]] = engine.ocr.images
+        assert seen.flags["C_CONTIGUOUS"] and seen.shape == (50, 20, 3)
+
+    def test_an_unreadable_score_is_none(self, paddle):
+        paddle.read = lambda crop: ("TEXT", "n/a")
+        assert OCREngine().recognize_crops([_crop(20, 50)]) == [("TEXT", None)]
+
+    def test_strict_raises_with_the_cause(self, paddle, caplog):
+        boom = RuntimeError("boom")
+        paddle.raises = boom
+        with caplog.at_level(logging.ERROR, logger=ocr_pii.__name__):
+            with pytest.raises(ocr_pii.OCRFailed) as info:
+                OCREngine(strict=True).recognize_crops([_crop(20, 50)])
+        assert info.value.__cause__ is boom
+        assert any("recognition" in r.getMessage() for r in caplog.records)
+
+    def test_strict_raises_when_a_reading_is_missing(self, paddle):
+        paddle.batch_results = [[("ONE", 0.9)]]
+        with pytest.raises(ocr_pii.OCRFailed, match="2 crops"):
+            OCREngine(strict=True).recognize_crops([_crop(20, 50), _crop(20, 60)])
+
+    def test_strict_raises_on_no_answer(self, paddle):
+        paddle.batch_results = []
+        with pytest.raises(ocr_pii.OCRFailed):
+            OCREngine(strict=True).recognize_crops([_crop(20, 50)])
+
+    def test_not_strict_returns_empty_and_logs(self, paddle, caplog):
+        paddle.raises = RuntimeError("boom")
+        with caplog.at_level(logging.ERROR, logger=ocr_pii.__name__):
+            assert OCREngine().recognize_crops([_crop(20, 50)]) == []
+        assert [r.levelno for r in caplog.records
+                if "recognition" in r.getMessage()] == [logging.ERROR]
+
+    def test_a_missing_engine(self, paddle):
+        engine = OCREngine(strict=True)
+        engine.ocr = None
+        with pytest.raises(ocr_pii.OCRFailed, match="not available"):
+            engine.recognize_crops([_crop(20, 50)])
+        engine.strict = False
+        assert engine.recognize_crops([_crop(20, 50)]) == []

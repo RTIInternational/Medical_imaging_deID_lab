@@ -4,24 +4,30 @@
 
 Renders the pages of every ``*.pdf`` directly inside ``<folder>`` (not its
 subfolders) -- ``--pages first`` is page 1 of each, the default; ``all`` is
-every page -- and runs PaddleOCR's text detection on each with an engine from
+every page -- and decides each page's orientation with
+:func:`deid_lab.pdf.orient.orient_page`, using engines from
 :class:`deid_lab.pdf.ocr_engines.OcrEngineCache`. Prints **counts only**:
-documents opened and failed (by kind), pages detected and page errors (by
-kind; ``ocr_failed`` when the engine raised, and the run goes on), pages by
-number of text regions (0, 1-2, 3+), regions found, the
-engines built (how many, their limits, seconds spent building them) and the
-seconds per page. Never a file name, and never detected text -- file names
-and page text are PHI.
+documents opened and failed (by kind); pages oriented and page errors (by
+kind; ``ocr_failed`` when the engine raised, and the run goes on); pages by
+rotation, by state, by flag reason, by candidates scored (a pair or all four)
+and by number of text regions (0, 1-2, 3+); early exits; the engines built
+(how many, their limits, seconds spent building them); and the orientation
+seconds per page, mean and max. Never a file name, and never detected text --
+file names and page text are PHI.
 
-``--out`` also writes the counts as ``pdf_orient_summary.json`` into
-``<dir>``, which must be outside every git checkout.
+``--out`` also writes the counts as ``pdf_orient_summary.json`` and one row
+per oriented page as ``pdf_orient_pages.csv`` (:meth:`PageOrientation.as_row`
+-- the ``pages.csv`` columns -- after a ``document`` column that is the
+document's position in name order, 1 first, never its name) into ``<dir>``,
+which must be outside every git checkout.
 
 This is the caller the dead-exports rule needs for the orientation step until
-the PDF runner exists (Phase 5); it grows with each step of Phase 3.
+the PDF runner exists (Phase 5).
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 import time
@@ -31,11 +37,13 @@ from typing import Dict, List, Optional
 
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
 from deid_lab.pdf.ocr_engines import OcrEngineCache
+from deid_lab.pdf.orient import orient_page
 from deid_lab.pdf.render import PageError, iter_page_images
 from deid_lab.redaction.ocr_pii import OCRFailed
 from deid_lab.utils.output_guard import OutputInsideRepositoryError, refuse_if_in_git_repo
 
-SECTIONS = ("documents", "errors", "pages", "page_errors", "text_regions")
+SECTIONS = ("documents", "errors", "pages", "page_errors", "rotations", "states",
+            "flagged", "candidates", "text_regions")
 
 
 def _pdfs(folder: Path) -> List[Path]:
@@ -46,15 +54,31 @@ def _bucket(regions: int) -> str:
     return "0" if regions == 0 else "1-2" if regions < 3 else "3+"
 
 
+def _count(counts: Dict[str, Counter], result) -> None:
+    counts["pages"]["oriented"] += 1
+    counts["rotations"]["none" if result.rotation is None else str(result.rotation)] += 1
+    counts["states"][result.state] += 1
+    if result.flagged:
+        counts["flagged"][result.reason] += 1
+    scored = len(result.candidates_scored)
+    counts["candidates"]["none" if not scored else "pair" if scored == 2 else "four"] += 1
+    counts["text_regions"][_bucket(result.text_regions)] += 1
+    if result.early_exit:
+        counts["pages"]["early_exit"] += 1
+
+
 def survey(folder: Path, *, pages: str = "first", dpi: int = 200,
-           engines: Optional[OcrEngineCache] = None) -> Dict[str, object]:
-    """Detect text on the chosen pages of each PDF in *folder*. No names kept."""
+           engines: Optional[OcrEngineCache] = None,
+           rows: Optional[List[Dict[str, object]]] = None) -> Dict[str, object]:
+    """Orient the chosen pages of each PDF in *folder*. No names kept.
+
+    Each oriented page's row is appended to *rows* when it is given.
+    """
     engines = engines if engines is not None else OcrEngineCache()
     counts: Dict[str, Counter] = {name: Counter() for name in SECTIONS}
-    regions_found = 0
     page_seconds: List[float] = []
     started = time.perf_counter()
-    for path in _pdfs(folder):
+    for document, path in enumerate(_pdfs(folder), start=1):
         counts["documents"]["found"] += 1
         try:
             handle = PdfDocumentHandle.open(path)
@@ -69,21 +93,18 @@ def survey(folder: Path, *, pages: str = "first", dpi: int = 200,
                 if isinstance(page, PageError):
                     counts["page_errors"][page.kind.value] += 1
                     continue
-                engine = engines.for_limit(page.det_limit_side_len)
-                tick = time.perf_counter()
                 try:
-                    regions = engine.detect_text_regions(page.pixels)
+                    result = orient_page(page, engines)
                 except OCRFailed:
                     # Seen on the corpus under memory pressure (oneDNN "could
                     # not create a primitive"): one page, not the whole run.
                     counts["page_errors"]["ocr_failed"] += 1
                     continue
-                page_seconds.append(time.perf_counter() - tick)
-                counts["pages"]["oriented"] += 1
-                counts["text_regions"][_bucket(len(regions))] += 1
-                regions_found += len(regions)
+                page_seconds.append(result.orientation_seconds)
+                _count(counts, result)
+                if rows is not None:
+                    rows.append({"document": document, **result.as_row()})
     summary: Dict[str, object] = {name: dict(counts[name]) for name in SECTIONS}
-    summary["regions_found"] = regions_found
     summary["engines"] = {"built": engines.engines_built, "limits": list(engines.limits),
                           "start_seconds": round(engines.start_seconds, 1)}
     summary["seconds_per_page"] = {
@@ -101,12 +122,12 @@ def format_summary(summary: Dict[str, object]) -> str:
         lines.append(f"{section}:" + ("" if values else " none"))
         for key, value in sorted(values.items()):
             lines.append(f"  {key:<28}{value:>8,}")
-    lines.append(f"regions_found: {summary['regions_found']:,}")
     engines = summary["engines"]
     lines.append(f"engines: {engines['built']} built, limits {engines['limits']}, "
                  f"{engines['start_seconds']} s to build")
     per_page = summary["seconds_per_page"]
-    lines.append(f"seconds per page: mean {per_page['mean']}, max {per_page['max']}")
+    lines.append(f"orientation seconds per page: mean {per_page['mean']}, "
+                 f"max {per_page['max']}")
     lines.append(f"seconds: {summary['seconds']}")
     return "\n".join(lines)
 
@@ -132,13 +153,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("the input is not a folder", file=sys.stderr)
         return 2
 
+    rows: List[Dict[str, object]] = []
     summary = survey(args.folder, pages=args.pages, dpi=args.dpi,
-                     engines=OcrEngineCache())
+                     engines=OcrEngineCache(), rows=rows)
     print(format_summary(summary))
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
         (out / "pdf_orient_summary.json").write_text(json.dumps(summary, indent=1),
                                                      encoding="utf-8")
+        with open(out / "pdf_orient_pages.csv", "w", newline="", encoding="utf-8") as fh:
+            if rows:
+                writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
     return 0
 
 

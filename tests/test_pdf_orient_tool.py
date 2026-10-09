@@ -14,6 +14,7 @@ import importlib.util
 import itertools
 import json
 import pathlib
+from collections import Counter
 
 import pytest
 
@@ -31,6 +32,9 @@ CYCLE = (0, 1, 2, 3, 7)
 
 
 class FakeEngine:
+    """Square regions, so the shape says nothing and all four are scored;
+    every crop reads the same, so every scored page ties at 0 degrees."""
+
     def __init__(self, counts):
         self._counts = counts
         self.images = []
@@ -38,6 +42,9 @@ class FakeEngine:
     def detect_text_regions(self, image):
         self.images.append(image.shape)
         return [(0.0, 0.0, 10.0, 10.0)] * next(self._counts)
+
+    def recognize_crops(self, crops):
+        return [("ABC", 0.8)] * len(crops)
 
 
 class FakeFactory:
@@ -101,14 +108,22 @@ class TestCounts:
         folder, manifest = synth
         summary = tool.survey(folder, pages="all", engines=tool.OcrEngineCache())
         pages = _expected_pages(manifest, first_only=False)
-        assert summary["pages"]["oriented"] == pages
+        assert summary["pages"] == {"oriented": pages}           # no early exits
         regions = summary["text_regions"]
-        assert sum(regions.values()) == pages
         expected = {"0": 0, "1-2": 0, "3+": 0}
         for count in itertools.islice(itertools.cycle(CYCLE), pages):
             expected["0" if count == 0 else "1-2" if count < 3 else "3+"] += 1
         assert regions == {k: v for k, v in expected.items() if v}
-        assert summary["regions_found"] == sum(itertools.islice(itertools.cycle(CYCLE), pages))
+        assert summary["states"] == {"no_text": expected["0"],
+                                     "too_little_text": expected["1-2"],
+                                     "text": expected["3+"]}
+        assert summary["rotations"] == {"none": expected["0"] + expected["1-2"],
+                                        "0": expected["3+"]}
+        assert summary["flagged"] == {"too_little_text": expected["1-2"],
+                                      "weak_shape": expected["3+"]}
+        assert summary["candidates"] == {"none": expected["0"] + expected["1-2"],
+                                         "four": expected["3+"]}
+        assert summary["seconds_per_page"]["mean"] is not None
 
     def test_first_means_page_one_of_each(self, tool, synth, factory):
         folder, manifest = synth
@@ -160,9 +175,33 @@ class TestNoNames:
         code, printed, err = _run(tool, capsys, folder, "--pages", "all", "--out", out)
         assert code == 0
         written = (out / "pdf_orient_summary.json").read_text(encoding="utf-8")
-        json.loads(written)
+        summary = json.loads(written)
+        table = (out / "pdf_orient_pages.csv").read_text(encoding="utf-8")
         for name in _names(folder):
             assert name not in printed and name not in err and name not in written
+            assert name not in table
+
+    def test_the_page_rows(self, tool, synth, factory, capsys, tmp_path):
+        """One row per oriented page: the pages.csv columns after a document
+        number -- its position in name order, never its name."""
+        import csv
+
+        folder, _manifest = synth
+        out = tmp_path / "rows"
+        code, _printed, _err = _run(tool, capsys, folder, "--pages", "all", "--out", out)
+        assert code == 0
+        summary = json.loads((out / "pdf_orient_summary.json").read_text(encoding="utf-8"))
+        with open(out / "pdf_orient_pages.csv", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == summary["pages"]["oriented"]
+        assert list(rows[0])[:3] == ["document", "page_number", "rotation"]
+        assert "scan_rotations" in rows[0] and "orientation_scores" in rows[0]
+        documents = [int(r["document"]) for r in rows]
+        assert documents == sorted(documents) and documents[0] >= 1
+        pdfs = sorted(p.name for p in folder.iterdir() if p.suffix == ".pdf")
+        assert max(documents) <= len(pdfs)
+        states = Counter(r["state"] for r in rows)
+        assert dict(states) == summary["states"]
 
     def test_out_inside_a_checkout_is_refused(self, tool, synth, factory, capsys):
         folder, _manifest = synth
