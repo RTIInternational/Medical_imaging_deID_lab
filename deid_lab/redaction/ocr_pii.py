@@ -690,6 +690,147 @@ DEFAULT_PII_PATTERNS: Dict[str, str] = {
 }
 
 
+# ── Every entity, every match: the PDF review's question (Phase 4a-2) ──────
+# Imported here, not at the top, so this block is self-contained: Phase 3
+# edits OCREngine in this file in parallel.
+import operator  # noqa: E402
+from typing import Sequence  # noqa: E402
+
+#: What GLiNER is asked to find -- :meth:`PIIDetector.detect_pii`'s list,
+#: moved here verbatim so ``detect_pii`` and ``find_pii`` cannot drift apart.
+GLINER_LABELS: Tuple[str, ...] = (
+    "name",
+    "address",
+    "social security number",
+    "phone number",
+    "email address",
+    "medical record number",
+    "vehicle identification number",
+    "vin",
+    "license plate number",
+    "url",
+    "ip address",
+    "health plan id",
+    "insurance id",
+    "account id",
+    "certificate number",
+    "license number",
+    "date",
+    "date of birth",
+    "zip code",
+    "postal code",
+    "zip",
+    "id",
+    "city",
+    "state",
+    "country",
+    "province",
+    "nationality",
+)
+#: ``detect_pii``'s threshold, which ``find_pii`` shares.
+GLINER_THRESHOLD = 0.5
+#: GLiNER reads at most this many **words, by its own splitter** -- not
+#: subword tokens -- and silently drops the rest (a Python warning only).
+#: Measured by the planner: a planted name found at word 378, lost at 383.
+GLINER_MAX_WORDS = 384
+#: Longer text is read in chunks of this many words...
+GLINER_CHUNK_WORDS = 352
+#: ...each starting this many words before the previous one ended. Longer
+#: than the model's widest span (``max_width`` 12), so an entity cut by one
+#: chunk's end lies whole inside the next.
+GLINER_CHUNK_OVERLAP = 32
+#: GLiNER's own word splitter (its ``WhitespaceTokenSplitter``), used when a
+#: model does not carry one: every punctuation mark is a word.
+GLINER_WORD_PATTERN = re.compile(r"\w+(?:[-_]\w+)*|\S")
+
+
+@dataclass(frozen=True)
+class PiiSpan:
+    """One finding: ``text[start:end]`` is ``label``.
+
+    ``source`` is ``"gliner"`` (``score`` its confidence) or ``"pattern"``
+    (``label`` the pattern's name, ``score`` None).
+    """
+
+    label: str
+    start: int
+    end: int
+    source: str
+    score: Optional[float]
+
+
+@dataclass(frozen=True)
+class PiiFindings:
+    """Everything found in one text.
+
+    ``spans``: GLiNER's, in model order (chunk by chunk), then every pattern's
+    matches, patterns in dict order. ``gliner_ran`` is True only when GLiNER
+    answered for the whole text; ``gliner_error`` names the exception type
+    when it failed (the pattern spans are still there); ``chunks`` is how
+    many pieces GLiNER was given (0 when it was not asked).
+    """
+
+    spans: Tuple[PiiSpan, ...]
+    gliner_ran: bool
+    gliner_error: Optional[str]
+    chunks: int
+
+
+class MalformedPrediction(ValueError):
+    """GLiNER answered with something that is not a list of entities."""
+
+
+NO_FINDINGS = PiiFindings(spans=(), gliner_ran=False, gliner_error=None, chunks=0)
+
+
+def _word_bounds(model, text: str) -> List[Tuple[int, int]]:
+    """``(start, end)`` of every word as *model* counts them."""
+    splitter = getattr(getattr(model, "data_processor", None), "words_splitter", None)
+    if callable(splitter):
+        return [(int(start), int(end)) for _token, start, end in splitter(text)]
+    return [m.span() for m in GLINER_WORD_PATTERN.finditer(text)]
+
+
+def _gliner_chunks(model, text: str) -> List[Tuple[int, str]]:
+    """``(offset, piece)`` for GLiNER: the text itself if it fits, else
+    overlapping chunks of :data:`GLINER_CHUNK_WORDS` words."""
+    words = _word_bounds(model, text)
+    if len(words) <= GLINER_MAX_WORDS:
+        return [(0, text)]
+    step = GLINER_CHUNK_WORDS - GLINER_CHUNK_OVERLAP
+    chunks, first = [], 0
+    while True:
+        last = min(first + GLINER_CHUNK_WORDS, len(words)) - 1
+        start, end = words[first][0], words[last][1]
+        chunks.append((start, text[start:end]))
+        if last == len(words) - 1:
+            return chunks
+        first += step
+
+
+def _checked_predictions(predictions, piece: str) -> List[PiiSpan]:
+    """GLiNER's answer for one piece as spans, or :class:`MalformedPrediction`."""
+    if not isinstance(predictions, list):
+        raise MalformedPrediction(type(predictions).__name__)
+    spans = []
+    for p in predictions:
+        if not isinstance(p, dict):
+            raise MalformedPrediction(type(p).__name__)
+        label = p.get("label")
+        try:
+            start, end = operator.index(p["start"]), operator.index(p["end"])
+        except (KeyError, TypeError):
+            start = end = None
+        if not isinstance(label, str) or start is None or not 0 <= start < end <= len(piece):
+            raise MalformedPrediction("an entity without a label or a span inside the text")
+        try:
+            score: Optional[float] = float(p["score"])
+        except (KeyError, TypeError, ValueError):
+            score = None
+        spans.append(PiiSpan(label, start, end, "gliner", score))
+    return spans
+
+
 class PIIDetector:
     """GLiNER-based PII detection (fallback to regex when unavailable)."""
 
@@ -977,35 +1118,7 @@ class PIIDetector:
             return None
 
         if self.use_gliner and self.model:
-            entities = [
-                "name",
-                "address",
-                "social security number",
-                "phone number",
-                "email address",
-                "medical record number",
-                "vehicle identification number",
-                "vin",
-                "license plate number",
-                "url",
-                "ip address",
-                "health plan id",
-                "insurance id",
-                "account id",
-                "certificate number",
-                "license number",
-                "date",
-                "date of birth",
-                "zip code",
-                "postal code",
-                "zip",
-                "id",
-                "city",
-                "state",
-                "country",
-                "province",
-                "nationality",
-            ]
+            entities = list(GLINER_LABELS)
             try:
                 predictions = self.model.predict_entities(text, entities, threshold=0.5)
                 if predictions:
@@ -1024,6 +1137,124 @@ class PIIDetector:
         except Exception as e:
             logger.error("Error during PII detection: %s", e)
             return None
+
+    # ── Every entity, every match (PDF pipeline, Phase 4a-2) ──
+    def _pattern_spans(self, text: str) -> List[PiiSpan]:
+        """Every non-empty match of every pattern: dict order, then text order.
+
+        :meth:`match_patterns` asks whether any pattern matches; this asks
+        where every match is. The two loops are tied by a test
+        (``test_match_patterns_is_the_first_pattern_span``). Nothing is caught,
+        as in :meth:`match_patterns`.
+        """
+        spans = []
+        for pii_type, pattern in self.custom_pii_patterns.items():
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                if match.end() > match.start():
+                    spans.append(PiiSpan(pii_type, match.start(), match.end(), "pattern", None))
+        return spans
+
+    def find_pii(self, text: str) -> PiiFindings:
+        """Every GLiNER entity and every pattern match in *text*, with offsets.
+
+        The PDF review's question (Phase 4a-2): not "is this PII?" but "where
+        is all of it?". :meth:`detect_pii` is unchanged; for text within
+        :data:`GLINER_MAX_WORDS` words with no zero-length pattern match,
+        ``detect_pii(t)`` is the label of the first GLiNER span here if any,
+        else of the first pattern span.
+
+        * Longer text goes to GLiNER in overlapping chunks (see
+          :data:`GLINER_CHUNK_WORDS`), counted with the model's own word
+          splitter; offsets are mapped back to *text* and a span found in two
+          chunks is reported once (same start, end and label).
+        * When GLiNER fails -- it raises, or answers with something that is
+          not a list of entities -- that is logged at ERROR with the
+          exception's type only (its message could quote the text),
+          ``gliner_error`` names the type, and the pattern spans are kept
+          (#40's rule).
+        * Blank text has no findings, whatever the patterns, and never
+          reaches the model. A non-string raises ``TypeError``.
+        """
+        return self.find_pii_many([text])[0]
+
+    def find_pii_many(self, texts: Sequence[str], *, batch_size: int = 16) -> List[PiiFindings]:
+        """:meth:`find_pii` for each of *texts*, in order, with GLiNER batched.
+
+        Identical strings are checked once. Every GLiNER piece of every text
+        goes to ``model.inference`` together, *batch_size* at a time. If that
+        call fails, each text is tried again alone, so one text that breaks
+        the model does not cost the others GLiNER.
+        """
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError(f"batch_size must be a whole number of at least 1, not {batch_size!r}")
+        texts = list(texts)
+        for text in texts:
+            if not isinstance(text, str):
+                raise TypeError(f"find_pii takes text, not {type(text).__name__}")
+        unique = [t for t in dict.fromkeys(texts) if t.strip()]
+        if not unique:
+            return [NO_FINDINGS for _ in texts]
+
+        gliner: Dict[str, Tuple[List[PiiSpan], Optional[str], int]] = {}
+        if self.use_gliner and self.model:
+            gliner = self._gliner_spans(unique, batch_size)
+
+        found: Dict[str, PiiFindings] = {}
+        for text in unique:
+            spans, error, chunks = gliner.get(text, ([], None, 0))
+            found[text] = PiiFindings(
+                spans=tuple(spans) + tuple(self._pattern_spans(text)),
+                gliner_ran=chunks > 0 and error is None,
+                gliner_error=error,
+                chunks=chunks,
+            )
+        return [found.get(text, NO_FINDINGS) for text in texts]
+
+    def _gliner_spans(self, texts: List[str], batch_size: int):
+        """``{text: (spans, error type name or None, chunks)}``."""
+        pieces = {text: _gliner_chunks(self.model, text) for text in texts}
+        try:
+            return self._gliner_answer(pieces, batch_size)
+        except Exception as first:  # noqa: BLE001 -- retried one text at a time
+            if len(texts) == 1:
+                failures = {texts[0]: type(first).__name__}
+                out = {texts[0]: ([], type(first).__name__, len(pieces[texts[0]]))}
+            else:
+                out, failures = {}, {}
+                for text in texts:
+                    try:
+                        out.update(self._gliner_answer({text: pieces[text]}, batch_size))
+                    except Exception as exc:  # noqa: BLE001 -- recorded per text
+                        failures[text] = type(exc).__name__
+                        out[text] = ([], type(exc).__name__, len(pieces[text]))
+            if failures:
+                logger.error(
+                    "GLiNER failed on %d of %d text(s) (%s); their findings are the "
+                    "regex patterns' only",
+                    len(failures), len(texts), ", ".join(sorted(set(failures.values()))),
+                )
+            return out
+
+    def _gliner_answer(self, pieces: Dict[str, List[Tuple[int, str]]], batch_size: int):
+        flat = [piece for chunks in pieces.values() for _offset, piece in chunks]
+        answers = self.model.inference(flat, list(GLINER_LABELS), threshold=GLINER_THRESHOLD,
+                                       batch_size=batch_size)
+        if not isinstance(answers, list) or len(answers) != len(flat):
+            raise MalformedPrediction("one answer per text was expected")
+        out, at = {}, 0
+        for text, chunks in pieces.items():
+            spans, seen = [], set()
+            for offset, piece in chunks:
+                for span in _checked_predictions(answers[at], piece):
+                    moved = PiiSpan(span.label, span.start + offset, span.end + offset,
+                                    span.source, span.score)
+                    key = (moved.start, moved.end, moved.label)
+                    if key not in seen:
+                        seen.add(key)
+                        spans.append(moved)
+                at += 1
+            out[text] = (spans, None, len(chunks))
+        return out
 
 
 class PixelRedactor:

@@ -1,6 +1,7 @@
 """Counts from the PDF review's text scans over a local folder of PDFs.
 
-    python tools/pdf_text_scans.py <folder> [--pages 1,2] [--out <dir>]
+    python tools/pdf_text_scans.py <folder> [--pages 1,2] [--detect [--no-gliner]]
+                                   [--batch-size 16] [--out <dir>]
 
 Opens every ``*.pdf`` directly inside ``<folder>`` (not its subfolders) with
 :class:`deid_lab.pdf.document.PdfDocumentHandle` and reads each page's text
@@ -9,10 +10,20 @@ only** -- documents, pages read, pages with text, lines, characters, lines by
 visibility and by angle, page errors by kind, seconds -- never a file name
 and never a value read from a document: both are PHI.
 
-``--out`` writes the rows as CSV (``text_layer.csv``: one row per line, with
-its document's file name) and the counts as ``pdf_text_scans_summary.json``
-into ``<dir>``, which must be outside every git checkout. Those files hold
-PHI, which is why they exist only on request and only there.
+``--detect`` also runs scan 2, :func:`deid_lab.pdf.text_layer.scan_text_layer`,
+with a :class:`~deid_lab.redaction.ocr_pii.PIIDetector` (GLiNER and the
+built-in patterns; ``--no-gliner`` for the patterns alone), and counts the
+findings by label, the lines flagged, the lines GLiNER read in chunks and the
+scan errors by kind. The PyTorch thread count is recorded, because it moves
+GLiNER's scores near the 0.5 threshold, and so is a self-check: GLiNER is
+asked about one made-up sentence before the run (``ok``, ``off``, ``no
+entity`` or the error's type).
+
+``--out`` writes the rows as CSV -- ``text_layer.csv``: one row per finding
+with ``--detect``, else one per line, each with its document's file name --
+and the counts as ``pdf_text_scans_summary.json`` into ``<dir>``, which must
+be outside every git checkout. Those files hold PHI, which is why they exist
+only on request and only there.
 
 This is the caller the dead-exports rule needs for the Phase 4a scans until
 the PDF runner exists (Phase 5); it grows with each 4a commit.
@@ -30,13 +41,14 @@ from typing import Dict, List, Optional
 
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
 from deid_lab.pdf.render import PageError
-from deid_lab.pdf.text_layer import read_text_lines
+from deid_lab.pdf.text_layer import TEXT_LAYER_COLUMNS, read_text_lines, scan_text_layer
 from deid_lab.utils.output_guard import OutputInsideRepositoryError, refuse_if_in_git_repo
 
 SECTIONS = ("documents", "errors", "text_layer", "angles", "page_errors")
+DETECT_SECTIONS = ("text_layer_findings", "text_layer_labels", "scan_errors")
 
-TEXT_LAYER_COLUMNS = ("document", "page_number", "line_number", "text", "x0", "y0", "x1",
-                      "y1", "visible", "angle", "em_pt")
+LINE_COLUMNS = ("document", "page_number", "line_number", "text", "x0", "y0", "x1",
+                "y1", "visible", "angle", "em_pt")
 
 
 def _pdfs(folder: Path) -> List[Path]:
@@ -45,6 +57,38 @@ def _pdfs(folder: Path) -> List[Path]:
 
 def _angle_key(angle: float) -> str:
     return f"{angle:g}" if angle in (0.0, 90.0, 180.0, 270.0) else "other"
+
+
+def _detector(use_gliner: bool):
+    from deid_lab.redaction.ocr_pii import PIIDetector
+
+    return PIIDetector(use_gliner=use_gliner)
+
+
+#: Made up. Checked before a run, so a GLiNER that loads but finds nothing is
+#: seen before it reads a corpus, not after.
+SELF_CHECK_TEXT = "Patient Maria Lopez was seen on 04/05/1966"
+
+
+def gliner_self_check(detector) -> str:
+    """``"ok"``, ``"off"`` (no model), ``"no entity"``, or the error's type."""
+    findings = detector.find_pii(SELF_CHECK_TEXT)
+    if findings.gliner_error:
+        return findings.gliner_error
+    if not findings.gliner_ran:
+        return "off"
+    return "ok" if any(s.source == "gliner" for s in findings.spans) else "no entity"
+
+
+def _torch_threads(detector) -> Optional[int]:
+    """PyTorch's thread count when GLiNER is in use, else None."""
+    if not (getattr(detector, "use_gliner", False) and getattr(detector, "model", None)):
+        return None
+    try:
+        import torch
+    except ImportError:          # pragma: no cover -- GLiNER cannot load without it
+        return None
+    return int(torch.get_num_threads())
 
 
 def _text_layer(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter],
@@ -71,18 +115,35 @@ def _text_layer(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter]
                              "angle": line.angle, "em_pt": line.em})
 
 
-def survey(folder: Path, *, pages=None, rows: Optional[Dict[str, list]] = None
-           ) -> Dict[str, object]:
+def _detect(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter],
+            rows: Optional[List[Dict[str, object]]], pages, detector, batch_size: int) -> None:
+    result = scan_text_layer(handle, detector, pages=pages, batch_size=batch_size)
+    found = counts["text_layer_findings"]
+    found["findings"] += len(result.rows)
+    found["lines_flagged"] += len({(r["page_number"], r["line_number"]) for r in result.rows})
+    for key in ("gliner_ran", "gliner_failed", "chunked"):
+        found[f"lines_{key}"] += result.read_counts[key]
+    for row in result.rows:
+        counts["text_layer_labels"][row["label"]] += 1
+    for error in result.errors:
+        counts["scan_errors"][error.kind] += 1
+    if rows is not None:
+        rows.extend({"document": name, **row} for row in result.rows)
+
+
+def survey(folder: Path, *, pages=None, rows: Optional[Dict[str, list]] = None,
+           detector=None, batch_size: int = 16) -> Dict[str, object]:
     """Read every PDF in *folder* and count what the scans found. No names kept.
 
-    *rows*, when given, is filled with ``{"text_layer": [...]}`` for the CSVs.
+    With a *detector*, scan 2 runs too. *rows*, when given, is filled with
+    ``{"text_layer": [...]}`` for the CSV: findings with a detector, else lines.
     """
-    counts: Dict[str, Counter] = {name: Counter() for name in SECTIONS}
+    sections = SECTIONS + (DETECT_SECTIONS if detector is not None else ())
+    counts: Dict[str, Counter] = {name: Counter() for name in sections}
     total_pages = 0
     started = time.perf_counter()
-    text_rows = None
-    if rows is not None:
-        text_rows = rows.setdefault("text_layer", [])
+    self_check = gliner_self_check(detector) if detector is not None else None
+    text_rows = None if rows is None else rows.setdefault("text_layer", [])
     for path in _pdfs(folder):
         counts["documents"]["found"] += 1
         try:
@@ -95,22 +156,32 @@ def survey(folder: Path, *, pages=None, rows: Optional[Dict[str, list]] = None
             counts["documents"]["opened"] += 1
             total_pages += handle.page_count
             wanted = None if pages is None else [p for p in pages if p <= handle.page_count]
-            _text_layer(handle, path.name, counts, text_rows, wanted)
-    summary: Dict[str, object] = {name: dict(counts[name]) for name in SECTIONS}
+            _text_layer(handle, path.name, counts, None if detector else text_rows, wanted)
+            if detector is not None:
+                _detect(handle, path.name, counts, text_rows, wanted, detector, batch_size)
+    summary: Dict[str, object] = {name: dict(counts[name]) for name in sections}
     summary["pages"] = total_pages
     summary["seconds"] = round(time.perf_counter() - started, 3)
+    if detector is not None:
+        summary["torch_threads"] = _torch_threads(detector)
+        summary["gliner_self_check"] = self_check
     return summary
 
 
 def format_summary(summary: Dict[str, object]) -> str:
     lines = []
-    for section in SECTIONS:
+    for section in SECTIONS + DETECT_SECTIONS:
+        if section not in summary:
+            continue
         values = summary[section]
         lines.append(f"{section}:" + ("" if values else " none"))
         for key, value in sorted(values.items()):
             lines.append(f"  {key:<28}{value:>10,}")
     lines.append(f"pages: {summary['pages']:,}")
     lines.append(f"seconds: {summary['seconds']:,}")
+    for key in ("torch_threads", "gliner_self_check"):
+        if key in summary:
+            lines.append(f"{key}: {summary[key]}")
     return "\n".join(lines)
 
 
@@ -133,6 +204,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("folder", type=Path)
     parser.add_argument("--pages", type=_page_list, default=None,
                         help="read only these pages of each document, e.g. 1,2")
+    parser.add_argument("--detect", action="store_true",
+                        help="also check the text for PII (scan 2)")
+    parser.add_argument("--no-gliner", action="store_true",
+                        help="with --detect: the regex patterns alone, no GLiNER")
+    parser.add_argument("--batch-size", type=int, default=16,
+                        help="with --detect: GLiNER batch size")
     parser.add_argument("--out", type=Path, default=None,
                         help="write the rows as CSV and the counts as JSON here "
                              "(outside any repository)")
@@ -149,12 +226,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("the input is not a folder", file=sys.stderr)
         return 2
 
+    detector = _detector(use_gliner=not args.no_gliner) if args.detect else None
     rows: Optional[Dict[str, list]] = {} if out is not None else None
-    summary = survey(args.folder, pages=args.pages, rows=rows)
+    summary = survey(args.folder, pages=args.pages, rows=rows, detector=detector,
+                     batch_size=args.batch_size)
     print(format_summary(summary))
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
-        _write_csv(out / "text_layer.csv", TEXT_LAYER_COLUMNS, rows.get("text_layer", []))
+        columns = ("document",) + TEXT_LAYER_COLUMNS if detector is not None else LINE_COLUMNS
+        _write_csv(out / "text_layer.csv", columns, rows.get("text_layer", []))
         (out / "pdf_text_scans_summary.json").write_text(json.dumps(summary, indent=1),
                                                          encoding="utf-8")
     return 0

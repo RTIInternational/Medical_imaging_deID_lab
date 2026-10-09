@@ -87,6 +87,73 @@ class TestTextLayerCounts:
             assert value not in out and value not in err
 
 
+class TestDetection:
+    """``--detect`` checks the text with the PII detector (4a-2). The tests
+    pass a patterns-only detector; the CLI builds one with GLiNER unless
+    ``--no-gliner``."""
+
+    @pytest.fixture(scope="class")
+    def detector(self):
+        from deid_lab.redaction.ocr_pii import PIIDetector
+
+        return PIIDetector(use_gliner=False)
+
+    def test_findings_are_counted_by_label(self, tool, synth, detector):
+        folder, _ = synth
+        summary = tool.survey(folder, detector=detector)
+        found = summary["text_layer_findings"]
+        assert found["findings"] == sum(summary["text_layer_labels"].values())
+        assert found["lines_flagged"] >= 3 * 8               # S4 x2 and S10
+        assert summary["text_layer_labels"]["MRN"] >= 6
+        assert summary["scan_errors"] == {}
+        assert summary["torch_threads"] is None             # GLiNER was not used
+
+    def test_the_gliner_self_check(self, tool, detector):
+        from deid_lab.redaction.ocr_pii import PIIDetector
+        from test_find_pii import StubGliner
+
+        def with_model(model):
+            d = PIIDetector(use_gliner=False)
+            d.model, d.use_gliner = model, True
+            return d
+
+        assert tool.gliner_self_check(detector) == "off"
+        assert tool.gliner_self_check(with_model(StubGliner(names=["Maria Lopez"]))) == "ok"
+        assert tool.gliner_self_check(with_model(StubGliner())) == "no entity"
+        assert tool.gliner_self_check(
+            with_model(StubGliner(raises=RuntimeError("x")))) == "RuntimeError"
+
+    def test_without_a_detector_nothing_is_detected(self, tool, synth):
+        folder, _ = synth
+        summary = tool.survey(folder)
+        assert "text_layer_findings" not in summary
+
+    def test_it_prints_no_value(self, tool, synth, capsys, detector, monkeypatch):
+        folder, manifest = synth
+        monkeypatch.setattr(tool, "_detector", lambda use_gliner: detector)
+        code, out, err = _run(tool, capsys, folder, "--detect", "--no-gliner")
+        assert code == 0 and "MRN" in out
+        for value in _planted_values(manifest):
+            assert value not in out and value not in err
+
+    def test_the_findings_csv(self, tool, synth, tmp_path, capsys, detector, monkeypatch):
+        folder, manifest = synth
+        monkeypatch.setattr(tool, "_detector", lambda use_gliner: detector)
+        code, _out, _err = _run(tool, capsys, folder, "--detect", "--no-gliner",
+                                "--out", tmp_path / "review")
+        assert code == 0
+        with open(tmp_path / "review" / "text_layer.csv", newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        from deid_lab.pdf.text_layer import TEXT_LAYER_COLUMNS
+
+        assert tuple(rows[0]) == ("document",) + TEXT_LAYER_COLUMNS
+        summary = json.loads((tmp_path / "review" / "pdf_text_scans_summary.json").read_text(
+            encoding="utf-8"))
+        assert len(rows) == summary["text_layer_findings"]["findings"]
+        assert {r["document"] for r in rows} == {"s4_text_layer.pdf", "s4_hidden_text.pdf",
+                                                 "s10_rotate_crop_content.pdf"}
+
+
 class TestTheOutputFolder:
     def test_it_is_refused_inside_a_repository(self, tool, synth, capsys):
         folder, _ = synth

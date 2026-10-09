@@ -1,0 +1,67 @@
+"""What every scan of the PDF review returns: rows, errors, and what was read.
+
+PDF pipeline, Phase 4a-2. Each scan (text layer, metadata, annotations)
+returns a :class:`ScanResult` and never prints:
+
+``rows``
+    One dict per finding -- every GLiNER entity and every pattern match, each
+    its own row -- with the scan's own columns ahead of
+    :data:`FINDING_COLUMNS`. (The annotation scan also writes a row for every
+    attachment name, found or not: decided 2026-10-07.)
+``errors``
+    :class:`ScanError` for anything that could not be read, and
+    :data:`GLINER_FAILED` wherever GLiNER failed: those values were checked
+    by the regex patterns alone, so the document must not be reported as
+    fully scanned.
+``read_counts``
+    How much was read -- pages, lines, values -- so "no rows" can be told
+    apart from "nothing read".
+"""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple
+
+if TYPE_CHECKING:                     # the detector module loads OpenCV; a type needs none
+    from ..redaction.ocr_pii import PiiFindings
+
+__all__ = ["FINDING_COLUMNS", "GLINER_FAILED", "ScanError", "ScanResult", "finding_fields",
+           "gliner_failures"]
+
+#: ScanError.kind when GLiNER failed and only the patterns were applied.
+GLINER_FAILED = "gliner_failed"
+
+#: The columns every scan's rows end with (before any scan-specific extras).
+FINDING_COLUMNS = ("label", "source", "start", "end", "matched", "score")
+
+
+@dataclass(frozen=True)
+class ScanError:
+    """Something a scan could not read. ``page_number`` is None for the
+    document as a whole; ``kind`` is a :class:`~deid_lab.pdf.document.PdfErrorKind`
+    value, :data:`GLINER_FAILED`, or a scan's own kind. ``detail`` never
+    holds a value read from the document or a file name."""
+
+    page_number: Optional[int]
+    kind: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    rows: Tuple[Dict[str, object], ...]
+    errors: Tuple[ScanError, ...]
+    read_counts: Dict[str, int] = field(default_factory=dict)
+
+
+def finding_fields(text: str, findings: PiiFindings) -> List[Dict[str, object]]:
+    """The :data:`FINDING_COLUMNS` of each span in *findings*, in order."""
+    return [{"label": span.label, "source": span.source, "start": span.start,
+             "end": span.end, "matched": text[span.start:span.end], "score": span.score}
+            for span in findings.spans]
+
+
+def gliner_failures(findings: Iterable[PiiFindings]) -> Counter:
+    """Exception type name -> how many of *findings* GLiNER failed on."""
+    return Counter(f.gliner_error for f in findings if f.gliner_error)

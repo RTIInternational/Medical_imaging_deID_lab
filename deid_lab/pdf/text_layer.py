@@ -57,6 +57,15 @@ One page at a time, only the pages asked for, each closed before the next is
 loaded. A page or text page that will not load is a
 :class:`~deid_lab.pdf.render.PageError` and the next page is tried. Nothing
 is printed or logged with a value in it.
+
+Scanning (:func:`scan_text_layer`, 4a-2)
+----------------------------------------
+Scan 2 checks every line with
+:meth:`~deid_lab.redaction.ocr_pii.PIIDetector.find_pii_many` -- the whole
+document's lines in one call, identical lines once -- and writes one row per
+finding (:data:`TEXT_LAYER_COLUMNS`): every GLiNER entity and every pattern
+match, never one label per line, each with the box of exactly the matched
+characters (:func:`span_box`).
 """
 from __future__ import annotations
 
@@ -64,6 +73,7 @@ import ctypes
 import math
 import numbers
 import statistics
+from collections import Counter
 from dataclasses import dataclass
 from typing import Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -72,17 +82,22 @@ import pypdfium2.raw as pdfium_c
 from .document import PdfDocumentHandle, PdfErrorKind
 from .pages import check_page_numbers
 from .render import PageError
+from .scan import FINDING_COLUMNS, GLINER_FAILED, ScanError, ScanResult, finding_fields, \
+    gliner_failures
 
 __all__ = [
     "ANGLE_TOLERANCE_DEG",
     "COLUMN_GAP_EM",
     "ROW_TOLERANCE_EM",
     "SPACE_GAP_EM",
+    "TEXT_LAYER_COLUMNS",
     "PageText",
     "TextChar",
     "TextLine",
     "build_lines",
     "read_text_lines",
+    "scan_text_layer",
+    "span_box",
 ]
 
 Box = Tuple[float, float, float, float]
@@ -357,3 +372,89 @@ def read_text_lines(handle: PdfDocumentHandle, *, pages: Optional[Sequence[int]]
             yield _read_page(handle.pdfium, number, gap)
 
     return generate()
+
+
+# ──────────────────────────────────────────────────────────── scanning ──
+#: One row per finding: the line, then the finding, then the matched text's
+#: own box (user space) and whether GLiNER read the line in chunks.
+TEXT_LAYER_COLUMNS = ("page_number", "line_number", "text", "x0", "y0", "x1", "y1",
+                      "visible", "angle", "em_pt") + FINDING_COLUMNS + (
+                      "mx0", "my0", "mx1", "my1", "chunked")
+
+
+def span_box(line: TextLine, start: int, end: int) -> Optional[Box]:
+    """The box of ``line.text[start:end]``: its characters' boxes, spaces
+    and inserted spaces left out. None if it holds no inked character."""
+    boxes = [box for ch, box in zip(line.text[start:end], line.char_boxes[start:end])
+             if box is not None and not ch.isspace()]
+    if not boxes:
+        return None
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
+def _rounded(value: Optional[float]) -> Optional[float]:
+    return None if value is None else round(value, 2)
+
+
+def scan_text_layer(handle: PdfDocumentHandle, detector, *,
+                    pages: Optional[Sequence[int]] = None,
+                    column_gap_em: float = COLUMN_GAP_EM,
+                    batch_size: int = 16) -> ScanResult:
+    """Scan 2: every line of the listed pages' text layer, checked for PII.
+
+    *detector* is a :class:`~deid_lab.redaction.ocr_pii.PIIDetector`. Every
+    line of the document is checked in one
+    :meth:`~deid_lab.redaction.ocr_pii.PIIDetector.find_pii_many` call --
+    identical lines once -- and each finding becomes a row of
+    :data:`TEXT_LAYER_COLUMNS`. A page that will not load is a
+    :class:`~deid_lab.pdf.scan.ScanError` of its kind; a page where GLiNER
+    failed on any line is a :data:`~deid_lab.pdf.scan.GLINER_FAILED` error
+    naming the exception type and the count. ``read_counts``: pages_read,
+    pages_with_text, page_errors, lines, chars, gliner_ran (lines),
+    gliner_failed (lines), chunked (lines).
+    """
+    results = list(read_text_lines(handle, pages=pages, column_gap_em=column_gap_em))
+    lines = [line for r in results if isinstance(r, PageText) for line in r.lines]
+    findings = detector.find_pii_many([line.text for line in lines], batch_size=batch_size)
+    by_line = dict(zip((id(line) for line in lines), findings))
+
+    rows: List[dict] = []
+    errors: List[ScanError] = []
+    counts = Counter()
+    for result in results:
+        if isinstance(result, PageError):
+            counts["page_errors"] += 1
+            errors.append(ScanError(result.page_number, result.kind.value, result.detail))
+            continue
+        counts["pages_read"] += 1
+        counts["chars"] += result.chars
+        if result.lines:
+            counts["pages_with_text"] += 1
+        page_findings = [by_line[id(line)] for line in result.lines]
+        for line, found in zip(result.lines, page_findings):
+            counts["lines"] += 1
+            counts["gliner_ran"] += found.gliner_ran
+            counts["chunked"] += found.chunks > 1
+            x0, y0, x1, y1 = line.box
+            base = {"page_number": line.page_number, "line_number": line.line_number,
+                    "text": line.text, "x0": round(x0, 2), "y0": round(y0, 2),
+                    "x1": round(x1, 2), "y1": round(y1, 2), "visible": line.visible,
+                    "angle": line.angle, "em_pt": line.em}
+            for fields in finding_fields(line.text, found):
+                box = span_box(line, fields["start"], fields["end"]) or (None,) * 4
+                rows.append({**base, **fields,
+                             "mx0": _rounded(box[0]), "my0": _rounded(box[1]),
+                             "mx1": _rounded(box[2]), "my1": _rounded(box[3]),
+                             "chunked": found.chunks > 1})
+        failed = gliner_failures(page_findings)
+        if failed:
+            counts["gliner_failed"] += sum(failed.values())
+            errors.append(ScanError(
+                result.page_number, GLINER_FAILED,
+                f"GLiNER failed on {sum(failed.values())} of {len(result.lines)} line(s) "
+                f"({', '.join(sorted(failed))}); the regex patterns alone were applied"))
+    for key in ("pages_read", "pages_with_text", "page_errors", "lines", "chars", "gliner_ran",
+                "gliner_failed", "chunked"):
+        counts.setdefault(key, 0)
+    return ScanResult(rows=tuple(rows), errors=tuple(errors), read_counts=dict(counts))

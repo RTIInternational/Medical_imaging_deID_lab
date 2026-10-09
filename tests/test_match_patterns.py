@@ -443,11 +443,21 @@ def _pattern_loops(tree: ast.AST) -> list:
 
 class TestOneLoop:
     """The pattern loop exists in one place. Two copies drift, and a drifted
-    copy disagrees with the other only on the strings nobody tested."""
+    copy disagrees with the other only on the strings nobody tested.
 
-    def test_custom_pii_patterns_is_iterated_once_in_match_patterns(self):
+    ⚠️ Since 4a-2 there are exactly two, on purpose: ``match_patterns`` asks
+    "does any pattern match?" (``re.search``, first pattern wins) and
+    ``_pattern_spans`` asks "where is every match?" (``re.finditer``, all of
+    them) for the PDF review's ``find_pii``. One cannot be written as the
+    other without changing ``match_patterns``'s behaviour on zero-length
+    matches, which DICOM relies on. They are tied instead:
+    ``test_find_pii.TestEquivalenceWithDetectPii.
+    test_match_patterns_is_the_first_pattern_span`` fails the moment they
+    disagree on the shared table."""
+
+    def test_custom_pii_patterns_is_iterated_in_exactly_these_two_places(self):
         source = pathlib.Path(ocr_pii.__file__).read_text(encoding="utf-8")
-        assert _pattern_loops(ast.parse(source)) == ["match_patterns"]
+        assert _pattern_loops(ast.parse(source)) == ["match_patterns", "_pattern_spans"]
 
     def test_the_sweep_finds_a_loop_when_there_is_one(self):
         """The check above is only as good as its matcher."""

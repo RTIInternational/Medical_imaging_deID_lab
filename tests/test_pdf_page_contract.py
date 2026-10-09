@@ -22,13 +22,16 @@ pytest.importorskip("pypdf")
 pytest.importorskip("reportlab")
 
 from deid_lab.pdf.document import PdfDocumentHandle  # noqa: E402
-from deid_lab.pdf.text_layer import read_text_lines  # noqa: E402
+from deid_lab.pdf.text_layer import read_text_lines, scan_text_layer  # noqa: E402
+from deid_lab.redaction.ocr_pii import PIIDetector  # noqa: E402
 
 PAGES = 4
+DETECTOR = PIIDetector(use_gliner=False)
 
 
 def _document() -> bytes:
-    """Four pages, each with a line of text and a sticky note naming its page."""
+    """Four pages, each with a line of text holding an MRN and a sticky note
+    naming its page -- so every scan finds something on every page."""
     from pypdf import PdfReader, PdfWriter
     from pypdf.annotations import Text
     from reportlab.pdfgen import canvas
@@ -37,7 +40,7 @@ def _document() -> bytes:
     c = canvas.Canvas(buf, pagesize=(612, 792), invariant=1)
     for n in range(1, PAGES + 1):
         c.setFont("Helvetica", 10)
-        c.drawString(72, 700, f"Text on page {n}")
+        c.drawString(72, 700, f"Text on page {n} MRN 2261884{n}")
         c.showPage()
     c.save()
     writer = PdfWriter(clone_from=PdfReader(io.BytesIO(buf.getvalue())))
@@ -52,10 +55,17 @@ def _text_layer(handle, pages):
     return [r.page_number for r in read_text_lines(handle, pages=pages)]
 
 
+def _text_layer_scan(handle, pages):
+    result = scan_text_layer(handle, DETECTOR, pages=pages)
+    assert result.errors == ()
+    return [row["page_number"] for row in result.rows]
+
+
 #: name -> function(handle, pages) returning the page number of every result,
 #: in order. A scan's results must name only listed pages.
 SCANS = {
     "read_text_lines": _text_layer,
+    "scan_text_layer": _text_layer_scan,
 }
 
 
