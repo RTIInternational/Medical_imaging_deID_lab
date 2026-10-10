@@ -14,6 +14,9 @@ reader; only real OCR can say whether real pages come out right. The pages:
 
 The expected rotation is the manifest's ``displayed_rotation`` for synthetic
 pages and the visual label for the corpus.
+
+3-3 adds the coordinates: text detected on the upright copy of S10, S2 p2-4
+and S3, mapped back to PDF points, must cover all 15 planted items per page.
 """
 from __future__ import annotations
 
@@ -105,6 +108,55 @@ class TestSynthetic:
         for file, page in pages:
             _check_text_page(_orient(folder / file, page["page"], engines),
                              page["displayed_rotation"])
+
+
+#: Pages whose planted items must land inside mapped OCR boxes (3-3).
+MAPPED = [("S10", 1), ("S2", 2), ("S2", 3), ("S2", 4), ("S3", 1), ("S3", 2), ("S3", 3)]
+
+
+class TestMapping:
+    """3-3: text found on the upright copy, mapped back to PDF points
+    through ``page.geometry.upright(rotation)``, covers what was planted.
+
+    S10 records each item's user-space box itself; for the others it is
+    worked out from the upright page box (612 x 792 pt) with a geometry built
+    directly from the page's visible box and /Rotate, not from ``upright()``.
+    """
+
+    @pytest.mark.parametrize("set_name, number", MAPPED)
+    def test_every_planted_item_is_inside_a_mapped_box(self, full_synth, engines,
+                                                       set_name, number):
+        from deid_lab.pdf.geometry import PageGeometry
+        from deid_lab.pdf.orient import MIN_ENGINE_LIMIT, upright_pixels
+
+        folder, manifest = full_synth
+        [doc] = [d for d in manifest["documents"] if d["set"] == set_name]
+        entry = doc["pages"][number - 1]
+        rotation = entry["displayed_rotation"]
+        with PdfDocumentHandle.open(folder / doc["file"]) as handle:
+            [page] = list(iter_page_images(handle, pages=[number]))
+        engine = engines.for_limit(max(page.det_limit_side_len, MIN_ENGINE_LIMIT))
+        upright = page.geometry.upright(rotation)
+        regions = engine.detect_text_regions(upright_pixels(page.pixels, rotation))
+        mapped = [upright.box_to_points(x0, y0, x1 - x0, y1 - y0)
+                  for x0, y0, x1, y1 in regions]
+
+        g = page.geometry
+        reference = PageGeometry(g.visible_box, g.rotate, 612, 792,
+                                 (360 - rotation) % 360)
+        items = [it for it in entry["planted"] if it.get("layer", "image") == "image"]
+        assert len(items) == 15
+        inside = 0
+        for item in items:
+            if "bbox_user_pt" in item:
+                x0, y0, x1, y1 = item["bbox_user_pt"]
+            else:
+                bx0, top, bx1, bottom = item["bbox_pt"]
+                x0, y0, x1, y1 = reference.box_to_points(bx0, top, bx1 - bx0, bottom - top)
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            inside += any(a - 2 <= cx <= c + 2 and b - 2 <= cy <= d + 2
+                          for a, b, c, d in mapped)
+        assert inside == len(items)
 
 
 class TestCorpus:

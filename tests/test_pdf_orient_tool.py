@@ -168,6 +168,87 @@ class TestCounts:
         assert summary["pages"]["oriented"] == pages - failed
 
 
+class CornerEngine(FakeEngine):
+    """Finds one square region in the bottom-right corner of whatever image
+    it is given: the shape says nothing, so every rotation is scanned, and a
+    box mapped with the wrong geometry lands off the page."""
+
+    def detect_text_regions(self, image):
+        h, w = image.shape[:2]
+        self.images.append(image.shape)
+        return [(w - 40.0, h - 40.0, w - 10.0, h - 10.0)] * 3
+
+
+class TestCheckMapping:
+    """``--check-mapping``: OCR each rotation the scan would read on the
+    upright copy, map every box to PDF points, count those off the page."""
+
+    @pytest.fixture
+    def corner(self, tool, monkeypatch):
+        built = []
+
+        def factory(**kwargs):
+            engine = CornerEngine(itertools.cycle([3]))
+            engine.kwargs = kwargs
+            built.append(engine)
+            return engine
+
+        monkeypatch.setattr(tool, "OcrEngineCache",
+                            lambda **kw: OcrEngineCache(factory=factory, **kw))
+        return built
+
+    def test_every_box_lands_on_the_page(self, tool, synth, corner):
+        folder, manifest = synth
+        summary = tool.survey(folder, pages="all", engines=tool.OcrEngineCache(),
+                              check_mapping=True)
+        pages = _expected_pages(manifest, first_only=False)
+        assert summary["states"] == {"text": pages}
+        assert summary["flagged"] == {"weak_shape": pages}          # all four scanned
+        assert summary["mapping"] == {"rotations": 4 * pages, "boxes": 12 * pages,
+                                      "outside": 0}
+
+    def test_the_upright_copy_is_what_is_read(self, tool, synth, corner):
+        folder, _manifest = synth
+        tool.survey(folder, pages="first", engines=tool.OcrEngineCache(),
+                    check_mapping=True)
+        [engine] = corner
+        thumbs = [s for s in engine.images if max(s[:2]) == 1024]
+        full = [s for s in engine.images if max(s[:2]) != 1024]
+        assert len(full) == 4 * len(thumbs)
+        # Each page's four copies: as displayed, then turned 90 (sides swap).
+        for at in range(0, len(full), 4):
+            a, b, c, d = full[at:at + 4]
+            assert a == c and b == d and a[:2] == b[1::-1]
+
+    def test_a_box_off_the_bitmap_is_counted(self, tool, synth, monkeypatch):
+        """Guard on the guard: "outside" can be non-zero."""
+        class OffPage(CornerEngine):
+            def detect_text_regions(self, image):
+                h, w = image.shape[:2]
+                if max(h, w) == 1024:                          # the thumbnail
+                    return super().detect_text_regions(image)
+                return [(w + 20.0, 5.0, w + 60.0, 45.0), (5.0, 5.0, 45.0, 45.0)]
+
+        monkeypatch.setattr(tool, "OcrEngineCache", lambda **kw: OcrEngineCache(
+            factory=lambda **k: OffPage(itertools.cycle([3])), **kw))
+        folder, _manifest = synth
+        summary = tool.survey(folder, pages="first", engines=tool.OcrEngineCache(),
+                              check_mapping=True)
+        rotations = summary["mapping"]["rotations"]
+        assert summary["mapping"] == {"rotations": rotations, "boxes": 2 * rotations,
+                                      "outside": rotations}
+
+    def test_off_by_default(self, tool, synth, corner):
+        folder, _manifest = synth
+        summary = tool.survey(folder, pages="first", engines=tool.OcrEngineCache())
+        assert "mapping" not in summary
+
+    def test_the_flag(self, tool, synth, corner, capsys):
+        folder, _manifest = synth
+        code, printed, _err = _run(tool, capsys, folder, "--check-mapping")
+        assert code == 0 and "mapping:" in printed and "outside" in printed
+
+
 class TestNoNames:
     def test_the_output_names_no_file(self, tool, synth, factory, capsys, tmp_path):
         folder, _manifest = synth

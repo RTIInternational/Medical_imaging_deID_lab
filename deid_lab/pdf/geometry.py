@@ -13,7 +13,9 @@ PDF pipeline, Phase 2b. Three frames meet on a page:
   top-left pixel.
 * **A turned copy** -- Phase 3 OCRs pages turned by a further 0/90/180/270
   degrees; :attr:`PageGeometry.extra_rotation` covers it. pdfium's
-  ``render(rotation=...)`` is the same turn.
+  ``render(rotation=...)`` is the same turn. :meth:`PageGeometry.upright`
+  gives the geometry of the copy that undoes a page's orientation, and
+  :meth:`PageGeometry.box_to_points` takes a box found on it to user space.
 
 :class:`PageGeometry` converts in closed form. With the visible box
 ``(x0, y0, x1, y1)``, ``w = x1 - x0``, ``h = y1 - y0``, ``R = (rotate +
@@ -121,6 +123,34 @@ class PageGeometry:
         else:
             u, v = w - b, a
         return x0 + u, y1 - v
+
+    # ── turned copies and boxes (Phase 3) ──
+    def upright(self, rotation: int) -> "PageGeometry":
+        """The geometry of this bitmap turned back by *rotation* degrees.
+
+        *rotation* is the clockwise turn of the content as displayed -- what
+        :func:`deid_lab.pdf.orient.orient_page` finds -- and the upright copy
+        is ``deid_lab.pdf.orient.upright_pixels(pixels, rotation)``: turned
+        counter-clockwise by it, which is a further clockwise turn of
+        ``(360 - rotation) % 360``. Width and height swap for 90 and 270.
+        """
+        if rotation not in _RIGHT_ANGLES:
+            raise ValueError(f"rotation must be 0, 90, 180 or 270, not {rotation!r}")
+        width, height = ((self.height_px, self.width_px) if rotation in (90, 270)
+                         else (self.width_px, self.height_px))
+        return PageGeometry(self.visible_box, self.rotate, width, height,
+                            (self.extra_rotation - rotation) % 360)
+
+    def box_to_points(self, x: float, y: float, width: float,
+                      height: float) -> Tuple[float, float, float, float]:
+        """A box in this bitmap's pixels -> ``(x_min, y_min, x_max, y_max)`` in
+        user space. All four corners are converted, so the box comes out
+        right whichever way the bitmap is turned."""
+        corners = [self.to_points(px, py)
+                   for px in (x, x + width) for py in (y, y + height)]
+        xs = [c[0] for c in corners]
+        ys = [c[1] for c in corners]
+        return min(xs), min(ys), max(xs), max(ys)
 
 
 def pdfium_disagreement(geometry: PageGeometry, posconv) -> float:

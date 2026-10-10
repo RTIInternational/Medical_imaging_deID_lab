@@ -1,6 +1,7 @@
 """Page orientation over a folder of PDFs, in counts only.
 
     python tools/pdf_orient.py <folder> [--pages first|all] [--dpi 200] [--out <dir>]
+                               [--check-mapping]
 
 Renders the pages of every ``*.pdf`` directly inside ``<folder>`` (not its
 subfolders) -- ``--pages first`` is page 1 of each, the default; ``all`` is
@@ -14,6 +15,13 @@ and by number of text regions (0, 1-2, 3+); early exits; the engines built
 (how many, their limits, seconds spent building them); and the orientation
 seconds per page, mean and max. Never a file name, and never detected text --
 file names and page text are PHI.
+
+``--check-mapping`` also checks the coordinates the image scan will rely on:
+for each rotation a page's ``scan_rotations`` lists, it detects text on the
+upright copy (:func:`~deid_lab.pdf.orient.upright_pixels`), maps every box to
+PDF user space through ``page.geometry.upright(rotation)``, and counts the
+rotations, the boxes and those landing more than a pixel outside the visible
+box -- which should be none. It runs full-page detection, so it is slow.
 
 ``--out`` also writes the counts as ``pdf_orient_summary.json`` and one row
 per oriented page as ``pdf_orient_pages.csv`` (:meth:`PageOrientation.as_row`
@@ -37,7 +45,7 @@ from typing import Dict, List, Optional
 
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
 from deid_lab.pdf.ocr_engines import OcrEngineCache
-from deid_lab.pdf.orient import orient_page
+from deid_lab.pdf.orient import MIN_ENGINE_LIMIT, orient_page, upright_pixels
 from deid_lab.pdf.render import PageError, iter_page_images
 from deid_lab.redaction.ocr_pii import OCRFailed
 from deid_lab.utils.output_guard import OutputInsideRepositoryError, refuse_if_in_git_repo
@@ -67,15 +75,36 @@ def _count(counts: Dict[str, Counter], result) -> None:
         counts["pages"]["early_exit"] += 1
 
 
+def _check_mapping(page, result, engines: OcrEngineCache, mapping: Counter) -> None:
+    """Detect on the upright copy for each rotation the scan would read, map
+    every box to PDF user space, and count those off the visible box."""
+    engine = engines.for_limit(max(page.det_limit_side_len, MIN_ENGINE_LIMIT))
+    x0, y0, x1, y1 = page.geometry.visible_box
+    slack = 72 / page.dpi_used                       # one pixel, in points
+    for rotation in result.scan_rotations:
+        geometry = page.geometry.upright(rotation)
+        mapping["rotations"] += 1
+        for bx0, by0, bx1, by1 in engine.detect_text_regions(
+                upright_pixels(page.pixels, rotation)):
+            px0, py0, px1, py1 = geometry.box_to_points(bx0, by0, bx1 - bx0, by1 - by0)
+            mapping["boxes"] += 1
+            if (px0 < x0 - slack or py0 < y0 - slack
+                    or px1 > x1 + slack or py1 > y1 + slack):
+                mapping["outside"] += 1
+
+
 def survey(folder: Path, *, pages: str = "first", dpi: int = 200,
            engines: Optional[OcrEngineCache] = None,
-           rows: Optional[List[Dict[str, object]]] = None) -> Dict[str, object]:
+           rows: Optional[List[Dict[str, object]]] = None,
+           check_mapping: bool = False) -> Dict[str, object]:
     """Orient the chosen pages of each PDF in *folder*. No names kept.
 
-    Each oriented page's row is appended to *rows* when it is given.
+    Each oriented page's row is appended to *rows* when it is given. With
+    *check_mapping*, see :func:`_check_mapping`.
     """
     engines = engines if engines is not None else OcrEngineCache()
     counts: Dict[str, Counter] = {name: Counter() for name in SECTIONS}
+    mapping: Counter = Counter({"rotations": 0, "boxes": 0, "outside": 0})
     page_seconds: List[float] = []
     started = time.perf_counter()
     for document, path in enumerate(_pdfs(folder), start=1):
@@ -95,6 +124,8 @@ def survey(folder: Path, *, pages: str = "first", dpi: int = 200,
                     continue
                 try:
                     result = orient_page(page, engines)
+                    if check_mapping:
+                        _check_mapping(page, result, engines, mapping)
                 except OCRFailed:
                     # Seen on the corpus under memory pressure (oneDNN "could
                     # not create a primitive"): one page, not the whole run.
@@ -105,6 +136,8 @@ def survey(folder: Path, *, pages: str = "first", dpi: int = 200,
                 if rows is not None:
                     rows.append({"document": document, **result.as_row()})
     summary: Dict[str, object] = {name: dict(counts[name]) for name in SECTIONS}
+    if check_mapping:
+        summary["mapping"] = dict(mapping)
     summary["engines"] = {"built": engines.engines_built, "limits": list(engines.limits),
                           "start_seconds": round(engines.start_seconds, 1)}
     summary["seconds_per_page"] = {
@@ -121,6 +154,10 @@ def format_summary(summary: Dict[str, object]) -> str:
         values = summary[section]
         lines.append(f"{section}:" + ("" if values else " none"))
         for key, value in sorted(values.items()):
+            lines.append(f"  {key:<28}{value:>8,}")
+    if "mapping" in summary:
+        lines.append("mapping:")
+        for key, value in summary["mapping"].items():
             lines.append(f"  {key:<28}{value:>8,}")
     engines = summary["engines"]
     lines.append(f"engines: {engines['built']} built, limits {engines['limits']}, "
@@ -140,6 +177,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dpi", type=int, default=200)
     parser.add_argument("--out", type=Path, default=None,
                         help="write pdf_orient_summary.json here (outside any repository)")
+    parser.add_argument("--check-mapping", action="store_true",
+                        help="also detect text on each upright copy the scan would read "
+                             "and count boxes that map off the page (slow)")
     args = parser.parse_args(argv)
 
     out = None
@@ -155,7 +195,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     rows: List[Dict[str, object]] = []
     summary = survey(args.folder, pages=args.pages, dpi=args.dpi,
-                     engines=OcrEngineCache(), rows=rows)
+                     engines=OcrEngineCache(), rows=rows,
+                     check_mapping=args.check_mapping)
     print(format_summary(summary))
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
