@@ -83,6 +83,17 @@ def loads(monkeypatch):
     return seen
 
 
+def test_the_metadata_scan_loads_no_page(document, loads):
+    """Scan 3 has no ``pages``: it reads the document's own structures, and
+    page-level XMP through pypdf's page dictionaries."""
+    from deid_lab.pdf.metadata import scan_metadata
+
+    with PdfDocumentHandle.open(document) as handle:
+        result = scan_metadata(handle, DETECTOR)
+    assert result.read_counts["values"] > 0
+    assert loads == []
+
+
 @pytest.mark.parametrize("scan", sorted(SCANS))
 class TestEveryPerPageScan:
     def test_only_listed_pages_are_loaded(self, scan, document, loads):

@@ -10,17 +10,20 @@ only** -- documents, pages read, pages with text, lines, characters, lines by
 visibility and by angle, page errors by kind, seconds -- never a file name
 and never a value read from a document: both are PHI.
 
-``--detect`` also runs scan 2, :func:`deid_lab.pdf.text_layer.scan_text_layer`,
-with a :class:`~deid_lab.redaction.ocr_pii.PIIDetector` (GLiNER and the
-built-in patterns; ``--no-gliner`` for the patterns alone), and counts the
-findings by label, the lines flagged, the lines GLiNER read in chunks and the
-scan errors by kind. The PyTorch thread count is recorded, because it moves
+``--detect`` also runs the scans with a
+:class:`~deid_lab.redaction.ocr_pii.PIIDetector` (GLiNER and the built-in
+patterns; ``--no-gliner`` for the patterns alone): scan 2,
+:func:`deid_lab.pdf.text_layer.scan_text_layer` (findings by label, lines
+flagged, lines GLiNER read in chunks) and scan 3,
+:func:`deid_lab.pdf.metadata.scan_metadata` (values read and values flagged,
+by field class, and findings by label); scan errors by scan and kind. The PyTorch thread count is recorded, because it moves
 GLiNER's scores near the 0.5 threshold, and so is a self-check: GLiNER is
 asked about one made-up sentence before the run (``ok``, ``off``, ``no
 entity`` or the error's type).
 
-``--out`` writes the rows as CSV -- ``text_layer.csv``: one row per finding
-with ``--detect``, else one per line, each with its document's file name --
+``--out`` writes the rows as CSV -- ``text_layer.csv`` (one row per finding
+with ``--detect``, else one per line) and, with ``--detect``,
+``metadata.csv``; every row with its document's file name --
 and the counts as ``pdf_text_scans_summary.json`` into ``<dir>``, which must
 be outside every git checkout. Those files hold PHI, which is why they exist
 only on request and only there.
@@ -40,12 +43,16 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
+from deid_lab.pdf.metadata import METADATA_COLUMNS, scan_metadata
 from deid_lab.pdf.render import PageError
 from deid_lab.pdf.text_layer import TEXT_LAYER_COLUMNS, read_text_lines, scan_text_layer
 from deid_lab.utils.output_guard import OutputInsideRepositoryError, refuse_if_in_git_repo
 
 SECTIONS = ("documents", "errors", "text_layer", "angles", "page_errors")
-DETECT_SECTIONS = ("text_layer_findings", "text_layer_labels", "scan_errors")
+DETECT_SECTIONS = ("text_layer_findings", "text_layer_labels", "metadata_findings",
+                   "metadata_labels", "scan_errors")
+#: The CSVs --out writes with --detect: file -> columns after "document".
+CSV_COLUMNS = {"text_layer": TEXT_LAYER_COLUMNS, "metadata": METADATA_COLUMNS}
 
 LINE_COLUMNS = ("document", "page_number", "line_number", "text", "x0", "y0", "x1",
                 "y1", "visible", "angle", "em_pt")
@@ -116,7 +123,7 @@ def _text_layer(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter]
 
 
 def _detect(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter],
-            rows: Optional[List[Dict[str, object]]], pages, detector, batch_size: int) -> None:
+            rows: Optional[Dict[str, list]], pages, detector, batch_size: int) -> None:
     result = scan_text_layer(handle, detector, pages=pages, batch_size=batch_size)
     found = counts["text_layer_findings"]
     found["findings"] += len(result.rows)
@@ -126,24 +133,44 @@ def _detect(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter],
     for row in result.rows:
         counts["text_layer_labels"][row["label"]] += 1
     for error in result.errors:
-        counts["scan_errors"][error.kind] += 1
+        counts["scan_errors"][f"text_layer:{error.kind}"] += 1
     if rows is not None:
-        rows.extend({"document": name, **row} for row in result.rows)
+        rows["text_layer"].extend({"document": name, **row} for row in result.rows)
+
+    meta = scan_metadata(handle, detector, batch_size=batch_size)
+    found = counts["metadata_findings"]
+    found["findings"] += len(meta.rows)
+    for key in ("values", "descriptive", "technical", "gliner_failed", "chunked"):
+        found[f"values_{key}" if key != "values" else "values"] += meta.read_counts[key]
+    flagged = {(r["place"], r["key"], r["page_number"], r["text"], r["field_class"])
+               for r in meta.rows}
+    for *_where, field_class in flagged:
+        found[f"values_flagged_{field_class}"] += 1
+    for row in meta.rows:
+        counts["metadata_labels"][row["label"]] += 1
+    for error in meta.errors:
+        counts["scan_errors"][f"metadata:{error.kind}"] += 1
+    if rows is not None:
+        rows["metadata"].extend({"document": name, **row} for row in meta.rows)
 
 
 def survey(folder: Path, *, pages=None, rows: Optional[Dict[str, list]] = None,
            detector=None, batch_size: int = 16) -> Dict[str, object]:
     """Read every PDF in *folder* and count what the scans found. No names kept.
 
-    With a *detector*, scan 2 runs too. *rows*, when given, is filled with
-    ``{"text_layer": [...]}`` for the CSV: findings with a detector, else lines.
+    With a *detector*, the scans run too. *rows*, when given, is filled with
+    one list per CSV (:data:`CSV_COLUMNS`): findings with a detector, else
+    ``text_layer`` holds the lines.
     """
     sections = SECTIONS + (DETECT_SECTIONS if detector is not None else ())
     counts: Dict[str, Counter] = {name: Counter() for name in sections}
     total_pages = 0
     started = time.perf_counter()
     self_check = gliner_self_check(detector) if detector is not None else None
-    text_rows = None if rows is None else rows.setdefault("text_layer", [])
+    if rows is not None:
+        for key in CSV_COLUMNS:
+            rows.setdefault(key, [])
+    text_rows = None if rows is None else rows["text_layer"]
     for path in _pdfs(folder):
         counts["documents"]["found"] += 1
         try:
@@ -158,7 +185,7 @@ def survey(folder: Path, *, pages=None, rows: Optional[Dict[str, list]] = None,
             wanted = None if pages is None else [p for p in pages if p <= handle.page_count]
             _text_layer(handle, path.name, counts, None if detector else text_rows, wanted)
             if detector is not None:
-                _detect(handle, path.name, counts, text_rows, wanted, detector, batch_size)
+                _detect(handle, path.name, counts, rows, wanted, detector, batch_size)
     summary: Dict[str, object] = {name: dict(counts[name]) for name in sections}
     summary["pages"] = total_pages
     summary["seconds"] = round(time.perf_counter() - started, 3)
@@ -233,8 +260,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(format_summary(summary))
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
-        columns = ("document",) + TEXT_LAYER_COLUMNS if detector is not None else LINE_COLUMNS
-        _write_csv(out / "text_layer.csv", columns, rows.get("text_layer", []))
+        if detector is None:
+            _write_csv(out / "text_layer.csv", LINE_COLUMNS, rows["text_layer"])
+        else:
+            for name, columns in CSV_COLUMNS.items():
+                _write_csv(out / f"{name}.csv", ("document",) + columns, rows[name])
         (out / "pdf_text_scans_summary.json").write_text(json.dumps(summary, indent=1),
                                                          encoding="utf-8")
     return 0

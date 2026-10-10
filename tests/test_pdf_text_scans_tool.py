@@ -152,6 +152,22 @@ class TestDetection:
         assert len(rows) == summary["text_layer_findings"]["findings"]
         assert {r["document"] for r in rows} == {"s4_text_layer.pdf", "s4_hidden_text.pdf",
                                                  "s10_rotate_crop_content.pdf"}
+        from deid_lab.pdf.metadata import METADATA_COLUMNS
+
+        with open(tmp_path / "review" / "metadata.csv", newline="", encoding="utf-8") as fh:
+            meta = list(csv.DictReader(fh))
+        assert tuple(meta[0]) == ("document",) + METADATA_COLUMNS
+        assert len(meta) == summary["metadata_findings"]["findings"]
+        s5 = next(d for d in manifest["documents"] if d["file"] == "s5_metadata.pdf")
+        mrn = next(p["text"] for p in s5["metadata_planted"] if p["kind"] == "mrn")
+        assert any(r["document"] == "s5_metadata.pdf" and r["matched"] == mrn for r in meta)
+
+    def test_metadata_is_counted_by_field_class(self, tool, synth, detector):
+        folder, _ = synth
+        found = tool.survey(folder, detector=detector)["metadata_findings"]
+        assert found["values"] == found["values_descriptive"] + found["values_technical"]
+        assert found["values_flagged_descriptive"] == 2          # S5's Title, Keywords
+        assert found["findings"] >= found["values_flagged_descriptive"]
 
 
 class TestTheOutputFolder:

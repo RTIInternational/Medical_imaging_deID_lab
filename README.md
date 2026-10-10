@@ -580,6 +580,7 @@ deid_lab/pdf/orient.py               which way up each page is, flagged when uns
 deid_lab/pdf/text_layer.py           the text layer as lines, with positions
 deid_lab/pdf/text_layer.py           the text layer as lines, with positions; scan 2
 deid_lab/pdf/scan.py                 what every scan returns: rows, errors, counts
+deid_lab/pdf/metadata.py             scan 3: information keys, XMP, outline, labels
 
 deid_lab/pipeline/batch.py           job orchestration
 deid_lab/pipeline/archive_handler.py       local archives
