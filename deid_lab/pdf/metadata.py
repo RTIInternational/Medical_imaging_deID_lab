@@ -48,13 +48,13 @@ import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import pypdfium2.raw as pdfium_c
 
 from .document import PdfDocumentHandle, PdfErrorKind
 from .scan import FINDING_COLUMNS, GLINER_FAILED, ScanError, ScanResult, finding_fields, \
-    gliner_failures
+    gliner_failures, object_text
 
 __all__ = ["METADATA_COLUMNS", "MetadataValue", "XMP_UNPARSEABLE", "read_metadata",
            "scan_metadata"]
@@ -130,27 +130,6 @@ def _field_class(key: str) -> str:
 
 
 # ────────────────────────────────────────────── the information dictionary ──
-def _strings(value, depth: int = 0) -> Iterator[str]:
-    """The text in a PDF object: itself if a string, its members if an array
-    or dictionary (to a depth of 8)."""
-    if depth > 8:
-        return
-    if hasattr(value, "get_object"):
-        value = value.get_object()
-    if isinstance(value, str):                     # TextStringObject, NameObject
-        yield str(value)
-    elif isinstance(value, bytes):                 # ByteStringObject
-        yield value.decode("latin-1")
-    elif isinstance(value, dict):
-        for member in value.values():
-            yield from _strings(member, depth + 1)
-    elif isinstance(value, (list, tuple)):
-        for member in value:
-            yield from _strings(member, depth + 1)
-    elif value is not None:
-        yield str(value)
-
-
 def _info_from_pypdf(reader) -> List[MetadataValue]:
     trailer = reader.trailer
     if "/Info" not in trailer:
@@ -158,7 +137,7 @@ def _info_from_pypdf(reader) -> List[MetadataValue]:
     info = trailer["/Info"].get_object()
     values = []
     for key in info:
-        text = "; ".join(s for s in _strings(info[key]) if s.strip())
+        text = object_text(info[key])
         if text.strip():
             values.append(MetadataValue("info", str(key), None, _field_class(str(key)), text))
     return values

@@ -162,6 +162,28 @@ class TestDetection:
         mrn = next(p["text"] for p in s5["metadata_planted"] if p["kind"] == "mrn")
         assert any(r["document"] == "s5_metadata.pdf" and r["matched"] == mrn for r in meta)
 
+    def test_annotations_are_counted_and_every_attachment_is_a_row(
+            self, tool, synth, tmp_path, capsys, detector, monkeypatch):
+        folder, manifest = synth
+        monkeypatch.setattr(tool, "_detector", lambda use_gliner: detector)
+        code, _out, _err = _run(tool, capsys, folder, "--detect", "--no-gliner",
+                                "--out", tmp_path / "review")
+        assert code == 0
+        summary = json.loads((tmp_path / "review" / "pdf_text_scans_summary.json").read_text(
+            encoding="utf-8"))
+        found = summary["annotation_findings"]
+        assert found["attachments"] == 1 and found["widgets"] == 2       # S6
+        assert found["attachment_name_rows"] >= 1
+        from deid_lab.pdf.annotations import ANNOTATION_COLUMNS
+
+        with open(tmp_path / "review" / "annotations.csv", newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        assert tuple(rows[0]) == ("document",) + ANNOTATION_COLUMNS
+        s6 = next(d for d in manifest["documents"] if d["file"] == "s6_annotations.pdf")
+        attachment = next(p["text"] for p in s6["annotations_planted"]
+                          if p["where"] == "attachment_name")
+        assert any(r["part"] == "attachment_name" and r["text"] == attachment for r in rows)
+
     def test_metadata_is_counted_by_field_class(self, tool, synth, detector):
         folder, _ = synth
         found = tool.survey(folder, detector=detector)["metadata_findings"]

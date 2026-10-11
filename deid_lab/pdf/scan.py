@@ -27,7 +27,7 @@ if TYPE_CHECKING:                     # the detector module loads OpenCV; a type
     from ..redaction.ocr_pii import PiiFindings
 
 __all__ = ["FINDING_COLUMNS", "GLINER_FAILED", "ScanError", "ScanResult", "finding_fields",
-           "gliner_failures"]
+           "gliner_failures", "object_text"]
 
 #: ScanError.kind when GLiNER failed and only the patterns were applied.
 GLINER_FAILED = "gliner_failed"
@@ -65,3 +65,29 @@ def finding_fields(text: str, findings: PiiFindings) -> List[Dict[str, object]]:
 def gliner_failures(findings: Iterable[PiiFindings]) -> Counter:
     """Exception type name -> how many of *findings* GLiNER failed on."""
     return Counter(f.gliner_error for f in findings if f.gliner_error)
+
+
+def _object_strings(value, depth: int = 0) -> Iterable[str]:
+    if depth > 8:
+        return
+    if hasattr(value, "get_object"):
+        value = value.get_object()
+    if isinstance(value, str):                     # TextStringObject, NameObject
+        yield str(value)
+    elif isinstance(value, bytes):                 # ByteStringObject
+        yield value.decode("latin-1")
+    elif isinstance(value, dict):
+        for member in value.values():
+            yield from _object_strings(member, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for member in value:
+            yield from _object_strings(member, depth + 1)
+    elif value is not None:
+        yield str(value)
+
+
+def object_text(value) -> str:
+    """The text in a pypdf object: itself if a string or name, its members'
+    joined by ``"; "`` if an array or dictionary (to a depth of 8), a number
+    as written."""
+    return "; ".join(s for s in _object_strings(value) if s.strip())

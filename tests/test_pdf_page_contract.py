@@ -45,7 +45,8 @@ def _document() -> bytes:
     c.save()
     writer = PdfWriter(clone_from=PdfReader(io.BytesIO(buf.getvalue())))
     for n in range(1, PAGES + 1):
-        writer.add_annotation(n - 1, Text(rect=(400, 700, 420, 720), text=f"Note on page {n}"))
+        writer.add_annotation(n - 1, Text(rect=(400, 700, 420, 720),
+                                          text=f"Note on page {n} MRN 2261885{n}"))
     out = io.BytesIO()
     writer.write(out)
     return out.getvalue()
@@ -61,11 +62,20 @@ def _text_layer_scan(handle, pages):
     return [row["page_number"] for row in result.rows]
 
 
+def _annotation_scan(handle, pages):
+    from deid_lab.pdf.annotations import scan_annotations
+
+    result = scan_annotations(handle, DETECTOR, pages=pages)
+    assert result.errors == ()
+    return [row["page_number"] for row in result.rows]
+
+
 #: name -> function(handle, pages) returning the page number of every result,
 #: in order. A scan's results must name only listed pages.
 SCANS = {
     "read_text_lines": _text_layer,
     "scan_text_layer": _text_layer_scan,
+    "scan_annotations": _annotation_scan,
 }
 
 

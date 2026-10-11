@@ -14,16 +14,20 @@ and never a value read from a document: both are PHI.
 :class:`~deid_lab.redaction.ocr_pii.PIIDetector` (GLiNER and the built-in
 patterns; ``--no-gliner`` for the patterns alone): scan 2,
 :func:`deid_lab.pdf.text_layer.scan_text_layer` (findings by label, lines
-flagged, lines GLiNER read in chunks) and scan 3,
+flagged, lines GLiNER read in chunks), scan 3,
 :func:`deid_lab.pdf.metadata.scan_metadata` (values read and values flagged,
-by field class, and findings by label); scan errors by scan and kind. The PyTorch thread count is recorded, because it moves
+by field class, and findings by label) and scan 4,
+:func:`deid_lab.pdf.annotations.scan_annotations` (annotations, widgets,
+orphan widgets, attachments, values flagged, findings by label and by
+part); scan errors by scan and kind. The PyTorch thread count is recorded, because it moves
 GLiNER's scores near the 0.5 threshold, and so is a self-check: GLiNER is
 asked about one made-up sentence before the run (``ok``, ``off``, ``no
 entity`` or the error's type).
 
 ``--out`` writes the rows as CSV -- ``text_layer.csv`` (one row per finding
 with ``--detect``, else one per line) and, with ``--detect``,
-``metadata.csv``; every row with its document's file name --
+``metadata.csv`` and ``annotations.csv``; every row with its document's file
+name --
 and the counts as ``pdf_text_scans_summary.json`` into ``<dir>``, which must
 be outside every git checkout. Those files hold PHI, which is why they exist
 only on request and only there.
@@ -42,6 +46,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from deid_lab.pdf.annotations import ANNOTATION_COLUMNS, scan_annotations
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
 from deid_lab.pdf.metadata import METADATA_COLUMNS, scan_metadata
 from deid_lab.pdf.render import PageError
@@ -50,9 +55,11 @@ from deid_lab.utils.output_guard import OutputInsideRepositoryError, refuse_if_i
 
 SECTIONS = ("documents", "errors", "text_layer", "angles", "page_errors")
 DETECT_SECTIONS = ("text_layer_findings", "text_layer_labels", "metadata_findings",
-                   "metadata_labels", "scan_errors")
+                   "metadata_labels", "annotation_findings", "annotation_labels",
+                   "annotation_parts", "scan_errors")
 #: The CSVs --out writes with --detect: file -> columns after "document".
-CSV_COLUMNS = {"text_layer": TEXT_LAYER_COLUMNS, "metadata": METADATA_COLUMNS}
+CSV_COLUMNS = {"text_layer": TEXT_LAYER_COLUMNS, "metadata": METADATA_COLUMNS,
+               "annotations": ANNOTATION_COLUMNS}
 
 LINE_COLUMNS = ("document", "page_number", "line_number", "text", "x0", "y0", "x1",
                 "y1", "visible", "angle", "em_pt")
@@ -152,6 +159,24 @@ def _detect(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter],
         counts["scan_errors"][f"metadata:{error.kind}"] += 1
     if rows is not None:
         rows["metadata"].extend({"document": name, **row} for row in meta.rows)
+
+    annots = scan_annotations(handle, detector, pages=pages, batch_size=batch_size)
+    found = counts["annotation_findings"]
+    for key in ("annotations", "popups", "widgets", "orphan_widgets", "attachments", "values",
+                "xfa_form", "gliner_failed", "chunked"):
+        found[key] += annots.read_counts[key]
+    findings = [r for r in annots.rows if r["label"] is not None]
+    found["findings"] += len(findings)
+    found["values_flagged"] += len({(r["page_number"], r["annot_index"], r["part"], r["text"])
+                                    for r in findings})
+    found["attachment_name_rows"] += sum(r["part"] == "attachment_name" for r in annots.rows)
+    for row in findings:
+        counts["annotation_labels"][row["label"]] += 1
+        counts["annotation_parts"][f"{row['part']}:{row['variant']}"] += 1
+    for error in annots.errors:
+        counts["scan_errors"][f"annotations:{error.kind}"] += 1
+    if rows is not None:
+        rows["annotations"].extend({"document": name, **row} for row in annots.rows)
 
 
 def survey(folder: Path, *, pages=None, rows: Optional[Dict[str, list]] = None,
