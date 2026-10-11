@@ -146,6 +146,24 @@ class TestCounts:
         assert summary["documents"]["failed"] >= 2           # not a PDF, password, truncated
         assert sum(summary["errors"].values()) == summary["documents"]["failed"]
 
+    def test_early_exits_are_counted(self, tool, synth, monkeypatch):
+        """Wide regions read confidently: every page stops at 0 degrees."""
+        class Confident(FakeEngine):
+            def detect_text_regions(self, image):
+                return [(0.0, 20.0 * i, 100.0, 20.0 * i + 10.0) for i in range(5)]
+
+            def recognize_crops(self, crops):
+                return [("ABCDEFGHIJ", 0.95)] * len(crops)
+
+        monkeypatch.setattr(tool, "OcrEngineCache", lambda **kw: OcrEngineCache(
+            factory=lambda **k: Confident(itertools.cycle([0])), **kw))
+        folder, manifest = synth
+        summary = tool.survey(folder, pages="all", engines=tool.OcrEngineCache())
+        pages = _expected_pages(manifest, first_only=False)
+        assert summary["pages"] == {"oriented": pages, "early_exit": pages}
+        assert summary["rotations"] == {"0": pages} and summary["flagged"] == {}
+        assert summary["candidates"] == {"one": pages}          # stopped after the first
+
     def test_an_ocr_failure_is_one_page_not_the_run(self, tool, synth, factory):
         """Seen on the corpus: oneDNN "could not create a primitive" under
         memory pressure. The page is counted and the run carries on."""

@@ -10,7 +10,8 @@ every page -- and decides each page's orientation with
 :class:`deid_lab.pdf.ocr_engines.OcrEngineCache`. Prints **counts only**:
 documents opened and failed (by kind); pages oriented and page errors (by
 kind; ``ocr_failed`` when the engine raised, and the run goes on); pages by
-rotation, by state, by flag reason, by candidates scored (a pair or all four)
+rotation, by state, by flag reason, by candidates scored (one after an early
+exit, a pair, or all four)
 and by number of text regions (0, 1-2, 3+); early exits; the engines built
 (how many, their limits, seconds spent building them); and the orientation
 seconds per page, mean and max. Never a file name, and never detected text --
@@ -69,7 +70,7 @@ def _count(counts: Dict[str, Counter], result) -> None:
     if result.flagged:
         counts["flagged"][result.reason] += 1
     scored = len(result.candidates_scored)
-    counts["candidates"]["none" if not scored else "pair" if scored == 2 else "four"] += 1
+    counts["candidates"][{0: "none", 1: "one", 2: "pair", 4: "four"}[scored]] += 1
     counts["text_regions"][_bucket(result.text_regions)] += 1
     if result.early_exit:
         counts["pages"]["early_exit"] += 1

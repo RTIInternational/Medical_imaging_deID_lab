@@ -415,3 +415,91 @@ class TestUprightPixels:
     def test_other_angles_are_refused(self, bad):
         with pytest.raises(ValueError):
             upright_pixels(np.zeros((2, 2)), bad)
+
+
+# ─────────────────────────────────────────────────────────── early exit ──
+#: Two notched lines and one plain bar: two "up" readings and one "junk".
+TWO_AND_ONE = [(60, 60, 300, 24, True), (60, 140, 300, 24, True), (60, 220, 300, 24, False)]
+
+
+class TestEarlyExit:
+    """3-4: stop after the first candidate when it reads confidently.
+
+    Measured in planning: an exit at character-weighted confidence >= 0.9
+    over >= 20 characters took 81 of 96 text pages early, none wrongly, and
+    cut orientation from 4.04 to 3.30 s/page. Only in two-candidate mode: a
+    weak shape always scores all four.
+    """
+
+    def test_a_confident_first_candidate_stops_there(self):
+        result, engine = run(draw(LINES), 0, up=("UPRIGHTTEXT1", 0.95))
+        assert len(engine.batches) == 1
+        assert result.early_exit is True
+        assert result.rotation == 0 and result.candidates_scored == (0,)
+        assert result.orientation_scores == {0: pytest.approx(8 * 12 * 0.95)}
+        assert result.margin is None
+        assert not result.flagged and result.reason == ""
+        assert result.scan_rotations == (0,)
+        assert result.first_candidate_confidence == pytest.approx(0.95)
+
+    def test_sideways_pages_exit_on_ninety(self):
+        result, engine = run(draw(LINES), 90, up=("UPRIGHTTEXT1", 0.95))
+        assert len(engine.batches) == 1
+        assert result.early_exit and result.rotation == 90
+        assert result.candidates_scored == (90,)
+
+    def test_exactly_the_threshold_exits(self):
+        result, engine = run(draw(LINES[:3]), 0, up=("ABCDEFGHIJ", 0.9))
+        assert result.first_candidate_confidence == 0.9 == orient.EARLY_EXIT_CONFIDENCE
+        assert result.early_exit and len(engine.batches) == 1
+
+    def test_just_below_the_threshold_scores_both(self):
+        result, engine = run(draw(LINES), 0, up=("UPRIGHTTEXT1", 0.89))
+        assert len(engine.batches) == 2
+        assert result.early_exit is False
+        assert result.candidates_scored == (0, 180)
+        assert result.margin == pytest.approx(margin_of(result))
+
+    def test_nineteen_characters_are_not_enough(self):
+        result, engine = run(draw(TWO_AND_ONE), 0, up=("ABCDEFGHI", 0.95), junk=("x", 0.95))
+        assert result.first_candidate_confidence == pytest.approx(0.95)
+        assert len(engine.batches) == 2 and result.early_exit is False
+
+    def test_twenty_are(self):
+        result, engine = run(draw(TWO_AND_ONE), 0, up=("ABCDEFGHI", 0.95), junk=("xy", 0.95))
+        assert orient.EARLY_EXIT_MIN_CHARS == 20
+        assert len(engine.batches) == 1 and result.early_exit is True
+
+    def test_the_confidence_is_weighted_by_characters(self):
+        """24 characters at 0.95 and one at 0.2: weighted 0.92, plain mean 0.70."""
+        result, engine = run(draw(TWO_AND_ONE), 0, up=("ABCDEFGHIJKL", 0.95), junk=("x", 0.2))
+        assert result.first_candidate_confidence == pytest.approx((24 * 0.95 + 0.2) / 25)
+        assert result.early_exit and len(engine.batches) == 1
+
+    def test_an_upside_down_page_reads_badly_first_and_scores_both(self):
+        result, engine = run(draw(LINES), 180, up=("UPRIGHTTEXT1", 0.95))
+        assert len(engine.batches) == 2
+        assert result.early_exit is False and result.rotation == 180
+
+    @pytest.mark.parametrize("rotation", ALL)
+    def test_never_with_a_weak_shape(self, rotation):
+        result, engine = run(draw(WEAK), rotation, up=("UPRIGHTTEXT1", 0.99),
+                             junk=("JUNKJUNK", 0.99))
+        assert len(engine.batches) == 4
+        assert result.early_exit is False and result.reason == "weak_shape"
+        assert result.candidates_scored == ALL
+
+    def test_never_without_an_elongated_region(self):
+        result, engine = run(draw(SQUARES), 0, junk=("JUNKJUNKJUNK", 0.99))
+        assert result.vertical_fraction is None
+        assert len(engine.batches) == 4 and result.early_exit is False
+
+    def test_as_row_after_an_exit(self):
+        result, _engine = run(draw(LINES), 0, up=("UPRIGHTTEXT1", 0.95))
+        row = result.as_row()
+        assert row["early_exit"] is True and row["margin"] == ""
+        assert row["candidates_scored"] == "0" and row["orientation_scores"] == "0:91.2"
+        assert row["scan_rotations"] == "0" and row["first_candidate_confidence"] == 0.95
+
+    def test_the_constants(self):
+        assert (orient.EARLY_EXIT_CONFIDENCE, orient.EARLY_EXIT_MIN_CHARS) == (0.9, 20)

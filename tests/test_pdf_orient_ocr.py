@@ -100,6 +100,9 @@ class TestSynthetic:
                 assert result.scan_rotations == (0,)
             else:
                 _check_text_page(result, page["displayed_rotation"])
+                if page["displayed_rotation"] in (180, 270):
+                    # 3-4: the first candidate (0 or 90) reads upside down.
+                    assert not result.early_exit, result.as_row()
 
     def test_s3_and_s10(self, full_synth, engines):
         folder, manifest = full_synth
@@ -170,6 +173,7 @@ class TestCorpus:
         result = _orient(pdf_corpus.corpus_file("08_cms1500.pdf"), 4, engines)
         assert result.state == "text"
         assert result.flagged, result.as_row()
+        assert not result.early_exit
         assert 0 in result.scan_rotations
 
     @pytest.mark.parametrize("name, number", TOO_LITTLE)

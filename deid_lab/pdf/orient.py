@@ -31,6 +31,12 @@ The method (Phase 0 M2, re-measured in Phase 3 planning on 100 pages: 95 of
    PaddleOCR's full path (that turn made a sideways page score like an
    upright one in Phase 0). A candidate scores the sum of confidence x
    alphanumeric characters over its readings.
+   **Early exit:** with two candidates, if the first one's readings have a
+   character-weighted confidence of at least :data:`EARLY_EXIT_CONFIDENCE`
+   over at least :data:`EARLY_EXIT_MIN_CHARS` characters, it is taken
+   without scoring the second (``early_exit``; ``margin`` None; not
+   flagged; the scan reads that one rotation). Never with a weak shape.
+   Planning measured 81 exits on 96 text pages, none wrong.
 5. **Decide.** The best score wins; ties go to the lower angle. ``margin``
    is ``(best - second) / best``. A margin below :data:`FLAG_MARGIN` is
    flagged ``low_margin`` and the scan reads the best two; a weak shape is
@@ -75,6 +81,11 @@ FLAG_MARGIN = 0.6
 SHAPE_BAND = (0.35, 0.65)
 #: A region counts as tall (or wide) when one side is this many times the other.
 ELONGATION = 1.3
+#: Stop after the first candidate when its readings' character-weighted
+#: confidence is at least this, over at least EARLY_EXIT_MIN_CHARS characters
+#: -- in two-candidate mode only.
+EARLY_EXIT_CONFIDENCE = 0.9
+EARLY_EXIT_MIN_CHARS = 20
 #: An engine's limit is never below the thumbnail's side + 32, so the
 #: thumbnail is never shrunk before detection.
 MIN_ENGINE_LIMIT = THUMB_SIDE + DET_LIMIT_MARGIN
@@ -246,6 +257,13 @@ def orient_page(page: PageImage, engines: OcrEngineCache) -> PageOrientation:
         scores[candidate], chars = _score(readings)
         if index == 0 and chars:
             first_confidence = scores[candidate] / chars
+            if (len(candidates) == 2 and chars >= EARLY_EXIT_MIN_CHARS
+                    and first_confidence >= EARLY_EXIT_CONFIDENCE):
+                return result(state=TEXT, rotation=candidate, early_exit=True,
+                              boxes_recognised=len(crops), candidates_scored=(candidate,),
+                              orientation_scores=dict(scores),
+                              first_candidate_confidence=first_confidence,
+                              scan_rotations=(candidate,))
 
     ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
     (best, best_score), (second, second_score) = ranked[0], ranked[1]
