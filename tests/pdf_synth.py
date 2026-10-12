@@ -527,6 +527,62 @@ def _rotated_cropped_doc(seed: int, prof: Dict) -> Tuple[bytes, List[Dict]]:
     return _pypdf_bytes(writer), [entry]
 
 
+def _hidden_layer_doc(seed: int) -> Tuple[bytes, List[Dict]]:
+    """S11: a vector page with one line of text in an optional-content layer
+    that is OFF by default (``/OCProperties /D /OFF``), beside ordinary text.
+
+    Phase 4a-5 asked whether pdfium's text page reads text in a hidden layer
+    -- a viewer does not show it, but it is in the file. The manifest records
+    both lines; ``layer`` is ``"text_layer"`` for the visible one and
+    ``"hidden_layer"`` for the other.
+    """
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import (ArrayObject, DictionaryObject, NameObject, StreamObject,
+                               TextStringObject)
+
+    page_seed = "S11-1"
+    spec = form_page_spec(seed, page_seed)
+    buf = io.BytesIO()
+    c = _canvas(buf)
+    planted: List[Dict] = []
+    _draw_planted(c, 72, 700, "Patient Name: ", spec["name"], "name", 11, planted,
+                  layer="text_layer")
+    c.showPage()
+    c.save()
+
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(buf.getvalue())))
+    page = writer.pages[0]
+    ocg = writer._add_object(DictionaryObject({
+        NameObject("/Type"): NameObject("/OCG"),
+        NameObject("/Name"): TextStringObject("Reviewer notes"),
+    }))
+    resources = page["/Resources"].get_object()
+    font = next(iter(resources["/Font"].get_object()))           # reportlab's Helvetica
+    resources[NameObject("/Properties")] = DictionaryObject({NameObject("/oc1"): ocg})
+    hidden_label, hidden_value = "Emergency contact: ", spec["contact"]
+    content = (f"/OC /oc1 BDC BT {font} 11 Tf 72 640 Td ({hidden_label}{hidden_value}) Tj ET EMC"
+               ).encode("latin-1")
+    stream = StreamObject()
+    stream.set_data(content)
+    existing = page.raw_get("/Contents")           # a reference: streams must stay indirect
+    parts = existing.get_object() if isinstance(existing.get_object(), list) else [existing]
+    page[NameObject("/Contents")] = ArrayObject(list(parts) + [writer._add_object(stream)])
+    writer._root_object[NameObject("/OCProperties")] = DictionaryObject({
+        NameObject("/OCGs"): ArrayObject([ocg]),
+        NameObject("/D"): DictionaryObject({
+            NameObject("/Order"): ArrayObject([ocg]),
+            NameObject("/OFF"): ArrayObject([ocg]),
+        }),
+    })
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    vx = 72 + stringWidth(hidden_label, FONT, 11)
+    planted.append({"text": hidden_value, "kind": "name", "bbox_pt": _box(vx, 640, hidden_value, 11),
+                    "font_pt": 11, "layer": "hidden_layer"})
+    entry = _page_entry(1, "vector", seed, page_seed, planted)
+    return _pypdf_bytes(writer), [entry]
+
+
 def _encrypted(pdf_bytes: bytes, user: str, owner: str) -> bytes:
     from pypdf import PdfReader, PdfWriter
 
@@ -537,7 +593,7 @@ def _encrypted(pdf_bytes: bytes, user: str, owner: str) -> bytes:
 
 # ──────────────────────────────────────────────────────────────── corpus ──
 def build_corpus(out_dir, *, seed: int = 0, profile: str = "small") -> Dict:
-    """Write every set S1-S10 into ``out_dir`` plus ``manifest.json``; return it."""
+    """Write every set S1-S11 into ``out_dir`` plus ``manifest.json``; return it."""
     prof = PROFILES[profile]
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -622,6 +678,11 @@ def build_corpus(out_dir, *, seed: int = 0, profile: str = "small") -> Dict:
     s10, s10_pages = _rotated_cropped_doc(seed, prof)
     write("s10_rotate_crop_content.pdf", s10)
     docs.append(_doc_entry("s10_rotate_crop_content.pdf", "S10", s10_pages))
+
+    # S11 -- a line of text in an optional-content layer that is off.
+    s11, s11_pages = _hidden_layer_doc(seed)
+    write("s11_hidden_layer.pdf", s11)
+    docs.append(_doc_entry("s11_hidden_layer.pdf", "S11", s11_pages))
 
     manifest = {"generator": "tests/pdf_synth.py", "seed": seed, "profile": profile,
                 "page_size_pt": [PAGE_W, PAGE_H], "documents": docs}

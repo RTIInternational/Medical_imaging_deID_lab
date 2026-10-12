@@ -139,9 +139,10 @@ def s3_objects(corpus: Path) -> dict:
 # ─────────────────────────────────────────────────────────── shapes ──
 def expected_identities(top: str, sep: str) -> list:
     j = lambda name: top + sep + name if top else name  # noqa: E731
-    # s10_ sorts before s1_baseline ("0" < "_"). S10 arrived with 2b-3.
+    # s10_ and s11_ sort before s1_baseline ("0", "1" < "_"). S10 arrived
+    # with 2b-3, S11 with 4a-5.
     return [
-        j("s10_rotate_crop_content.pdf"),
+        j("s10_rotate_crop_content.pdf"), j("s11_hidden_layer.pdf"),
         j("s1_baseline.pdf"), j("s2_mixed_rotation.pdf"), j("s3_rotate_flag.pdf"),
         j("s4_hidden_text.pdf"), j("s4_text_layer.pdf"), j("s5_metadata.pdf"),
         j("s5_metadata_clean.pdf"), j("s6_annotations.pdf"), j("s7_small_print.pdf"),
@@ -330,7 +331,7 @@ class TestS3:
         client = FakeS3(s3_objects(corpus))
         found = discover_pdfs(PREFIX, bucket="b", s3_client=client)
         res = drain(iter_documents(found, work=work, s3_client=client))
-        assert len(res) == 22
+        assert len(res) == 23                      # 22 before S11 (4a-5)
         assert any(key == "p/s8_nested.zip" and rng is None for key, rng in client.calls)
 
     def test_s3_without_a_client_is_an_error(self, corpus, work):

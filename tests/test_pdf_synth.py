@@ -65,7 +65,7 @@ class TestTheManifestDescribesTheFiles:
     def test_every_set_is_present(self, corpus):
         _, manifest = corpus
         sets = {d["set"] for d in manifest["documents"]}
-        assert sets == {"S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10"}
+        assert sets == {"S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11"}
 
     def test_every_listed_file_exists(self, corpus):
         out, manifest = corpus

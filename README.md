@@ -582,6 +582,7 @@ deid_lab/pdf/text_layer.py           the text layer as lines, with positions; sc
 deid_lab/pdf/scan.py                 what every scan returns: rows, errors, counts
 deid_lab/pdf/metadata.py             scan 3: information keys, XMP, outline, labels
 deid_lab/pdf/annotations.py          scan 4: comments, form fields, attachment names
+deid_lab/pdf/coverage.py             the places no scan reads yet, counted
 
 deid_lab/pipeline/batch.py           job orchestration
 deid_lab/pipeline/archive_handler.py       local archives

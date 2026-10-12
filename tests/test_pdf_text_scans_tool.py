@@ -67,8 +67,8 @@ class TestTextLayerCounts:
         assert code == 0
         summary = tool.survey(folder)
         assert summary["documents"]["opened"] == summary["documents"]["found"] - 3
-        # S4 x2 and S10 carry text layers; nothing else does.
-        assert summary["text_layer"]["pages_with_text"] == 3
+        # S4 x2, S10 and S11 (vector) carry text; nothing else does.
+        assert summary["text_layer"]["pages_with_text"] == 4
         assert summary["text_layer"]["lines"] >= 45
         assert summary["text_layer"]["visible_inside"] == summary["text_layer"]["lines"]
         assert summary["text_layer"]["pages_read"] == summary["pages"]
@@ -77,6 +77,14 @@ class TestTextLayerCounts:
         assert summary["angles"]["180"] >= 15                 # S10, upside down
         assert summary["page_errors"] == {}
         assert "lines" in out
+
+    def test_the_places_no_scan_reads_are_counted(self, tool, synth):
+        folder, _ = synth
+        summary = tool.survey(folder)
+        # S6's attachment; S11's hidden layer.
+        assert summary["not_scanned"] == {"attachment_contents": 1, "hidden_layers": 1}
+        assert summary["not_scanned_documents"] == {"attachment_contents": 1,
+                                                    "hidden_layers": 1}
 
     def test_it_prints_no_name_and_no_value(self, tool, synth, capsys):
         folder, manifest = synth

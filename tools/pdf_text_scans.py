@@ -7,8 +7,10 @@ Opens every ``*.pdf`` directly inside ``<folder>`` (not its subfolders) with
 :class:`deid_lab.pdf.document.PdfDocumentHandle` and reads each page's text
 layer with :func:`deid_lab.pdf.text_layer.read_text_lines`. Prints **counts
 only** -- documents, pages read, pages with text, lines, characters, lines by
-visibility and by angle, page errors by kind, seconds -- never a file name
-and never a value read from a document: both are PHI.
+visibility and by angle, page errors by kind, the places no scan reads yet
+(:func:`deid_lab.pdf.coverage.not_scanned`: totals, and how many documents
+have each), seconds -- never a file name and never a value read from a
+document: both are PHI.
 
 ``--detect`` also runs the scans with a
 :class:`~deid_lab.redaction.ocr_pii.PIIDetector` (GLiNER and the built-in
@@ -47,13 +49,15 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from deid_lab.pdf.annotations import ANNOTATION_COLUMNS, scan_annotations
+from deid_lab.pdf.coverage import not_scanned
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
 from deid_lab.pdf.metadata import METADATA_COLUMNS, scan_metadata
 from deid_lab.pdf.render import PageError
 from deid_lab.pdf.text_layer import TEXT_LAYER_COLUMNS, read_text_lines, scan_text_layer
 from deid_lab.utils.output_guard import OutputInsideRepositoryError, refuse_if_in_git_repo
 
-SECTIONS = ("documents", "errors", "text_layer", "angles", "page_errors")
+SECTIONS = ("documents", "errors", "text_layer", "angles", "page_errors", "not_scanned",
+            "not_scanned_documents")
 DETECT_SECTIONS = ("text_layer_findings", "text_layer_labels", "metadata_findings",
                    "metadata_labels", "annotation_findings", "annotation_labels",
                    "annotation_parts", "scan_errors")
@@ -209,6 +213,9 @@ def survey(folder: Path, *, pages=None, rows: Optional[Dict[str, list]] = None,
             total_pages += handle.page_count
             wanted = None if pages is None else [p for p in pages if p <= handle.page_count]
             _text_layer(handle, path.name, counts, None if detector else text_rows, wanted)
+            for place in not_scanned(handle):
+                counts["not_scanned"][place.place] += place.count
+                counts["not_scanned_documents"][place.place] += 1
             if detector is not None:
                 _detect(handle, path.name, counts, rows, wanted, detector, batch_size)
     summary: Dict[str, object] = {name: dict(counts[name]) for name in sections}
