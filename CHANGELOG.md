@@ -95,6 +95,44 @@ released yet.
     pdfium (`geometry.py`); and a facts record per document (`facts.py`);
   - `tools/pdf_inventory.py` and `tools/pdf_facts.py`, which print counts
     only.
+- **PDF review pipeline: orientation, and three of the four scans.** Still not
+  runnable end to end (the page-image scan and the runner come next):
+  - `pdf/pages.py`: `check_page_numbers`, one check for a page list, used by
+    every per-page step. `iter_page_images(pages=)` used to take `[1, 1]`
+    (page 1 twice), `[1.7]`, `[True]` and `"12"`; they are now refused. This
+    is the hook for a per-document page limit, planned for the runner;
+  - page orientation (`pdf/orient.py`, `pdf/ocr_engines.py`): which way up
+    each page is, from text detection on a 1024 px thumbnail and recognition
+    of the 8 largest boxes at the candidate rotations. An unclear page is
+    flagged and scanned at two or four rotations, never guessed. 73 of 74
+    text pages of the public corpus are right; the one miss is flagged.
+    About 1.9 s a page. `OCREngine` gains `detect_text_regions` and
+    `recognize_crops` (recognition without PaddleOCR's turn of tall crops);
+    OCR engines are shared between pages of similar size. Boxes on the
+    turned page map back to PDF points (`PageGeometry.upright`,
+    `box_to_points`);
+  - `PIIDetector.find_pii` / `find_pii_many`: every GLiNER entity and every
+    pattern match, with offsets, where `detect_pii` returns one label. Text
+    longer than GLiNER's 384-word limit — which it drops silently — is read
+    in overlapping chunks. A GLiNER failure keeps the pattern matches and is
+    recorded. `detect_pii` is unchanged (795 DICOM corpus strings, 0 label
+    differences);
+  - scan 2, the text layer (`pdf/text_layer.py`): lines rebuilt from
+    pdfium's characters, split at gaps wider than 2 em so columns stay
+    apart, each finding with its own box. Text in a hidden layer is read;
+  - scan 3, metadata (`pdf/metadata.py`): every information key, XMP at
+    document and page level, bookmarks and page labels, each marked
+    descriptive or technical;
+  - scan 4, annotations (`pdf/annotations.py`): comments, authors, form-field
+    names, values, defaults, tooltips and options, links, and every
+    attachment name, listed whether or not anything is flagged. Form fields
+    with no form dictionary are read too;
+  - `pdf/coverage.py`: the places no scan reads yet (attachment contents,
+    earlier revisions, XFA data, JavaScript, the structure tree, hidden
+    layers), counted per document;
+  - `tools/pdf_orient.py` and `tools/pdf_text_scans.py`, counts only.
+- Tests that load real PaddleOCR or GLiNER are marked `models` and run only
+  with `DEID_MODEL_TESTS=1`.
 
 ### Fixed
 
