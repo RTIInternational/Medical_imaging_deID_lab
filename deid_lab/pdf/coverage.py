@@ -26,11 +26,17 @@ place                       what is counted
 ``structure_tree_text``     ``/Alt``, ``/ActualText`` and ``/E`` in the
                             structure tree
 ``piece_info``              ``/PieceInfo`` on the catalogue or a page
-``hidden_layers``           optional-content groups off by default. S11
+``hidden_layers``           optional-content groups -- and membership
+                            dictionaries -- that hide content by default,
+                            each object once: by the rules of
+                            :mod:`~deid_lab.pdf.optional_content` (4b-H;
+                            before, only ``/D /OFF`` was read, so
+                            ``/BaseState /OFF`` documents were missed). S11
                             settled (2026-10-08) that pdfium's text page
                             *does* include text drawn in them -- scan 2 reads
-                            it -- but nothing in them is rendered, so the
-                            image scan cannot see an image or scan there
+                            it, and marks its lines ``hidden_layer`` -- but
+                            nothing in them is rendered, so the image scan
+                            cannot see an image or scan there
 ==========================  ===================================================
 
 pdfium gives the attachment count, the trailer ends, the XFA packets and the
@@ -50,6 +56,7 @@ from typing import Iterable, Tuple
 import pypdfium2.raw as pdfium_c
 
 from .document import PdfDocumentHandle
+from .optional_content import OptionalContent
 
 __all__ = ["NotScanned", "PLACES", "linearized", "not_scanned"]
 
@@ -201,11 +208,7 @@ def _from_pypdf(reader) -> Counter:
     structure = _resolved(root.get("/StructTreeRoot"))
     if hasattr(structure, "get"):
         counts["structure_tree_text"] += _struct_text(structure)
-    layers = _resolved(root.get("/OCProperties"))
-    if hasattr(layers, "get"):
-        default = _resolved(layers.get("/D"))
-        if hasattr(default, "get"):
-            counts["hidden_layers"] += len(_resolved(default.get("/OFF")) or [])
+    counts["hidden_layers"] += OptionalContent(reader).hidden_count()
     return counts
 
 

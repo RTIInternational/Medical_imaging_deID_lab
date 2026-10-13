@@ -64,8 +64,8 @@ def _user_box(item):
 class TestRows:
     def test_the_columns(self):
         assert TEXT_LAYER_COLUMNS == (
-            "page_number", "line_number", "text", "x0", "y0", "x1", "y1", "visible", "angle",
-            "em_pt", "label", "source", "start", "end", "matched", "score", "mx0", "my0",
+            "page_number", "line_number", "text", "x0", "y0", "x1", "y1", "visible",
+            "hidden_layer", "angle", "em_pt", "label", "source", "start", "end", "matched", "score", "mx0", "my0",
             "mx1", "my1", "chunked")
 
     def test_every_planted_item_is_found_on_s4_hidden(self, synth):
@@ -133,6 +133,7 @@ class TestRows:
             assert row["page_number"] == 1 and row["line_number"] >= 1
             assert row["x0"] < row["x1"] and row["y0"] < row["y1"]
             assert row["visible"] == "inside" and row["angle"] == 0.0 and row["em_pt"] > 5
+            assert row["hidden_layer"] is False
             assert row["chunked"] is False
             assert row["text"][row["start"]:row["end"]] == row["matched"]
 
@@ -142,6 +143,8 @@ class TestRows:
         assert result.rows == () and result.errors == ()
         assert result.read_counts["pages_read"] == 6
         assert result.read_counts["lines"] == 0
+        assert result.read_counts["hidden_layer_lines"] == 0
+        assert result.read_counts["hidden_layer_unknown_lines"] == 0
 
 
 class TestOneModelCallPerDocument:

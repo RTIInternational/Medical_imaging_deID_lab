@@ -21,7 +21,9 @@ How a line is built (:func:`build_lines`)
    :data:`ANGLE_TOLERANCE_DEG`) whose baselines are within
    :data:`ROW_TOLERANCE_EM` x em of a row's join it. Rotated and skewed text
    is therefore handled the same as level text; S10's content is upside down
-   and reads right to left in user space.
+   and reads right to left in user space. Text in a hidden layer, shown text
+   and text that cannot be told apart never share a row (4b-H), so a line is
+   wholly one of them.
 3. **Within a row, characters are sorted along the direction**, not by
    pdfium's index: a content stream may draw a line's second half first.
 4. **Spaces.** A real space is kept (runs of spaces become one). Where two
@@ -50,6 +52,12 @@ level, 90 reading up the page, 180 upside down), its em, and whether it lies
 **inside**, **partly** inside or **outside** the page's visible box. Text
 outside the visible area (corpus 09 has 160 characters there) is read and
 marked, never dropped: it is still in the file.
+
+``hidden_layer`` (4b-H): True when the line is inside an optional-content
+layer pdfium does not draw -- a viewer and the image scan see none of it --
+False when not, None when it cannot be told from the file. The rules, and
+why "unknown" exists, are in :mod:`deid_lab.pdf.optional_content`. Only
+layers: text drawn invisibly (render mode 3, an OCR layer) is not marked.
 
 Reading (:func:`read_text_lines`)
 ---------------------------------
@@ -80,6 +88,7 @@ from typing import Iterator, List, Optional, Sequence, Tuple, Union
 import pypdfium2.raw as pdfium_c
 
 from .document import PdfDocumentHandle, PdfErrorKind
+from .optional_content import OptionalContent, PageLayers
 from .pages import check_page_numbers
 from .render import PageError
 from .scan import FINDING_COLUMNS, GLINER_FAILED, ScanError, ScanResult, finding_fields, \
@@ -127,6 +136,9 @@ class TextChar:
     both in user space. ``angle`` is in degrees counter-clockwise, ``em`` in
     points (the loose box across the text direction). ``index`` is pdfium's
     character index: content order, used only to order lines.
+    ``hidden_layer``: True inside an optional-content layer pdfium does not
+    draw, False not, None when that cannot be told
+    (:mod:`deid_lab.pdf.optional_content`).
     """
 
     text: str
@@ -137,6 +149,7 @@ class TextChar:
     em: float
     generated: bool = False
     index: int = 0
+    hidden_layer: Optional[bool] = False
 
 
 @dataclass(frozen=True)
@@ -151,6 +164,7 @@ class TextLine:
     visible: Optional[str]
     angle: float
     em: float
+    hidden_layer: Optional[bool] = False
 
 
 @dataclass(frozen=True)
@@ -206,23 +220,25 @@ class _Placed:
 
 
 def _rows(chars: Sequence[TextChar]) -> List[List[_Placed]]:
-    rows: List[Tuple[float, float, float, List[_Placed]]] = []   # angle, v, em, members
+    # angle, v, em, hidden_layer, members. Hidden, shown and unknown text
+    # never share a row, so a line is all one or all the other (4b-H).
+    rows: List[Tuple[float, float, float, Optional[bool], List[_Placed]]] = []
     for char in chars:
         if char.generated or not char.text:
             continue
         placed = _Placed(char)
         best, best_dv = None, None
-        for i, (angle, v, em, _members) in enumerate(rows):
-            if not _same_angle(angle, char.angle):
+        for i, (angle, v, em, hidden, _members) in enumerate(rows):
+            if hidden is not char.hidden_layer or not _same_angle(angle, char.angle):
                 continue
             dv = abs(v - placed.v)
             if dv <= ROW_TOLERANCE_EM * max(em, placed.em) and (best_dv is None or dv < best_dv):
                 best, best_dv = i, dv
         if best is None:
-            rows.append((char.angle, placed.v, placed.em, [placed]))
+            rows.append((char.angle, placed.v, placed.em, char.hidden_layer, [placed]))
         else:
-            rows[best][3].append(placed)
-    return [members for _a, _v, _em, members in rows]
+            rows[best][4].append(placed)
+    return [members for _a, _v, _em, _hidden, members in rows]
 
 
 def _segments(row: List[_Placed], column_gap_em: float):
@@ -282,12 +298,13 @@ def build_lines(chars: Sequence[TextChar], *, column_gap_em: float, page_number:
                    max(b[2] for b in inked), max(b[3] for b in inked))
             angle = round(segment[0].char.angle % 360.0, 2) % 360.0
             drafts.append((first, "".join(text), box, tuple(boxes), angle,
-                           float(statistics.median(ems))))
+                           float(statistics.median(ems)), segment[0].char.hidden_layer))
     drafts.sort(key=lambda d: d[0])
     return [TextLine(page_number=page_number, line_number=number, text=text, box=box,
                      char_boxes=boxes, visible=_visibility(box, visible_box), angle=angle,
-                     em=round(em, 3))
-            for number, (_first, text, box, boxes, angle, em) in enumerate(drafts, start=1)]
+                     em=round(em, 3), hidden_layer=hidden)
+            for number, (_first, text, box, boxes, angle, em, hidden)
+            in enumerate(drafts, start=1)]
 
 
 # ─────────────────────────────────────────────────────────── reading ──
@@ -303,7 +320,7 @@ def _char_text(textpage, index: int, count: int) -> Tuple[str, int]:
     return (chr(code) if code else ""), 1
 
 
-def _read_chars(textpage) -> List[TextChar]:
+def _read_chars(textpage, layers: Optional[PageLayers] = None) -> List[TextChar]:
     count = pdfium_c.FPDFText_CountChars(textpage)
     x, y = ctypes.c_double(), ctypes.c_double()
     rect = pdfium_c.FS_RECTF()
@@ -324,12 +341,15 @@ def _read_chars(textpage) -> List[TextChar]:
                    max(rect.left, rect.right), max(rect.bottom, rect.top))
             across = abs(math.sin(math.radians(angle))) >= 0.5
             em = (box[2] - box[0]) if across else (box[3] - box[1])
-            chars.append(TextChar(text, x.value, y.value, box, angle, em, False, index))
+            hidden = False if layers is None else layers.hidden(
+                pdfium_c.FPDFText_GetTextObject(textpage, index))
+            chars.append(TextChar(text, x.value, y.value, box, angle, em, False, index, hidden))
         index += consumed
     return chars
 
 
-def _read_page(pdf, number: int, column_gap_em: float) -> Union[PageText, PageError]:
+def _read_page(pdf, number: int, column_gap_em: float,
+               layers: Optional[OptionalContent] = None) -> Union[PageText, PageError]:
     try:
         page = pdf.get_page(number - 1)
     except Exception as exc:  # noqa: BLE001 -- recorded; the next page is tried
@@ -343,7 +363,7 @@ def _read_page(pdf, number: int, column_gap_em: float) -> Union[PageText, PageEr
             return PageError(number, PdfErrorKind.PAGE_LOAD_FAILED,
                              f"pdfium could not load the page's text ({type(exc).__name__})")
         try:
-            chars = _read_chars(textpage)
+            chars = _read_chars(textpage, None if layers is None else layers.page(page, number))
         finally:
             textpage.close()
         lines = build_lines(chars, column_gap_em=column_gap_em, page_number=number,
@@ -368,8 +388,9 @@ def read_text_lines(handle: PdfDocumentHandle, *, pages: Optional[Sequence[int]]
     numbers_ = check_page_numbers(pages, handle.page_count)
 
     def generate() -> Iterator[Union[PageText, PageError]]:
+        layers = OptionalContent.read(handle)
         for number in numbers_:
-            yield _read_page(handle.pdfium, number, gap)
+            yield _read_page(handle.pdfium, number, gap, layers)
 
     return generate()
 
@@ -377,8 +398,9 @@ def read_text_lines(handle: PdfDocumentHandle, *, pages: Optional[Sequence[int]]
 # ──────────────────────────────────────────────────────────── scanning ──
 #: One row per finding: the line, then the finding, then the matched text's
 #: own box (user space) and whether GLiNER read the line in chunks.
+#: ``hidden_layer`` is True/False, or None (a blank cell) when unknown.
 TEXT_LAYER_COLUMNS = ("page_number", "line_number", "text", "x0", "y0", "x1", "y1",
-                      "visible", "angle", "em_pt") + FINDING_COLUMNS + (
+                      "visible", "hidden_layer", "angle", "em_pt") + FINDING_COLUMNS + (
                       "mx0", "my0", "mx1", "my1", "chunked")
 
 
@@ -412,7 +434,9 @@ def scan_text_layer(handle: PdfDocumentHandle, detector, *,
     failed on any line is a :data:`~deid_lab.pdf.scan.GLINER_FAILED` error
     naming the exception type and the count. ``read_counts``: pages_read,
     pages_with_text, page_errors, lines, chars, gliner_ran (lines),
-    gliner_failed (lines), chunked (lines).
+    gliner_failed (lines), chunked (lines), hidden_layer_lines (lines in a
+    hidden layer) and hidden_layer_unknown_lines (lines it cannot be told
+    for).
     """
     results = list(read_text_lines(handle, pages=pages, column_gap_em=column_gap_em))
     lines = [line for r in results if isinstance(r, PageText) for line in r.lines]
@@ -436,11 +460,14 @@ def scan_text_layer(handle: PdfDocumentHandle, detector, *,
             counts["lines"] += 1
             counts["gliner_ran"] += found.gliner_ran
             counts["chunked"] += found.chunks > 1
+            counts["hidden_layer_lines"] += line.hidden_layer is True
+            counts["hidden_layer_unknown_lines"] += line.hidden_layer is None
             x0, y0, x1, y1 = line.box
             base = {"page_number": line.page_number, "line_number": line.line_number,
                     "text": line.text, "x0": round(x0, 2), "y0": round(y0, 2),
                     "x1": round(x1, 2), "y1": round(y1, 2), "visible": line.visible,
-                    "angle": line.angle, "em_pt": line.em}
+                    "hidden_layer": line.hidden_layer, "angle": line.angle,
+                    "em_pt": line.em}
             for fields in finding_fields(line.text, found):
                 box = span_box(line, fields["start"], fields["end"]) or (None,) * 4
                 rows.append({**base, **fields,
@@ -455,6 +482,6 @@ def scan_text_layer(handle: PdfDocumentHandle, detector, *,
                 f"GLiNER failed on {sum(failed.values())} of {len(result.lines)} line(s) "
                 f"({', '.join(sorted(failed))}); the regex patterns alone were applied"))
     for key in ("pages_read", "pages_with_text", "page_errors", "lines", "chars", "gliner_ran",
-                "gliner_failed", "chunked"):
+                "gliner_failed", "chunked", "hidden_layer_lines", "hidden_layer_unknown_lines"):
         counts.setdefault(key, 0)
     return ScanResult(rows=tuple(rows), errors=tuple(errors), read_counts=dict(counts))

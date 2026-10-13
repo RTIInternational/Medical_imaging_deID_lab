@@ -17,6 +17,7 @@ counts, per document, the places still unread after 4a:
 ``piece_info``              /PieceInfo: an application's private data
 ``hidden_layers``           optional-content groups that are off: nothing in
                             them is drawn, so the image scan cannot see it
+                            (4b-H: by the rules ``optional_content`` uses)
 ==========================  ===================================================
 
 Only places with a count above zero are listed.
@@ -184,6 +185,22 @@ class TestEachPlace:
 
     def test_hidden_layers(self, synth):
         assert _places((synth[0] / "s11_hidden_layer.pdf").read_bytes()) == {"hidden_layers": 1}
+
+    @pytest.mark.parametrize("case,count", [
+        ("off_list", 1), ("on_and_off_lists", 1), ("same_name", 1), ("nested", 2),
+        ("base_state_off", 1),            # /BaseState /OFF: no /OFF list at all (4b-H)
+        ("ocmd_all_off", 1),              # an OCMD hides content while its group is on
+        ("usage_without_properties", 1),  # a group's own /ViewState, no /OCProperties
+        ("form_oc", 1),                   # a form XObject's own /OC
+        ("view_usage", 1), ("pdfium_rules", 4), ("ocmd_any_on", 1), ("ocmd_all_on", 2),
+        ("no_layers", 0), ("no_properties", 0), ("configs_without_intent", 0)])
+    def test_hidden_layers_follow_the_rules_the_text_layer_uses(self, case, count):
+        """4b-H: counted by the same rules that mark text-layer lines -- the
+        old count read ``/D /OFF`` alone and missed ``/BaseState /OFF``."""
+        import pdf_oc_cases
+
+        places = _places(pdf_oc_cases.build(case)[0])
+        assert places.get("hidden_layers", 0) == count
 
     def test_xfa(self, synth):
         from pypdf.generic import NameObject, StreamObject

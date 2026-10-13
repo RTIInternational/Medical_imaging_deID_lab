@@ -77,6 +77,10 @@ class TestTextLayerCounts:
         assert summary["angles"]["180"] >= 15                 # S10, upside down
         assert summary["page_errors"] == {}
         assert "lines" in out
+        # S11's one line in a layer that is off; nothing undecided.
+        assert summary["text_layer"]["hidden_layer_lines"] == 1
+        assert summary["text_layer"]["hidden_layer_unknown_lines"] == 0
+        assert "hidden_layer_lines" in out and "hidden_layer_unknown_lines" in out
 
     def test_the_places_no_scan_reads_are_counted(self, tool, synth):
         folder, _ = synth
@@ -115,6 +119,19 @@ class TestDetection:
         assert summary["text_layer_labels"]["MRN"] >= 6
         assert summary["scan_errors"] == {}
         assert summary["torch_threads"] is None             # GLiNER was not used
+
+    def test_a_flagged_line_in_a_hidden_layer_is_counted(self, tool, synth):
+        from deid_lab.redaction.ocr_pii import PIIDetector
+        from test_find_pii import StubGliner
+
+        folder, manifest = synth
+        s11 = next(d for d in manifest["documents"] if d["file"] == "s11_hidden_layer.pdf")
+        layer = next(p["text"] for p in s11["pages"][0]["planted"] if p["layer"] == "hidden_layer")
+        d = PIIDetector(use_gliner=False)
+        d.model, d.use_gliner = StubGliner(names=[layer]), True
+        found = tool.survey(folder, detector=d)["text_layer_findings"]
+        assert found["lines_flagged_hidden_layer"] == 1
+        assert found["hidden_layer_lines"] == 1 and found["hidden_layer_unknown_lines"] == 0
 
     def test_the_gliner_self_check(self, tool, detector):
         from deid_lab.redaction.ocr_pii import PIIDetector
@@ -219,10 +236,28 @@ class TestTheOutputFolder:
         with open(out_dir / "text_layer.csv", newline="", encoding="utf-8") as fh:
             rows = list(csv.DictReader(fh))
         assert len(rows) == summary["text_layer"]["lines"]
-        assert {"document", "page_number", "line_number", "text", "x0", "y0", "x1", "y1",
-                "visible", "angle", "em_pt"} <= set(rows[0])
+        assert list(rows[0]) == ["document", "page_number", "line_number", "text", "x0", "y0",
+                                 "x1", "y1", "visible", "hidden_layer", "angle", "em_pt"]
         hidden = next(d for d in manifest["documents"] if d["file"] == "s4_hidden_text.pdf")
         contact = next(p for p in hidden["pages"][0]["planted"] if p.get("text_layer_only"))
         assert any(contact["text"] in r["text"] for r in rows)
         # The rows hold PHI; the terminal still does not.
         assert contact["text"] not in out
+        s11 = next(d for d in manifest["documents"] if d["file"] == "s11_hidden_layer.pdf")
+        layer = next(p["text"] for p in s11["pages"][0]["planted"] if p["layer"] == "hidden_layer")
+        assert [r["hidden_layer"] for r in rows if layer in r["text"]] == ["True"]
+        assert {r["hidden_layer"] for r in rows if layer not in r["text"]} == {"False"}
+
+    def test_an_unknown_line_is_blank_in_the_csv(self, tool, tmp_path, capsys):
+        import pdf_oc_cases
+
+        folder = tmp_path / "in"
+        folder.mkdir()
+        (folder / "case.pdf").write_bytes(pdf_oc_cases.build("same_name")[0])
+        code, out, _err = _run(tool, capsys, folder, "--out", tmp_path / "review")
+        assert code == 0
+        with open(tmp_path / "review" / "text_layer.csv", newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        assert sorted(r["hidden_layer"] for r in rows) == ["", "", "False"]
+        summary = tool.survey(folder)
+        assert summary["text_layer"]["hidden_layer_unknown_lines"] == 2

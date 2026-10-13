@@ -7,7 +7,9 @@ Opens every ``*.pdf`` directly inside ``<folder>`` (not its subfolders) with
 :class:`deid_lab.pdf.document.PdfDocumentHandle` and reads each page's text
 layer with :func:`deid_lab.pdf.text_layer.read_text_lines`. Prints **counts
 only** -- documents, pages read, pages with text, lines, characters, lines by
-visibility and by angle, page errors by kind, the places no scan reads yet
+visibility and by angle, lines in a hidden optional-content layer and lines
+that cannot be told (``hidden_layer_lines``, ``hidden_layer_unknown_lines``;
+4b-H), page errors by kind, the places no scan reads yet
 (:func:`deid_lab.pdf.coverage.not_scanned`: totals, and how many documents
 have each), seconds -- never a file name and never a value read from a
 document: both are PHI.
@@ -16,7 +18,7 @@ document: both are PHI.
 :class:`~deid_lab.redaction.ocr_pii.PIIDetector` (GLiNER and the built-in
 patterns; ``--no-gliner`` for the patterns alone): scan 2,
 :func:`deid_lab.pdf.text_layer.scan_text_layer` (findings by label, lines
-flagged, lines GLiNER read in chunks), scan 3,
+flagged, flagged lines in a hidden layer, lines GLiNER read in chunks), scan 3,
 :func:`deid_lab.pdf.metadata.scan_metadata` (values read and values flagged,
 by field class, and findings by label) and scan 4,
 :func:`deid_lab.pdf.annotations.scan_annotations` (annotations, widgets,
@@ -66,7 +68,7 @@ CSV_COLUMNS = {"text_layer": TEXT_LAYER_COLUMNS, "metadata": METADATA_COLUMNS,
                "annotations": ANNOTATION_COLUMNS}
 
 LINE_COLUMNS = ("document", "page_number", "line_number", "text", "x0", "y0", "x1",
-                "y1", "visible", "angle", "em_pt")
+                "y1", "visible", "hidden_layer", "angle", "em_pt")
 
 
 def _pdfs(folder: Path) -> List[Path]:
@@ -111,11 +113,13 @@ def _torch_threads(detector) -> Optional[int]:
 
 def _text_layer(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter],
                 rows: Optional[List[Dict[str, object]]], pages) -> None:
+    tally = counts["text_layer"]
+    for key in ("hidden_layer_lines", "hidden_layer_unknown_lines"):
+        tally.setdefault(key, 0)                  # printed even when zero
     for result in read_text_lines(handle, pages=pages):
         if isinstance(result, PageError):
             counts["page_errors"][result.kind.value] += 1
             continue
-        tally = counts["text_layer"]
         tally["pages_read"] += 1
         tally["chars"] += result.chars
         if result.lines:
@@ -123,6 +127,8 @@ def _text_layer(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter]
         for line in result.lines:
             tally["lines"] += 1
             tally[f"visible_{line.visible}"] += 1
+            tally["hidden_layer_lines"] += line.hidden_layer is True
+            tally["hidden_layer_unknown_lines"] += line.hidden_layer is None
             counts["angles"][_angle_key(line.angle)] += 1
             if rows is not None:
                 x0, y0, x1, y1 = line.box
@@ -130,6 +136,7 @@ def _text_layer(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter]
                              "line_number": line.line_number, "text": line.text,
                              "x0": round(x0, 2), "y0": round(y0, 2), "x1": round(x1, 2),
                              "y1": round(y1, 2), "visible": line.visible,
+                             "hidden_layer": line.hidden_layer,
                              "angle": line.angle, "em_pt": line.em})
 
 
@@ -141,6 +148,10 @@ def _detect(handle: PdfDocumentHandle, name: str, counts: Dict[str, Counter],
     found["lines_flagged"] += len({(r["page_number"], r["line_number"]) for r in result.rows})
     for key in ("gliner_ran", "gliner_failed", "chunked"):
         found[f"lines_{key}"] += result.read_counts[key]
+    for key in ("hidden_layer_lines", "hidden_layer_unknown_lines"):
+        found[key] += result.read_counts[key]
+    found["lines_flagged_hidden_layer"] += len({(r["page_number"], r["line_number"])
+                                                for r in result.rows if r["hidden_layer"]})
     for row in result.rows:
         counts["text_layer_labels"][row["label"]] += 1
     for error in result.errors:
