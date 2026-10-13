@@ -768,12 +768,18 @@ class PiiFindings:
     answered for the whole text; ``gliner_error`` names the exception type
     when it failed (the pattern spans are still there); ``chunks`` is how
     many pieces GLiNER was given (0 when it was not asked).
+
+    ``torch_threads`` (4b-1, for the audit) is the thread count set
+    immediately before the GLiNER call that answered for this text; None
+    when the detector sets none (``PIIDetector(torch_threads=None)``, the
+    default), torch is not installed, or GLiNER did not answer.
     """
 
     spans: Tuple[PiiSpan, ...]
     gliner_ran: bool
     gliner_error: Optional[str]
     chunks: int
+    torch_threads: Optional[int] = None
 
 
 class MalformedPrediction(ValueError):
@@ -831,6 +837,77 @@ def _checked_predictions(predictions, piece: str) -> List[PiiSpan]:
     return spans
 
 
+# ── torch's thread count, and which texts GLiNER reads (PDF pipeline, 4b-1) ──
+# Imported here, not at the top, for the same reason as the block above:
+# OCREngine is edited in this file in parallel.
+from typing import Callable  # noqa: E402
+
+
+def _thread_count(n) -> int:
+    """*n* as a positive ``int``, or ``ValueError``. ``True`` is not a count."""
+    if isinstance(n, bool):
+        raise ValueError(f"a thread count must be a positive whole number, not {n!r}")
+    try:
+        count = operator.index(n)
+    except TypeError:
+        raise ValueError(
+            f"a thread count must be a positive whole number, not {n!r}") from None
+    if count < 1:
+        raise ValueError(f"a thread count must be a positive whole number, not {n!r}")
+    return count
+
+
+def set_torch_threads(n: int) -> Optional[int]:
+    """``torch.set_num_threads(n)``; the count before, or None without torch.
+
+    ⚠️ Not once per process. Building a PaddleOCR engine sets
+    ``OMP_NUM_THREADS=1``, and every engine build, detection, recognition and
+    OCR call leaves torch at **one** thread -- each time. GLiNER one string at
+    a time measured 0.30 s before PaddleOCR, 1.63 s after it and 0.43 s with 6
+    threads set again (Plan Rev. 12). A count set once is undone by the next
+    page's OCR, so :class:`PIIDetector` (``torch_threads=``) sets it
+    immediately before every GLiNER batch.
+
+    *n* must be a positive whole number (``ValueError`` otherwise, checked
+    before torch is touched).
+    """
+    count = _thread_count(n)
+    try:
+        import torch
+    except ImportError:
+        return None
+    previous = torch.get_num_threads()
+    torch.set_num_threads(count)
+    return previous
+
+
+def _needs_gliner(text: str) -> bool:
+    """Is *text* worth GLiNER's time? At least two letters, or at least four digits.
+
+    The PDF image scan's ``gliner_for`` rule (PDF pipeline, 4b): a box with
+    fewer than two letters -- ``12``, ``3.5``, ``#3`` -- gets the regex
+    patterns only. The four-digit exception is the correction to Phase 0's
+    letters-only rule, which skipped ``4/5/66`` and ``555-O155`` and so
+    changed two decisions; with it the planner measured 0 changed decisions
+    on a 56-string numeric table and 867 corpus strings.
+
+    ⚠️ Not zero everywhere: real GLiNER calls the bare decimals ``5.08`` and
+    ``2.13`` (and ``1.04``, ``3.14``, ``5/08``) "date" just over its
+    threshold, and this rule skips them (measured in 4b-1; see
+    ``tests/test_pii_threads.py``).
+
+    Letters and digits are Unicode's (``str.isalpha`` / ``str.isdecimal``), so
+    a name in any script reaches the model. They are counted apart: ``a12``
+    is one letter and two digits, and is not enough.
+
+    Private until its caller exists: nothing in the package passes it yet
+    (the text layer keeps reading every line), and ``test_dead_exports``
+    fails a public name nothing calls. The wave-2 image scan makes it public
+    with that caller.
+    """
+    return sum(map(str.isalpha, text)) >= 2 or sum(map(str.isdecimal, text)) >= 4
+
+
 class PIIDetector:
     """GLiNER-based PII detection (fallback to regex when unavailable)."""
 
@@ -874,6 +951,7 @@ class PIIDetector:
         custom_patterns: Optional[Dict[str, str]] = None,
         use_gliner: bool = True,
         use_builtin_patterns: bool = True,
+        torch_threads: Optional[int] = None,
     ):
         """Initialize the PII detector.
 
@@ -902,10 +980,18 @@ class PIIDetector:
                 digit number, which is broad on burned-in overlays -- narrow
                 either by supplying a pattern under the same name, or set
                 this False to start from nothing.
+            torch_threads: Set torch to this many threads immediately before
+                every GLiNER batch in :meth:`find_pii_many` / :meth:`find_pii`
+                -- see :func:`set_torch_threads` for why once is not enough
+                after PaddleOCR. None (the default) never touches torch's
+                count. :meth:`detect_pii` never sets it either way: the DICOM
+                pipeline's thread count is a separate decision (2026-10-13).
         """
         self.use_gliner = False
         self.model = None
         self.use_builtin_patterns = bool(use_builtin_patterns)
+        self.torch_threads: Optional[int] = (
+            None if torch_threads is None else _thread_count(torch_threads))
 
         # One dictionary. Supplied patterns go in first, then the examples
         # fill whatever names are left.
@@ -1177,16 +1263,30 @@ class PIIDetector:
         """
         return self.find_pii_many([text])[0]
 
-    def find_pii_many(self, texts: Sequence[str], *, batch_size: int = 16) -> List[PiiFindings]:
+    def find_pii_many(self, texts: Sequence[str], *, batch_size: int = 16,
+                      gliner_for: Optional[Callable[[str], bool]] = None) -> List[PiiFindings]:
         """:meth:`find_pii` for each of *texts*, in order, with GLiNER batched.
 
         Identical strings are checked once. Every GLiNER piece of every text
         goes to ``model.inference`` together, *batch_size* at a time. If that
         call fails, each text is tried again alone, so one text that breaks
         the model does not cost the others GLiNER.
+
+        *gliner_for* (4b-1), when given, is asked once per distinct non-blank
+        text whether GLiNER should read it -- the PDF image scan passes
+        :func:`_needs_gliner`. A text it rejects never reaches the model: its
+        findings are the pattern spans, with ``chunks=0``,
+        ``gliner_ran=False`` and no ``gliner_error`` (not asked is not
+        failed). None, the default, sends every text.
+
+        With ``torch_threads`` set on the detector, torch's thread count is
+        set immediately before every ``model.inference`` call -- the
+        one-at-a-time retry included -- and recorded on the findings.
         """
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError(f"batch_size must be a whole number of at least 1, not {batch_size!r}")
+        if gliner_for is not None and not callable(gliner_for):
+            raise TypeError(f"gliner_for must be callable, not {type(gliner_for).__name__}")
         texts = list(texts)
         for text in texts:
             if not isinstance(text, str):
@@ -1194,31 +1294,43 @@ class PIIDetector:
         unique = [t for t in dict.fromkeys(texts) if t.strip()]
         if not unique:
             return [NO_FINDINGS for _ in texts]
+        # Per distinct text, after the dedupe: a repeat is the same key, so
+        # it gets the same answer and cannot reach the model on its own.
+        asked = unique if gliner_for is None else [t for t in unique if gliner_for(t)]
 
-        gliner: Dict[str, Tuple[List[PiiSpan], Optional[str], int]] = {}
-        if self.use_gliner and self.model:
-            gliner = self._gliner_spans(unique, batch_size)
+        gliner: Dict[str, Tuple[List[PiiSpan], Optional[str], int, Optional[int]]] = {}
+        if asked and self.use_gliner and self.model:
+            gliner = self._gliner_spans(asked, batch_size)
 
         found: Dict[str, PiiFindings] = {}
         for text in unique:
-            spans, error, chunks = gliner.get(text, ([], None, 0))
+            spans, error, chunks, threads = gliner.get(text, ([], None, 0, None))
             found[text] = PiiFindings(
                 spans=tuple(spans) + tuple(self._pattern_spans(text)),
                 gliner_ran=chunks > 0 and error is None,
                 gliner_error=error,
                 chunks=chunks,
+                torch_threads=threads,
             )
         return [found.get(text, NO_FINDINGS) for text in texts]
 
+    def _set_threads(self) -> Optional[int]:
+        """The count set for the GLiNER call about to be made, or None."""
+        if self.torch_threads is None:
+            return None
+        if set_torch_threads(self.torch_threads) is None:
+            return None                             # torch is not installed
+        return self.torch_threads
+
     def _gliner_spans(self, texts: List[str], batch_size: int):
-        """``{text: (spans, error type name or None, chunks)}``."""
+        """``{text: (spans, error type name or None, chunks, torch threads)}``."""
         pieces = {text: _gliner_chunks(self.model, text) for text in texts}
         try:
             return self._gliner_answer(pieces, batch_size)
         except Exception as first:  # noqa: BLE001 -- retried one text at a time
             if len(texts) == 1:
                 failures = {texts[0]: type(first).__name__}
-                out = {texts[0]: ([], type(first).__name__, len(pieces[texts[0]]))}
+                out = {texts[0]: ([], type(first).__name__, len(pieces[texts[0]]), None)}
             else:
                 out, failures = {}, {}
                 for text in texts:
@@ -1226,7 +1338,7 @@ class PIIDetector:
                         out.update(self._gliner_answer({text: pieces[text]}, batch_size))
                     except Exception as exc:  # noqa: BLE001 -- recorded per text
                         failures[text] = type(exc).__name__
-                        out[text] = ([], type(exc).__name__, len(pieces[text]))
+                        out[text] = ([], type(exc).__name__, len(pieces[text]), None)
             if failures:
                 logger.error(
                     "GLiNER failed on %d of %d text(s) (%s); their findings are the "
@@ -1237,6 +1349,9 @@ class PIIDetector:
 
     def _gliner_answer(self, pieces: Dict[str, List[Tuple[int, str]]], batch_size: int):
         flat = [piece for chunks in pieces.values() for _offset, piece in chunks]
+        # Immediately before the call, every call: PaddleOCR resets torch to
+        # one thread each time it runs (see set_torch_threads).
+        threads = self._set_threads()
         answers = self.model.inference(flat, list(GLINER_LABELS), threshold=GLINER_THRESHOLD,
                                        batch_size=batch_size)
         if not isinstance(answers, list) or len(answers) != len(flat):
@@ -1253,7 +1368,7 @@ class PIIDetector:
                         seen.add(key)
                         spans.append(moved)
                 at += 1
-            out[text] = (spans, None, len(chunks))
+            out[text] = (spans, None, len(chunks), threads)
         return out
 
 
