@@ -2,6 +2,10 @@
 
 A comprehensive toolkit for de-identifying DICOM and NIfTI medical imaging files following customizable recipe-based rules, inspired by research from Prof. James Zou (Stanford).
 
+**Author:** Zixin Nie, RTI International
+
+This project is associated with the [NHLBI BioData Catalyst® (BDC)](https://biodatacatalyst.nhlbi.nih.gov/) ecosystem, developed by the National Heart, Lung, and Blood Institute (NHLBI). See [Acknowledgements](#acknowledgements).
+
 ## Features
 
 - **Multi-Format Support**: DICOM and NIfTI/BIDS file de-identification
@@ -824,11 +828,22 @@ If you use DEID Lab for research, please cite:
 ```bibtex
 @software{deidlab2026,
   title={DEID Lab: Medical Imaging De-identification Virtual Lab},
-  author={Research Triangle Institute},
+  author={Nie, Zixin},
+  organization={RTI International},
   year={2026},
-  url={https://github.com/RTI/deid_lab}
+  url={https://github.com/RTIInternational/Medical_imaging_deID_lab}
 }
 ```
+
+## Acknowledgements
+
+The authors wish to acknowledge the contributions of the consortium working on the development of the NHLBI BioData Catalyst® (BDC) ecosystem.
+
+Research conducted using BDC should cite:
+
+> National Heart, Lung, and Blood Institute, National Institutes of Health, U.S. Department of Health and Human Services (2020). The NHLBI BioData Catalyst. Zenodo. https://doi.org/10.5281/zenodo.3822858
+
+The acknowledgement and citation above are BDC's own wording, from its documentation: [Citation and Acknowledgement](https://bdcatalyst.gitbook.io/biodata-catalyst-documentation/community/citation-and-acknowledgement).
 
 ## License
 
