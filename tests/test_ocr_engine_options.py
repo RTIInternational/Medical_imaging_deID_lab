@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import sys
 import types
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
@@ -37,12 +38,22 @@ import pytest
 from deid_lab.redaction import ocr_pii
 from deid_lab.redaction.ocr_pii import OCREngine, TextBox
 
-#: What ``OCREngine()`` passed PaddleOCR before this phase, byte for byte.
-DEFAULT_KWARGS = {"use_angle_cls": True, "lang": "en", "use_gpu": False}
+#: What ``OCREngine()`` passes PaddleOCR, byte for byte.
+#:
+#: ⚠️ ``show_log`` joined in PDF pipeline 4b-S, **on purpose**, so DICOM's
+#: engine is no longer built exactly as in Phase 1a: PaddleOCR's default logs
+#: every setting at each build -- model folders under the user's home folder
+#: among them, i.e. the Windows user name -- and a line per OCR call. The
+#: DICOM corpus check in the 4b-S commit shows the OCR results did not move.
+DEFAULT_KWARGS = {"use_angle_cls": True, "lang": "en", "use_gpu": False,
+                  "show_log": False}
+
+#: The CPU-only retry: the same, without ``use_gpu``.
+NO_GPU_KWARGS = {"use_angle_cls": True, "lang": "en", "show_log": False}
 
 #: The keys this package may legitimately pass. Anything else is a typo.
 KNOWN_KEYS = {"use_angle_cls", "lang", "use_gpu", "det_limit_side_len",
-              "drop_score"}
+              "drop_score", "show_log"}
 
 PTS = [[10.0, 20.0], [60.0, 20.0], [60.0, 40.0], [10.0, 40.0]]
 PTS2 = [[10.0, 50.0], [50.0, 50.0], [50.0, 62.0], [10.0, 62.0]]
@@ -194,14 +205,13 @@ class TestMainEngineGetsTheExtras:
         paddle.reject_use_gpu = True
         OCREngine(det_limit_side_len=2200, drop_score=0.0)
         assert paddle.kwargs == [
-            {"use_angle_cls": True, "lang": "en",
-             "det_limit_side_len": 2200, "drop_score": 0.0}
+            {**NO_GPU_KWARGS, "det_limit_side_len": 2200, "drop_score": 0.0}
         ]
 
     def test_default_fallback_is_unchanged(self, paddle):
         paddle.reject_use_gpu = True
         OCREngine()
-        assert paddle.kwargs == [{"use_angle_cls": True, "lang": "en"}]
+        assert paddle.kwargs == [NO_GPU_KWARGS]
 
 
 class TestEnhancedEnginesGetTheExtras:
@@ -242,7 +252,7 @@ class TestEnhancedEnginesGetTheExtras:
         engine = OCREngine(enhanced_small_text=True, enhanced_config=ENHANCED,
                            det_limit_side_len=4000, drop_score=0.3)
         engine.extract_text_boxes(IMAGE)
-        no_gpu = {"use_angle_cls": True, "lang": "en"}
+        no_gpu = NO_GPU_KWARGS
         assert paddle.kwargs == [
             {**no_gpu, "det_limit_side_len": 4000, "drop_score": 0.3},
             {**no_gpu, "det_limit_side_len": COMPUTED_SIDE_LEN,
@@ -442,9 +452,192 @@ class TestDicomBuildsTheDefaultEngine:
         processor = dicom_mod.DICOMProcessor(Recipe(), enable_ocr=True)
 
         assert isinstance(processor.ocr_engine, OCREngine)
+        # Exactly the defaults -- which include show_log=False since 4b-S.
         assert paddle.kwargs == [DEFAULT_KWARGS]
         assert processor.ocr_engine.strict is False
         assert processor.ocr_engine._paddle_extra == {}
+
+
+# ───────────────────────────────────────────────────────────────────────────
+#: paddle's import-time warning, verbatim (paddle/utils/cpp_extension/
+#: extension_utils.py). Python prints it with its source file's path -- the
+#: venv's, under the user's home folder.
+CCACHE_MESSAGE = (
+    "No ccache found. Please be aware that recompiling all source files may be "
+    "required. You can download and install ccache from: "
+    "https://github.com/ccache/ccache/blob/master/doc/INSTALL.md"
+)
+CCACHE_MODULE = "paddle.utils.cpp_extension.extension_utils"
+
+
+def _warn_as_paddle(message, category=UserWarning, module=CCACHE_MODULE):
+    warnings.warn_explicit(message, category, "extension_utils.py", 715,
+                           module=module)
+
+
+class TestShowLog:
+    """PDF pipeline 4b-S: no PaddleOCR this class builds logs its settings.
+
+    PaddleOCR's default ``show_log=True`` prints every setting at each build
+    -- four lines of them carry model folders under the user's home folder,
+    so the Windows user name -- and a line per OCR call. ``show_log`` is a
+    real PaddleOCR 2.10 setting (see ``TestRealPaddle``); a misspelling is
+    silently accepted and changes nothing, which is why the expected dicts
+    here are exact and the fake refuses unknown keys.
+    """
+
+    def test_the_main_engine_is_quiet(self, paddle):
+        OCREngine(det_limit_side_len=2200, drop_score=0.0, strict=True)
+        assert paddle.kwargs[0]["show_log"] is False
+
+    def test_the_cpu_only_retry_is_quiet(self, paddle):
+        paddle.reject_use_gpu = True
+        OCREngine(det_limit_side_len=2200)
+        assert paddle.kwargs == [{**NO_GPU_KWARGS, "det_limit_side_len": 2200}]
+
+    @pytest.mark.parametrize("reject_use_gpu", [False, True])
+    def test_every_enhanced_engine_is_quiet(self, paddle, reject_use_gpu):
+        paddle.reject_use_gpu = reject_use_gpu
+        engine = OCREngine(enhanced_small_text=True, enhanced_config=ENHANCED,
+                           det_limit_side_len=4000, drop_score=0.3)
+        engine.extract_text_boxes(IMAGE)
+        assert len(paddle.kwargs) == 3
+        assert [kw["show_log"] for kw in paddle.kwargs] == [False] * 3
+
+    def test_a_caller_cannot_turn_it_back_on(self, paddle):
+        engine = OCREngine()
+        engine._build(show_log=True, drop_score=0.0)
+        assert paddle.kwargs[-1] == {**DEFAULT_KWARGS, "drop_score": 0.0}
+
+    def test_the_key_is_spelt_as_paddleocr_spells_it(self, monkeypatch):
+        """The real library takes any key, so a typo would build -- and
+        print everything. A permissive stand-in: the keys are asserted."""
+        built = []
+
+        class Permissive:
+            def __init__(self, **kwargs):
+                built.append(kwargs)
+
+        monkeypatch.setitem(sys.modules, "paddleocr",
+                            SimpleNamespace(PaddleOCR=Permissive))
+        monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+        OCREngine()
+        assert set(built[0]) <= KNOWN_KEYS
+        assert built[0]["show_log"] is False
+
+    def test_it_is_not_an_extra(self, paddle):
+        """It is not one of the caller's options: ``_paddle_extra`` stays
+        exactly what was asked for."""
+        assert OCREngine()._paddle_extra == {}
+
+
+class TestTheCcacheWarning:
+    """Importing paddle warns "No ccache found", and Python prints a warning
+    with its source file's path: the venv's, under the user's home folder.
+    ``OCREngine`` filters that one message before it imports PaddleOCR."""
+
+    @pytest.fixture
+    def importing_warns(self, paddle, monkeypatch):
+        """``from paddleocr import PaddleOCR`` warns as paddle's import does."""
+        class Module(types.ModuleType):
+            def __getattr__(self, name):
+                if name != "PaddleOCR":
+                    raise AttributeError(name)
+                _warn_as_paddle(CCACHE_MESSAGE)
+                return paddle.PaddleOCR
+
+        monkeypatch.setitem(sys.modules, "paddleocr", Module("paddleocr"))
+        return paddle
+
+    def test_it_is_filtered_before_paddle_is_imported(self, importing_warns):
+        with warnings.catch_warnings(record=True) as seen:
+            OCREngine()
+            _warn_as_paddle("something else paddle says")
+        assert [str(w.message) for w in seen] == ["something else paddle says"]
+        assert len(importing_warns.instances) == 1
+
+    def test_it_is_that_message_only(self, paddle):
+        with warnings.catch_warnings(record=True) as seen:
+            OCREngine()
+            _warn_as_paddle(CCACHE_MESSAGE)                       # filtered
+            _warn_as_paddle("No GPU found.")                      # not ours
+            _warn_as_paddle(CCACHE_MESSAGE, category=RuntimeWarning)
+            _warn_as_paddle(CCACHE_MESSAGE, module="deid_lab.somewhere")
+        assert [(str(w.message), w.category) for w in seen] == [
+            ("No GPU found.", UserWarning),
+            (CCACHE_MESSAGE, RuntimeWarning),
+            (CCACHE_MESSAGE, UserWarning),
+        ]
+
+    def test_it_is_installed_once(self, paddle):
+        with warnings.catch_warnings():
+            before = len(warnings.filters)
+            OCREngine()
+            OCREngine()
+            assert len(warnings.filters) == before + 1
+
+
+# ───────────────────────────────────────────────────────────────────────────
+@pytest.mark.models
+class TestRealPaddle:
+    """4b-S against the real PaddleOCR 2.10 (``DEID_MODEL_TESTS=1``)."""
+
+    def test_show_log_is_one_of_paddleocrs_own_settings(self):
+        """A misspelt setting is accepted silently, so check the name exists."""
+        import importlib.util
+
+        if importlib.util.find_spec("paddleocr") is None:
+            pytest.skip("PaddleOCR is not installed")
+        try:
+            import torch  # noqa: F401 -- before paddleocr, on Windows
+        except Exception:
+            pass
+        ocr_pii._quiet_paddle_import()
+        from paddleocr.paddleocr import parse_args
+
+        settings = vars(parse_args(mMain=False))
+        assert "show_log" in settings
+        assert settings["show_log"] is True          # the default 4b-S overrides
+
+    def test_an_engine_prints_nothing_identifying(self, tmp_path):
+        """Build, detect, recognise, OCR -- in a fresh process, so paddle's
+        import warning is part of what is checked."""
+        import importlib.util
+        import os
+        import pathlib
+        import subprocess
+
+        if importlib.util.find_spec("paddleocr") is None:
+            pytest.skip("PaddleOCR is not installed")
+        script = tmp_path / "quiet.py"
+        script.write_text(
+            "import cv2, numpy as np\n"
+            "from deid_lab.redaction.ocr_pii import OCREngine\n"
+            "img = np.full((120, 480, 3), 255, np.uint8)\n"
+            "cv2.putText(img, 'QUIET 2026', (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 0, 0), 4)\n"
+            "e = OCREngine(det_limit_side_len=512, drop_score=0.0, strict=True)\n"
+            "regions = e.detect_text_regions(img)\n"
+            "read = e.recognize_crops([img[10:110, 0:470]])\n"
+            "boxes = e.extract_text_boxes(img)\n"
+            "print('SENTINEL', len(regions), len(read), len(boxes))\n",
+            encoding="utf-8")
+        package = pathlib.Path(__file__).resolve().parents[1]
+        env = {**os.environ, "PYTHONPATH": str(package),
+               "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True"}
+        done = subprocess.run([sys.executable, str(script)], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              cwd=str(tmp_path), env=env, timeout=600)
+        output = done.stdout + done.stderr
+        assert done.returncode == 0, output[-2000:]
+        [counts] = [line.split()[1:] for line in done.stdout.splitlines()
+                    if line.startswith("SENTINEL")]
+        regions, read, boxes = map(int, counts)
+        assert regions >= 1 and read == 1 and boxes >= 1      # it did run OCR
+        lines = output.splitlines()
+        assert [line for line in lines if "ppocr" in line] == []
+        home = str(pathlib.Path.home())
+        for spelling in {home, home.replace("\\", "/")}:
+            assert spelling.lower() not in output.lower()
 
 
 # ───────────────────────────────────────────────────────────────────────────

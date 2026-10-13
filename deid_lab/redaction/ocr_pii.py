@@ -7,6 +7,7 @@ import re
 import sys
 import traceback
 import json
+import warnings
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -114,6 +115,27 @@ class OCRFailed(RuntimeError):
     """
 
 
+#: Every PaddleOCR this module builds gets these last, so nothing overrides
+#: them. PDF pipeline 4b-S: PaddleOCR's default ``show_log=True`` logs every
+#: setting at each build -- model folders under the user's home folder, so
+#: the user name, among them -- and a line per OCR call. ⚠️ PaddleOCR 2.10
+#: accepts a misspelt key silently, so the spelling is checked by a test.
+_PADDLE_FIXED = {"show_log": False}
+
+
+def _quiet_paddle_import() -> None:
+    """Hide the one warning importing paddle gives on a machine without ccache.
+
+    Python prints a warning with its source file's path -- here the venv's,
+    under the user's home folder. Narrow on purpose: that message, that
+    category, from paddle's extension utilities; nothing else. Adding an
+    identical filter again replaces it, so calling this per engine adds one.
+    """
+    warnings.filterwarnings("ignore", message=r"No ccache found",
+                            category=UserWarning,
+                            module=r"paddle\.utils\.cpp_extension")
+
+
 class OCREngine:
     """Wrapper for PaddleOCR text detection.
 
@@ -206,9 +228,14 @@ class OCREngine:
 
         The last three are keyword-only and all default to today's
         behaviour: ``None`` passes nothing to PaddleOCR, so
-        ``DICOMProcessor``'s engine is built exactly as before. They reach
+        ``DICOMProcessor``'s engine is built as before. They reach
         **every** PaddleOCR this class builds -- see :meth:`_build` for how
         they combine with the enhanced path's own settings.
+
+        Every PaddleOCR this class builds also gets ``show_log=False``
+        (PDF pipeline 4b-S, DICOM included), which no option overrides:
+        PaddleOCR's default logs every setting, model folders under the
+        user's home folder among them. OCR results are unchanged.
         """
         self.use_gpu = use_gpu
         self.strict = bool(strict)
@@ -281,22 +308,26 @@ class OCREngine:
             except Exception:
                 pass
 
+            _quiet_paddle_import()           # before paddle is first imported
             from paddleocr import PaddleOCR
 
             try:
-                self.ocr = PaddleOCR(
-                    use_angle_cls=True,
-                    lang="en",
-                    use_gpu=use_gpu,
+                self.ocr = PaddleOCR(**{
+                    "use_angle_cls": True,
+                    "lang": "en",
+                    "use_gpu": use_gpu,
                     **self._paddle_extra,
-                )
+                    **_PADDLE_FIXED,
+                })
                 logger.info("PaddleOCR initialized (GPU: %s)", use_gpu)
             except ValueError as e:
                 if "use_gpu" in str(e):
-                    # ⚠️ A second constructor: the extras must be here too.
-                    self.ocr = PaddleOCR(
-                        use_angle_cls=True, lang="en", **self._paddle_extra
-                    )
+                    # ⚠️ A second constructor: the extras and the fixed
+                    # settings must be here too.
+                    self.ocr = PaddleOCR(**{
+                        "use_angle_cls": True, "lang": "en",
+                        **self._paddle_extra, **_PADDLE_FIXED,
+                    })
                     logger.info("PaddleOCR initialized (CPU-only fallback)")
                 else:
                     raise
@@ -346,12 +377,16 @@ class OCREngine:
           setting for the detection engine, so it beats ``drop_score``.
 
         ⚠️ Applying the extras *after* kwargs would silently undo all three.
+
+        ``show_log=False`` (4b-S) goes on last of all, so no kwargs can turn
+        PaddleOCR's settings dump back on.
         """
         from paddleocr import PaddleOCR
 
         base = dict(use_angle_cls=True, lang="en", use_gpu=self.use_gpu)
         base.update(self._paddle_extra)
         base.update(kwargs)
+        base.update(_PADDLE_FIXED)
         try:
             return PaddleOCR(**base)
         except (ValueError, TypeError):
