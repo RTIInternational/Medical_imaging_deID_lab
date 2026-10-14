@@ -122,6 +122,32 @@ class OCRFailed(RuntimeError):
 #: accepts a misspelt key silently, so the spelling is checked by a test.
 _PADDLE_FIXED = {"show_log": False}
 
+#: :meth:`OCREngine.recognize_crops` hands PaddleOCR at most this many crops
+#: per call. PDF pipeline 4b-M, measured by the planner as Windows commit
+#: charge: 54 crops in one call reserved +4.46 GB, in calls of six +0.74 GB.
+RECOGNITION_CHUNK = 6
+
+
+def _release(paddle, parts) -> None:
+    """Clear the temporary memory of *paddle*'s predictors named in *parts*.
+
+    ``clear_intermediate_tensor()`` then ``try_shrink_memory()`` on each
+    ``paddle.<part>.predictor`` that exists. Never raises: a missing
+    predictor is skipped, a failing call logged at DEBUG.
+    """
+    if paddle is None:
+        return
+    for part in parts:
+        predictor = getattr(getattr(paddle, part, None), "predictor", None)
+        if predictor is None:
+            continue
+        for call in ("clear_intermediate_tensor", "try_shrink_memory"):
+            try:
+                getattr(predictor, call)()
+            except Exception as exc:  # noqa: BLE001 -- best effort, by design
+                logger.debug("OCREngine: %s.%s failed (%s)", part, call,
+                             type(exc).__name__)
+
 
 def _quiet_paddle_import() -> None:
     """Hide the one warning importing paddle gives on a machine without ccache.
@@ -632,8 +658,12 @@ class OCREngine:
 
         *crops* may be any sequence of HxW or HxWx3 ``uint8`` arrays.
 
-        Recognition only, in one batched call on the main engine --
-        ``det=False, rec=True, cls=False`` with a list. ⚠️ No crop is turned:
+        Recognition only, in batched calls on the main engine -- ``det=False,
+        rec=True, cls=False`` with a list of at most :data:`RECOGNITION_CHUNK`
+        (6) crops, in order: one call with 54 crops reserved six times the
+        memory (4b-M). The recogniser's temporary memory is cleared after
+        each call -- PaddleOCR keeps a reservation per input shape, and
+        every call is a new width. ⚠️ No crop is turned:
         PaddleOCR's full path turns any crop 1.5 times taller than wide by 90
         degrees before reading it, which makes a sideways page read like an
         upright one -- the opposite of what page orientation needs.
@@ -657,20 +687,49 @@ class OCREngine:
                 raise OCRFailed("OCR engine not available")
             return []
         try:
-            batch = [np.ascontiguousarray(self._to_bgr(crops[i])) for i in usable]
-            raw = self.ocr.ocr(batch, det=False, rec=True, cls=False)
-            readings = raw[0] if raw else None
-            if readings is None or len(readings) != len(usable):
-                got = "no" if readings is None else len(readings)
-                raise RuntimeError(f"{got} readings for {len(usable)} crops")
-            for i, (text, confidence) in zip(usable, readings):
-                results[i] = (str(text), _as_confidence(confidence))
+            for start in range(0, len(usable), RECOGNITION_CHUNK):
+                chunk = usable[start:start + RECOGNITION_CHUNK]
+                batch = [np.ascontiguousarray(self._to_bgr(crops[i])) for i in chunk]
+                raw = self.ocr.ocr(batch, det=False, rec=True, cls=False)
+                readings = raw[0] if raw else None
+                if readings is None or len(readings) != len(chunk):
+                    got = "no" if readings is None else len(readings)
+                    raise RuntimeError(f"{got} readings for {len(chunk)} crops")
+                for i, (text, confidence) in zip(chunk, readings):
+                    results[i] = (str(text), _as_confidence(confidence))
+                # Each chunk's width is a new input shape, and PaddleOCR keeps
+                # a reservation per shape: 258 crops of a 370-DPI form took
+                # recognition from 3.9 to 8.0 GB of commit; cleared after
+                # every chunk it stayed at 1.8 GB. Same readings; about a
+                # fifth slower (227 crops: 53 s against 44 s) (4b-M).
+                _release(self.ocr, ("text_recognizer",))
             return results
         except Exception as e:
             logger.error("Error during text recognition: %s", e)
             if self.strict:
                 raise OCRFailed(f"Text recognition failed: {e}") from e
             return []
+
+    def release_workspace(self) -> None:
+        """Hand back the temporary memory PaddleOCR's predictors keep between calls.
+
+        PDF pipeline 4b-M. Detection reserves ~0.62 GB per megapixel of the
+        image and each engine keeps it; the planner measured paddle's
+        ``clear_intermediate_tensor()`` returning about 20% after detection
+        (``try_shrink_memory()`` nothing measurable), and clearing the
+        recogniser after recognition taking one run from 6.0 to 1.9 GB.
+        Both calls are made on the detector, recogniser and angle
+        classifier of every PaddleOCR this engine has built -- the enhanced
+        path's included -- that has them.
+
+        Never raises: a missing predictor or a failing call is skipped
+        (logged at DEBUG). The next OCR call works as before. Called by
+        :meth:`deid_lab.pdf.memory.MemoryPolicy.after_page`; the DICOM path
+        never calls it.
+        """
+        built = [self.ocr, *self._det_engines.values(), self._rec_engine]
+        for paddle in built:
+            _release(paddle, ("text_detector", "text_recognizer", "text_classifier"))
 
 
 #: A small **example** set of PII regexes, used to seed

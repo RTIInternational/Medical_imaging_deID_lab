@@ -138,6 +138,14 @@ class TestBookkeeping:
 
     def test_nothing_built_yet(self, cache):
         assert cache.limits == () and cache.engines_built == 0
+        assert cache.engines == ()
+
+    def test_the_engines_smallest_limit_first(self, cache):
+        """4b-M: ``MemoryPolicy.after_page`` clears every engine built."""
+        engines = [cache.for_limit(limit) for limit in (1056, 2240, 4096)]
+        cache.for_limit(2000)                          # reused: nothing new
+        assert cache.engines == tuple(engines)
+        assert len(set(map(id, engines))) == 3
 
     def test_a_failed_build_caches_nothing(self):
         boom = RuntimeError("no paddle")

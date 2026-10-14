@@ -15,7 +15,10 @@ with the limit rounded **up** to a multiple of 32, so pages a few pixels apart
 share an engine.
 
 Each engine holds its own copy of the models; the memory each one costs is in
-the 3-1 commit message.
+the 3-1 commit message. Phase 4b (``pdf/memory.py``) found detection memory
+is held per engine and per input shape, ~0.62 GB per megapixel, so the PDF
+pipeline now asks for one engine (``MemoryPolicy.engine_limit``) for every
+page and puts every detection pass on one fixed canvas.
 
 Not thread-safe: use one cache per worker thread (pdfium is not thread-safe
 either, so a worker owns its document and its engines together).
@@ -85,6 +88,12 @@ class OcrEngineCache:
     def limits(self) -> Tuple[int, ...]:
         """The detection limits built so far, smallest first."""
         return tuple(sorted(self._engines))
+
+    @property
+    def engines(self) -> Tuple[OCREngine, ...]:
+        """The engines built so far, smallest limit first -- for
+        :meth:`deid_lab.pdf.memory.MemoryPolicy.after_page` (4b-M)."""
+        return tuple(self._engines[limit] for limit in sorted(self._engines))
 
     @property
     def engines_built(self) -> int:

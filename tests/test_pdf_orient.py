@@ -330,11 +330,57 @@ class TestTheEngineAndTheThumbnail:
         orient_page(page_image(big), OcrEngineCache(factory=factory))
         [engine] = factory.built
         assert engine.kwargs["det_limit_side_len"] == 2240
-        assert engine.detected == [(1024, 791, 3)]
+        assert engine.detected == [(1024, 1024, 3)]
 
-    def test_detection_sees_the_thumbnail(self):
-        _result, engine = run(draw(LINES))
-        assert engine.detected == [(1024, 819, 3)]
+    def test_a_given_limit_shares_the_one_engine(self):
+        """4b-M: the memory policy builds one engine (4128) for every page,
+        and orientation uses it rather than one sized to each page."""
+        factory = Factory()
+        cache = OcrEngineCache(factory=factory)
+        big = cv2.resize(draw(LINES), (1700, 2200), interpolation=cv2.INTER_NEAREST)
+        orient_page(page_image(big), cache, limit=4128)
+        orient_page(page_image(draw(LINES)), cache, limit=4128)
+        [engine] = factory.built
+        assert engine.kwargs["det_limit_side_len"] == 4128
+        assert engine.detected == [(1024, 1024, 3), (1024, 1024, 3)]
+
+    def test_a_given_limit_is_never_below_the_thumbnail(self):
+        factory = Factory()
+        orient_page(page_image(draw(LINES)), OcrEngineCache(factory=factory), limit=500)
+        assert factory.built[0].kwargs["det_limit_side_len"] == 1056
+
+    def test_the_result_does_not_depend_on_the_limit(self):
+        mine, _engine = run(draw(LINES), 90)
+        factory = Factory()
+        shared = orient_page(page_image(turned(draw(LINES), 90)),
+                             OcrEngineCache(factory=factory), limit=4128)
+        drop = lambda r: {k: v for k, v in r.as_row().items() if k != "orientation_seconds"}
+        assert drop(shared) == drop(mine)
+
+    def test_detection_sees_the_thumbnail_on_its_canvas(self):
+        """4b-M: every thumbnail goes on one 1024 x 1024 canvas (PaddleOCR
+        keeps memory per input shape), filled with the page's own colour."""
+        class Keeping(FakeEngine):
+            def detect_text_regions(self, image):
+                self.image = image
+                return super().detect_text_regions(image)
+
+        factory = Factory()
+        factory_engine = []
+
+        def build(**kwargs):
+            engine = Keeping(factory.reads)
+            engine.kwargs = kwargs
+            factory_engine.append(engine)
+            return engine
+
+        orient_page(page_image(draw(LINES)), OcrEngineCache(factory=build))
+        [engine] = factory_engine
+        assert engine.detected == [(1024, 1024, 3)]
+        thumb = cv2.resize(np.repeat(draw(LINES)[:, :, None], 3, axis=2), (819, 1024),
+                           interpolation=cv2.INTER_AREA)
+        assert np.array_equal(engine.image[:, :819], thumb)
+        assert (engine.image[:, 819:] == PAPER).all()
 
     def test_engines_are_shared_across_pages(self):
         factory = Factory()

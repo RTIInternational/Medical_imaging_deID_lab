@@ -16,6 +16,7 @@ import json
 import pathlib
 from collections import Counter
 
+import numpy as np
 import pytest
 
 pytest.importorskip("pypdfium2")
@@ -38,6 +39,7 @@ class FakeEngine:
     def __init__(self, counts):
         self._counts = counts
         self.images = []
+        self.released = 0
 
     def detect_text_regions(self, image):
         self.images.append(image.shape)
@@ -45,6 +47,9 @@ class FakeEngine:
 
     def recognize_crops(self, crops):
         return [("ABC", 0.8)] * len(crops)
+
+    def release_workspace(self):
+        self.released += 1
 
 
 class FakeFactory:
@@ -186,14 +191,88 @@ class TestCounts:
         assert summary["pages"]["oriented"] == pages - failed
 
 
+class TestMemory:
+    """4b-M: the tool is the dead-exports caller for ``pdf/memory.py`` until
+    the image scan exists. One engine at the policy's limit serves every
+    page, orientation included; each page is planned (whole or tiled) and
+    counted; every engine's workspace is released after each page; the
+    preflight estimate is printed."""
+
+    def test_one_engine_at_the_policy_limit(self, tool, synth, factory):
+        folder, _manifest = synth
+        summary = tool.survey(folder, pages="all", engines=tool.OcrEngineCache())
+        assert summary["engines"]["limits"] == [4128]
+        assert [e.kwargs["det_limit_side_len"] for e in factory.built] == [4128]
+
+    def test_pages_are_counted_whole_or_tiled(self, tool, synth, factory):
+        folder, manifest = synth
+        summary = tool.survey(folder, pages="all", engines=tool.OcrEngineCache())
+        pages = _expected_pages(manifest, first_only=False)
+        memory = summary["memory"]
+        assert memory["whole"] + memory["tiled"] == pages
+        assert memory["whole"] == pages                  # 200 DPI synthetic pages fit
+
+    def test_a_smaller_budget_tiles_them(self, tool, synth, factory):
+        folder, manifest = synth
+        small = tool.MemoryPolicy(max_detection_pixels=1_000_000, tile_side=1000,
+                                  tile_overlap=100)
+        summary = tool.survey(folder, pages="all", engines=tool.OcrEngineCache(),
+                              policy=small)
+        pages = _expected_pages(manifest, first_only=False)
+        assert summary["memory"]["tiled"] == pages and summary["memory"]["whole"] == 0
+        assert summary["memory"]["estimate_gb"] < tool.MemoryPolicy().estimate_peak_bytes() / 1e9
+
+    def test_the_workspace_is_released_after_every_page(self, tool, synth, factory):
+        folder, manifest = synth
+        tool.survey(folder, pages="all", engines=tool.OcrEngineCache())
+        [engine] = factory.built
+        assert engine.released == _expected_pages(manifest, first_only=False)
+
+    def test_the_estimate(self, tool, synth, factory):
+        folder, _manifest = synth
+        summary = tool.survey(folder, pages="first", engines=tool.OcrEngineCache())
+        expected = tool.MemoryPolicy().estimate_peak_bytes() / 1e9
+        assert summary["memory"]["estimate_gb"] == round(expected, 1)
+        available = summary["memory"]["available_gb"]
+        assert available is None or available > 0
+
+    def test_printed(self, tool, synth, factory, capsys):
+        folder, _manifest = synth
+        code, printed, _err = _run(tool, capsys, folder)
+        assert code == 0
+        assert "detection: whole" in printed and "estimate" in printed
+
+    def test_the_rows_carry_the_ledger_fields(self, tool, synth, factory, capsys, tmp_path):
+        import csv
+
+        folder, _manifest = synth
+        out = tmp_path / "rows"
+        assert _run(tool, capsys, folder, "--pages", "all", "--out", out)[0] == 0
+        with open(out / "pdf_orient_pages.csv", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        assert {r["det_mode"] for r in rows} == {"whole"}
+        assert list(rows[0])[-5:] == ["det_mode", "det_side_used", "det_reduced", "tiles",
+                                      "det_est_mb"]
+
+
 class CornerEngine(FakeEngine):
-    """Finds one square region in the bottom-right corner of whatever image
-    it is given: the shape says nothing, so every rotation is scanned, and a
-    box mapped with the wrong geometry lands off the page."""
+    """Finds one square region in the bottom-right corner of what is drawn on
+    the image it is given: the shape says nothing, so every rotation is
+    scanned, and a box mapped with the wrong geometry lands off the page.
+
+    Since 4b-M every detection pass is padded to a fixed canvas with the
+    image's median colour, so "what is drawn" is the extent of the pixels
+    unlike the bottom-right one (padding, or a plain margin); a page that is
+    all one colour -- a blank page -- shows nothing."""
 
     def detect_text_regions(self, image):
-        h, w = image.shape[:2]
         self.images.append(image.shape)
+        # Every other pixel is close enough (to a pixel) and halves the time.
+        drawn = np.any(image[::2, ::2] != image[-1, -1], axis=-1)
+        rows, cols = np.flatnonzero(drawn.any(axis=1)), np.flatnonzero(drawn.any(axis=0))
+        if not len(rows):
+            return []
+        h, w = 2.0 * rows[-1] + 1.0, 2.0 * cols[-1] + 1.0
         return [(w - 40.0, h - 40.0, w - 10.0, h - 10.0)] * 3
 
 
@@ -220,9 +299,10 @@ class TestCheckMapping:
         summary = tool.survey(folder, pages="all", engines=tool.OcrEngineCache(),
                               check_mapping=True)
         pages = _expected_pages(manifest, first_only=False)
-        assert summary["states"] == {"text": pages}
-        assert summary["flagged"] == {"weak_shape": pages}          # all four scanned
-        assert summary["mapping"] == {"rotations": 4 * pages, "boxes": 12 * pages,
+        text, blank = summary["states"]["text"], summary["states"].get("no_text", 0)
+        assert text + blank == pages and text >= pages - 2
+        assert summary["flagged"] == {"weak_shape": text}           # all four scanned
+        assert summary["mapping"] == {"rotations": 4 * text + blank, "boxes": 12 * text,
                                       "outside": 0}
 
     def test_the_upright_copy_is_what_is_read(self, tool, synth, corner):
@@ -233,10 +313,9 @@ class TestCheckMapping:
         thumbs = [s for s in engine.images if max(s[:2]) == 1024]
         full = [s for s in engine.images if max(s[:2]) != 1024]
         assert len(full) == 4 * len(thumbs)
-        # Each page's four copies: as displayed, then turned 90 (sides swap).
-        for at in range(0, len(full), 4):
-            a, b, c, d = full[at:at + 4]
-            assert a == c and b == d and a[:2] == b[1::-1]
+        # 4b-M: every pass is the one canvas, so the copies' own shapes are
+        # not visible here; the mapping test above shows each was turned.
+        assert set(thumbs) == {(1024, 1024, 3)} and set(full) == {(2432, 2432, 3)}
 
     def test_a_box_off_the_bitmap_is_counted(self, tool, synth, monkeypatch):
         """Guard on the guard: "outside" can be non-zero."""
@@ -255,6 +334,21 @@ class TestCheckMapping:
         rotations = summary["mapping"]["rotations"]
         assert summary["mapping"] == {"rotations": rotations, "boxes": 2 * rotations,
                                       "outside": rotations}
+
+    def test_tiled_pages_are_mapped_too(self, tool, synth, corner):
+        """Under a small budget the full-page detection is tiled (4b-M);
+        merged boxes still land on the page."""
+        folder, _manifest = synth
+        small = tool.MemoryPolicy(max_detection_pixels=1_000_000, tile_side=1000,
+                                  tile_overlap=100)
+        summary = tool.survey(folder, pages="first", engines=tool.OcrEngineCache(),
+                              check_mapping=True, policy=small)
+        assert summary["memory"]["tiled"] == summary["pages"]["oriented"] > 0
+        assert summary["mapping"]["boxes"] > 3 * summary["mapping"]["rotations"]
+        assert summary["mapping"]["outside"] == 0
+        [engine] = corner
+        full = {s for s in engine.images if max(s[:2]) != 1024}         # not thumbnails
+        assert full == {(1000, 1000, 3)}                                # the one canvas
 
     def test_off_by_default(self, tool, synth, corner):
         folder, _manifest = synth

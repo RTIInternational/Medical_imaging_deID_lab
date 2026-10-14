@@ -17,12 +17,22 @@ and by number of text regions (0, 1-2, 3+); early exits; the engines built
 seconds per page, mean and max. Never a file name, and never detected text --
 file names and page text are PHI.
 
+Memory (4b-M): one engine, built at the memory policy's limit
+(:class:`deid_lab.pdf.memory.MemoryPolicy`, 4128) before the first page,
+serves orientation and every page. Each page is planned -- detected
+``whole`` or in ``tiled`` passes -- and counted, its ``pages.csv`` memory
+columns join its row, and every engine's temporary memory is released after
+it. The summary ends with the policy's preflight estimate for an image scan
+and the memory available now.
+
 ``--check-mapping`` also checks the coordinates the image scan will rely on:
 for each rotation a page's ``scan_rotations`` lists, it detects text on the
-upright copy (:func:`~deid_lab.pdf.orient.upright_pixels`), maps every box to
-PDF user space through ``page.geometry.upright(rotation)``, and counts the
-rotations, the boxes and those landing more than a pixel outside the visible
-box -- which should be none. It runs full-page detection, so it is slow.
+upright copy (:func:`~deid_lab.pdf.orient.upright_pixels`) as the memory
+policy plans it -- whole, or tiles plus an overview, merged -- maps every box
+to PDF user space through ``page.geometry.upright(rotation)``, and counts
+the rotations, the boxes and those landing more than a pixel outside the
+visible box -- which should be none. It runs full-page detection, so it is
+slow.
 
 ``--out`` also writes the counts as ``pdf_orient_summary.json`` and one row
 per oriented page as ``pdf_orient_pages.csv`` (:meth:`PageOrientation.as_row`
@@ -45,14 +55,17 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
+from deid_lab.pdf.memory import MemoryPolicy, available_memory
 from deid_lab.pdf.ocr_engines import OcrEngineCache
-from deid_lab.pdf.orient import MIN_ENGINE_LIMIT, orient_page, upright_pixels
+from deid_lab.pdf.orient import orient_page, upright_pixels
 from deid_lab.pdf.render import PageError, iter_page_images
 from deid_lab.redaction.ocr_pii import OCRFailed
 from deid_lab.utils.output_guard import OutputInsideRepositoryError, refuse_if_in_git_repo
 
 SECTIONS = ("documents", "errors", "pages", "page_errors", "rotations", "states",
             "flagged", "candidates", "text_regions")
+#: Detection modes, counted per oriented page (4b-M).
+MODES = ("whole", "tiled")
 
 
 def _pdfs(folder: Path) -> List[Path]:
@@ -76,17 +89,19 @@ def _count(counts: Dict[str, Counter], result) -> None:
         counts["pages"]["early_exit"] += 1
 
 
-def _check_mapping(page, result, engines: OcrEngineCache, mapping: Counter) -> None:
-    """Detect on the upright copy for each rotation the scan would read, map
-    every box to PDF user space, and count those off the visible box."""
-    engine = engines.for_limit(max(page.det_limit_side_len, MIN_ENGINE_LIMIT))
+def _check_mapping(page, result, engines: OcrEngineCache, mapping: Counter,
+                   policy: MemoryPolicy) -> None:
+    """Detect on the upright copy for each rotation the scan would read, as
+    *policy* plans it, map every box to PDF user space, and count those off
+    the visible box."""
     x0, y0, x1, y1 = page.geometry.visible_box
     slack = 72 / page.dpi_used                       # one pixel, in points
     for rotation in result.scan_rotations:
         geometry = page.geometry.upright(rotation)
         mapping["rotations"] += 1
-        for bx0, by0, bx1, by1 in engine.detect_text_regions(
-                upright_pixels(page.pixels, rotation)):
+        upright = upright_pixels(page.pixels, rotation)
+        plan = policy.plan(*upright.shape[:2])
+        for bx0, by0, bx1, by1 in policy.detect(engines, upright, plan):
             px0, py0, px1, py1 = geometry.box_to_points(bx0, by0, bx1 - bx0, by1 - by0)
             mapping["boxes"] += 1
             if (px0 < x0 - slack or py0 < y0 - slack
@@ -97,14 +112,19 @@ def _check_mapping(page, result, engines: OcrEngineCache, mapping: Counter) -> N
 def survey(folder: Path, *, pages: str = "first", dpi: int = 200,
            engines: Optional[OcrEngineCache] = None,
            rows: Optional[List[Dict[str, object]]] = None,
-           check_mapping: bool = False) -> Dict[str, object]:
+           check_mapping: bool = False,
+           policy: Optional[MemoryPolicy] = None) -> Dict[str, object]:
     """Orient the chosen pages of each PDF in *folder*. No names kept.
 
     Each oriented page's row is appended to *rows* when it is given. With
-    *check_mapping*, see :func:`_check_mapping`.
+    *check_mapping*, see :func:`_check_mapping`. *policy* is the memory
+    policy, ``MemoryPolicy()`` by default.
     """
     engines = engines if engines is not None else OcrEngineCache()
+    policy = policy if policy is not None else MemoryPolicy()
+    engines.for_limit(policy.engine_limit)          # the one engine, before any page
     counts: Dict[str, Counter] = {name: Counter() for name in SECTIONS}
+    modes: Counter = Counter({mode: 0 for mode in MODES})
     mapping: Counter = Counter({"rotations": 0, "boxes": 0, "outside": 0})
     page_seconds: List[float] = []
     started = time.perf_counter()
@@ -123,19 +143,24 @@ def survey(folder: Path, *, pages: str = "first", dpi: int = 200,
                 if isinstance(page, PageError):
                     counts["page_errors"][page.kind.value] += 1
                     continue
+                plan = policy.plan(*page.pixels.shape[:2])
                 try:
-                    result = orient_page(page, engines)
+                    result = orient_page(page, engines, limit=policy.engine_limit)
                     if check_mapping:
-                        _check_mapping(page, result, engines, mapping)
+                        _check_mapping(page, result, engines, mapping, policy)
                 except OCRFailed:
                     # Seen on the corpus under memory pressure (oneDNN "could
                     # not create a primitive"): one page, not the whole run.
                     counts["page_errors"]["ocr_failed"] += 1
                     continue
+                finally:
+                    policy.after_page(engines)
                 page_seconds.append(result.orientation_seconds)
                 _count(counts, result)
+                modes[plan.mode] += 1
                 if rows is not None:
-                    rows.append({"document": document, **result.as_row()})
+                    rows.append({"document": document, **result.as_row(),
+                                 **plan.ledger_fields()})
     summary: Dict[str, object] = {name: dict(counts[name]) for name in SECTIONS}
     if check_mapping:
         summary["mapping"] = dict(mapping)
@@ -145,6 +170,10 @@ def survey(folder: Path, *, pages: str = "first", dpi: int = 200,
         "mean": round(sum(page_seconds) / len(page_seconds), 3) if page_seconds else None,
         "max": round(max(page_seconds), 3) if page_seconds else None,
     }
+    free = available_memory()
+    summary["memory"] = {**dict(modes),
+                         "estimate_gb": round(policy.estimate_peak_bytes(gliner=True) / 1e9, 1),
+                         "available_gb": None if free is None else round(free / 1e9, 1)}
     summary["seconds"] = round(time.perf_counter() - started, 1)
     return summary
 
@@ -163,6 +192,11 @@ def format_summary(summary: Dict[str, object]) -> str:
     engines = summary["engines"]
     lines.append(f"engines: {engines['built']} built, limits {engines['limits']}, "
                  f"{engines['start_seconds']} s to build")
+    memory = summary["memory"]
+    lines.append(f"detection: whole {memory['whole']:,}, tiled {memory['tiled']:,} pages")
+    available = "unknown" if memory["available_gb"] is None else f"{memory['available_gb']} GB"
+    lines.append(f"memory estimate for an image scan: {memory['estimate_gb']} GB "
+                 f"(GLiNER included); available now: {available}")
     per_page = summary["seconds_per_page"]
     lines.append(f"orientation seconds per page: mean {per_page['mean']}, "
                  f"max {per_page['max']}")
@@ -197,7 +231,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     rows: List[Dict[str, object]] = []
     summary = survey(args.folder, pages=args.pages, dpi=args.dpi,
                      engines=OcrEngineCache(), rows=rows,
-                     check_mapping=args.check_mapping)
+                     check_mapping=args.check_mapping, policy=MemoryPolicy())
     print(format_summary(summary))
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)

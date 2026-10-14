@@ -26,6 +26,7 @@ refuses unknown keys outright, which the real library does not.
 """
 from __future__ import annotations
 
+import itertools
 import logging
 import sys
 import types
@@ -836,3 +837,165 @@ class TestRecognizeCrops:
             engine.recognize_crops([_crop(20, 50)])
         engine.strict = False
         assert engine.recognize_crops([_crop(20, 50)]) == []
+
+
+# ───────────────────────────────────────────────────────────────────────────
+class TestRecognitionInCalls:
+    """PDF pipeline 4b-M: recognition in calls of at most six crops.
+
+    Measured by the Phase 4b planner (Windows commit charge): 54 crops in one
+    call reserved +4.46 GB; the same crops in calls of six, +0.74 GB. One
+    reading per crop, in order -- though not always the same text as one
+    call gives: PaddleOCR pads each batch to its widest crop, and with the
+    real model 50 of 54 crops read the same (4b-M acceptance).
+    """
+
+    def test_six_at_a_time(self):
+        assert ocr_pii.RECOGNITION_CHUNK == 6
+
+    @pytest.mark.parametrize("count, calls", [(1, [1]), (6, [6]), (7, [6, 1]),
+                                              (14, [6, 6, 2]), (54, [6] * 9)])
+    def test_calls_of_at_most_six(self, paddle, count, calls):
+        engine = OCREngine(strict=True)
+        crops = [_crop(20, 10 + i) for i in range(count)]
+        readings = engine.recognize_crops(crops)
+        assert [len(batch) for batch in engine.ocr.images] == calls
+        assert engine.ocr.calls == [{"det": False, "rec": True, "cls": False}] * len(calls)
+        assert readings == [(f"W{10 + i}", 0.75) for i in range(count)]
+
+    def test_the_crops_go_in_order(self, paddle):
+        engine = OCREngine(strict=True)
+        crops = [_crop(20, 10 + i) for i in range(14)]
+        engine.recognize_crops(crops)
+        seen = [c.shape[1] for batch in engine.ocr.images for c in batch]
+        assert seen == list(range(10, 24))
+
+    def test_tiny_crops_are_skipped_before_chunking(self, paddle):
+        engine = OCREngine(strict=True)
+        crops = [_crop(2, 50) if i % 3 == 0 else _crop(20, 10 + i) for i in range(12)]
+        readings = engine.recognize_crops(crops)
+        assert [len(batch) for batch in engine.ocr.images] == [6, 2]
+        assert readings == [("", None) if i % 3 == 0 else (f"W{10 + i}", 0.75)
+                            for i in range(12)]
+
+    def test_the_recogniser_is_cleared_after_every_call(self, paddle):
+        """Every call is a new input width, and PaddleOCR keeps a reservation
+        per shape: 258 crops of a 370-DPI form took commit from 3.9 to
+        8.0 GB; cleared after every call, 1.8 GB."""
+        engine = OCREngine(strict=True)
+        parts = _give_predictors(engine.ocr)
+        engine.recognize_crops([_crop(20, 10 + i) for i in range(14)])
+        assert parts["text_recognizer"].calls == TestReleaseWorkspace.BOTH * 3
+        assert parts["text_detector"].calls == [] and parts["text_classifier"].calls == []
+
+    def test_the_dicom_path_clears_nothing(self, paddle):
+        engine = OCREngine()
+        parts = _give_predictors(engine.ocr)
+        engine.extract_text_boxes(IMAGE)
+        assert all(p.calls == [] for p in parts.values())
+
+    def test_a_short_reply_in_a_later_call_fails(self, paddle, caplog):
+        engine = OCREngine(strict=True)
+        real = engine.ocr.ocr
+        replies = itertools.count()
+
+        def short_second(img, **kw):
+            answer = real(img, **kw)
+            return [answer[0][:-1]] if next(replies) == 1 else answer
+
+        engine.ocr.ocr = short_second
+        crops = [_crop(20, 10 + i) for i in range(10)]
+        with pytest.raises(ocr_pii.OCRFailed, match="3 readings for 4 crops"):
+            engine.recognize_crops(crops)
+        engine.strict = False
+        replies = itertools.count()
+        with caplog.at_level(logging.ERROR, logger=ocr_pii.__name__):
+            assert engine.recognize_crops(crops) == []
+
+
+class FakePredictor:
+    def __init__(self, raises=None):
+        self.calls: list = []
+        self.raises = raises
+
+    def clear_intermediate_tensor(self):
+        self.calls.append("clear_intermediate_tensor")
+        if self.raises:
+            raise self.raises
+
+    def try_shrink_memory(self):
+        self.calls.append("try_shrink_memory")
+        if self.raises:
+            raise self.raises
+
+
+def _give_predictors(paddle_engine, raises=None):
+    parts = {}
+    for part in ("text_detector", "text_recognizer", "text_classifier"):
+        parts[part] = FakePredictor(raises)
+        setattr(paddle_engine, part, SimpleNamespace(predictor=parts[part]))
+    return parts
+
+
+class TestReleaseWorkspace:
+    """PDF pipeline 4b-M: hand back the temporary memory PaddleOCR keeps.
+
+    Detection reserves ~0.62 GB per megapixel and keeps it per engine; the
+    planner measured paddle's ``clear_intermediate_tensor()`` returning about
+    20% after detection, and clearing after recognition taking a run from
+    6.0 to 1.9 GB. ``MemoryPolicy.after_page`` calls this after each page.
+    DICOM never calls it.
+    """
+
+    BOTH = ["clear_intermediate_tensor", "try_shrink_memory"]
+
+    def test_every_predictor_is_cleared(self, paddle):
+        engine = OCREngine(det_limit_side_len=4128, drop_score=0.0, strict=True)
+        parts = _give_predictors(engine.ocr)
+        engine.release_workspace()
+        assert {name: p.calls for name, p in parts.items()} == {
+            "text_detector": self.BOTH, "text_recognizer": self.BOTH,
+            "text_classifier": self.BOTH}
+
+    def test_the_enhanced_engines_too(self, paddle):
+        engine = OCREngine(enhanced_small_text=True, enhanced_config=ENHANCED)
+        engine.extract_text_boxes(IMAGE)
+        main, det, rec = paddle.instances
+        parts = [_give_predictors(e) for e in (main, det, rec)]
+        engine.release_workspace()
+        assert all(p.calls == self.BOTH for each in parts for p in each.values())
+
+    def test_a_missing_predictor_is_skipped(self, paddle):
+        engine = OCREngine()
+        engine.ocr.text_detector = SimpleNamespace(predictor=FakePredictor())
+        engine.ocr.text_recognizer = SimpleNamespace()          # no predictor
+        engine.release_workspace()
+        assert engine.ocr.text_detector.predictor.calls == self.BOTH
+
+    def test_it_never_raises(self, paddle):
+        engine = OCREngine(strict=True)
+        parts = _give_predictors(engine.ocr, raises=RuntimeError("paddle says no"))
+        engine.release_workspace()
+        # Both calls are still tried on every predictor.
+        assert all(p.calls == self.BOTH for p in parts.values())
+
+    def test_no_engine_is_nothing_to_do(self, paddle):
+        engine = OCREngine()
+        engine.ocr = None
+        engine.release_workspace()
+
+    def test_recognition_still_works_after(self, paddle):
+        engine = OCREngine(strict=True)
+        _give_predictors(engine.ocr)
+        engine.release_workspace()
+        assert engine.recognize_crops([_crop(20, 50)]) == [("W50", 0.75)]
+
+    def test_dicom_never_calls_it(self):
+        """Only the PDF pipeline's memory policy does."""
+        import pathlib
+
+        package = pathlib.Path(ocr_pii.__file__).resolve().parents[1]
+        callers = sorted(p.relative_to(package).as_posix()
+                         for p in package.rglob("*.py")
+                         if "release_workspace" in p.read_text(encoding="utf-8"))
+        assert callers == ["pdf/memory.py", "redaction/ocr_pii.py"]

@@ -14,7 +14,8 @@ The method (Phase 0 M2, re-measured in Phase 3 planning on 100 pages: 95 of
 ----------------------------------------------------------------------------
 1. **Thumbnail.** The page is scaled to a longest side of
    :data:`THUMB_SIDE` (``cv2.INTER_AREA``) and PaddleOCR detects text
-   regions on it -- detection only.
+   regions on it -- detection only -- placed on a :data:`THUMB_SIDE` square
+   canvas (4b-M: one input shape for every page, see ``pdf/memory.py``).
 2. **How many regions.** None: ``no_text`` (blank pages, photos), scanned at
    0 degrees only and not flagged. One or two: ``too_little_text`` -- too
    little to judge, so flagged and all four rotations go to the scan.
@@ -64,6 +65,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from .memory import on_canvas
 from .ocr_engines import OcrEngineCache
 from .render import DET_LIMIT_MARGIN, PageImage
 
@@ -218,18 +220,26 @@ def _score(readings) -> Tuple[float, int]:
     return score, chars
 
 
-def orient_page(page: PageImage, engines: OcrEngineCache) -> PageOrientation:
+def orient_page(page: PageImage, engines: OcrEngineCache, *,
+                limit: Optional[int] = None) -> PageOrientation:
     """Decide which way up *page* is; see the module docstring.
 
-    The engine comes from ``engines.for_limit(max(page.det_limit_side_len,
-    1056))``: the same engine the image scan will use for the full page, so
-    no extra engine is built for orientation. Building it is not counted in
-    ``orientation_seconds``.
+    The engine comes from ``engines.for_limit(max(limit, 1056))``; *limit*
+    is the memory policy's one engine limit (4b-M:
+    ``MemoryPolicy.engine_limit``, 4128), so orientation shares the engine
+    the image scan uses rather than building one sized to the full page.
+    Without *limit* it is ``page.det_limit_side_len``, as in Phase 3. Only a
+    1024 px thumbnail is detected either way, and an engine whose limit
+    covers the image gives identical boxes. Building the engine is not
+    counted in ``orientation_seconds``.
     """
-    engine = engines.for_limit(max(page.det_limit_side_len, MIN_ENGINE_LIMIT))
+    wanted = page.det_limit_side_len if limit is None else limit
+    engine = engines.for_limit(max(wanted, MIN_ENGINE_LIMIT))
     started = time.perf_counter()
     thumb = _thumbnail(page.pixels)
-    regions = engine.detect_text_regions(thumb)
+    # One detection shape for every page's thumbnail: PaddleOCR keeps a
+    # reservation per input shape (4b-M, pdf/memory.py), ~0.65 GB at 1024 px.
+    regions = engine.detect_text_regions(on_canvas(thumb, THUMB_SIDE))
     fraction = _vertical_fraction(regions)
 
     def result(**decided) -> PageOrientation:
