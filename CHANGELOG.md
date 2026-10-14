@@ -133,6 +133,27 @@ released yet.
   - `tools/pdf_orient.py` and `tools/pdf_text_scans.py`, counts only.
 - Tests that load real PaddleOCR or GLiNER are marked `models` and run only
   with `DEID_MODEL_TESTS=1`.
+- **PDF review pipeline: ground work for the page-image scan.**
+  - A memory budget for text detection (`pdf/memory.py`). Detection
+    reserves about 0.62 GB per megapixel and keeps memory for every new
+    image size, so every pass now runs on one fixed 2432 × 2432 canvas and
+    a page above 6 million pixels is read in overlapping tiles plus one
+    reduced overview pass. Memory stays flat across pages; a tiled page
+    reads 99% of the whole-page text at about half the peak memory.
+    `OCREngine.release_workspace()` frees PaddleOCR's working memory, and
+    `recognize_crops` reads at most 6 crops per call, freeing memory after
+    each. `available_memory()` and an estimate feed a later preflight check;
+  - text-layer rows say whether a line sits in a hidden optional-content
+    layer (`pdf/optional_content.py`; `hidden_layer` is true, false or
+    blank for unknown). pdfium's text page includes hidden-layer text the
+    rendered page never shows. Checked against what pdfium actually draws
+    on 35 constructed cases and S11: no disagreements. The not-scanned
+    count of hidden layers follows the same rules;
+  - `PIIDetector(torch_threads=)` and `find_pii_many(gliner_for=)`.
+    PaddleOCR leaves PyTorch on one thread after every call, which slowed
+    GLiNER several-fold whenever both ran in one process; the count is now
+    set again before every GLiNER batch. `gliner_for` lets a caller send
+    only some strings to GLiNER. Both are off by default.
 
 ### Fixed
 
@@ -207,6 +228,12 @@ released yet.
 
 ### Changed
 
+- **PaddleOCR no longer prints its settings**, which included model folder
+  paths under the user's home folder, each time an OCR engine starts
+  (`show_log=False`), and paddle's "No ccache found" import warning, which
+  printed the Python environment's path, is filtered. This applies to DICOM
+  runs too; their OCR output is unchanged (DICOM corpus: 795 boxes in 32
+  files, identical text, positions and confidence).
 - **The twelve example notebooks are retired** to `examples/archive/`, with a
   README recording why each one went. They held 181 function definitions and
   20 classes between them; the replacement has none. Logic in a notebook is
