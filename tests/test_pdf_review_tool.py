@@ -78,8 +78,32 @@ class TestTheDryRun:
         # s8_misnamed.bin is a PDF by its first bytes; manifest.json is nothing
         assert counts["discovery"]["units_pdf"] == units - 3
         assert counts["selected"]["units"] == units
-        assert "selected:" in out and "checks passed" in out
+        assert "selected:" in out and "census:" in out
         assert "settings fingerprint:" in out
+        report = counts["report"]
+        assert [f.check for f in report.findings] == ["run-time-estimate",
+                                                      "documents-will-not-open"]
+        opened = [d for d in manifest["documents"] if d["is_pdf"] and not d["expected_error"]]
+        assert counts["census"]["documents_opened"] == len(opened)
+        assert counts["census"]["pages"] == sum(len(d["pages"]) for d in opened)
+        assert counts["census"]["will_not_open"] == 2
+        assert counts["census"]["in_archives"] == 3
+
+    def test_the_page_limit_reaches_the_census(self, tool, batch):
+        source, review, _ = batch
+        counts = tool.dry_run(tool.config_from_args([
+            str(source), "--review-dir", str(review), "--max-pages-per-document", "1"]))
+        assert counts["census"]["pages_within_limit"] == counts["census"]["documents_opened"]
+        assert counts["census"]["documents_cut_by_limit"] > 0
+        assert "page-limit-cuts-documents" in {f.check for f in counts["report"].findings}
+        assert not (review / ".deid_pdf_work").exists()
+
+    def test_the_file_limit_reaches_the_census(self, tool, batch):
+        source, review, _ = batch
+        counts = tool.dry_run(tool.config_from_args([
+            str(source), "--review-dir", str(review), "--max-file-bytes", "2000"]))
+        assert counts["census"]["over_size_limit"] > 0
+        assert "documents-over-size-limit" in {f.check for f in counts["report"].findings}
 
     def test_the_selection_is_the_configs(self, tool, batch):
         source, review, _ = batch
@@ -125,6 +149,56 @@ class TestTheDryRun:
         monkeypatch.setattr(ocr_mod.PIIDetector, "__init__", explode)
         source, review, _ = batch
         tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
+
+
+class FakeS3:
+    """A listing and get_object, recording every call."""
+
+    def __init__(self, objects):
+        self.objects = dict(objects)
+        self.calls = []
+
+    def get_paginator(self, _name):
+        return self
+
+    def paginate(self, *, Bucket, Prefix):
+        yield {"Contents": [{"Key": k} for k in self.objects if k.startswith(Prefix)]}
+
+    def get_object(self, *, Bucket, Key, Range=None):
+        import io
+
+        self.calls.append((Key, Range))
+        data = self.objects[Key]
+        if Range:
+            start, end = (int(x) for x in Range.split("=")[1].split("-"))
+            data = data[start:end + 1]
+        return {"Body": io.BytesIO(data), "ContentLength": len(data)}
+
+
+class TestOnS3:
+    @pytest.fixture
+    def client(self, synth):
+        folder, _ = synth
+        return FakeS3({f"batch/{name}": (folder / name).read_bytes()
+                       for name in ("s1_baseline.pdf", "s3_rotate_flag.pdf", "s8_in.zip")})
+
+    def test_without_census_s3_nothing_is_downloaded(self, tool, client, tmp_path):
+        cfg = tool.config_from_args(["s3://bucket/batch/", "--review-dir",
+                                     str(tmp_path / "review")])
+        counts = tool.dry_run(cfg, s3_client=client)
+        assert [r for _k, r in client.calls if r is None] == []
+        assert "census" not in counts
+        assert [f.check for f in counts["report"].findings] == ["census-skipped"]
+        assert counts["selected"]["units"] == 3
+
+    def test_with_census_s3_the_pages_are_counted(self, tool, client, tmp_path):
+        cfg = tool.config_from_args(["s3://bucket/batch/", "--review-dir",
+                                     str(tmp_path / "review"), "--census-s3"])
+        counts = tool.dry_run(cfg, s3_client=client)
+        assert sorted(k for k, r in client.calls if r is None) == sorted(client.objects)
+        assert counts["census"]["documents_opened"] == 3
+        assert counts["census"]["pages"] == 1 + 3 + 1
+        assert not (tmp_path / "review" / ".deid_pdf_work").exists()
 
 
 class TestTheArguments:

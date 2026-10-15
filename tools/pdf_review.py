@@ -5,8 +5,9 @@
 Builds a :class:`deid_lab.pdf.config.PdfReviewConfig` from the arguments,
 runs its preflight checks, lists and selects the PDFs and archives under
 ``<input>`` (a local folder or an ``s3://`` prefix; credentials come from the
-environment, as boto3 finds them) and prints the preflight report and
-**counts only** -- never a path, a file name or anything read from a
+environment, as boto3 finds them), takes the census -- every selected
+document opened with pdfium and pypdf to count its pages (on S3 only with
+``--census-s3``) -- and prints the preflight report and **counts only** -- never a path, a file name or anything read from a
 document. Exit status 1 when the preflight has an error, else 0.
 
 It loads no model and scans nothing: the run itself is Phase 5-6, which
@@ -21,6 +22,7 @@ import sys
 from collections import Counter
 from typing import List, Optional
 
+from deid_lab.pdf.census import take_census
 from deid_lab.pdf.config import PdfReviewConfig
 from deid_lab.pdf.discover import PdfDiscovery, discover_pdfs
 from deid_lab.runner.discovery import (NameFilter, apply_filters_and_selection,
@@ -73,11 +75,20 @@ def _input_is_listable(cfg: PdfReviewConfig) -> bool:
     return cfg.is_s3_input or bool(cfg.input_path and os.path.isdir(cfg.input_path))
 
 
+#: Preflight errors that leave no usable review folder for the census's
+#: work files.
+_NO_WORK_FOLDER = {"review-dir-in-repository", "no-review-dir", "review-dir-is-s3"}
+
+
 def dry_run(cfg: PdfReviewConfig, *, s3_client=None) -> dict:
-    """The preflight report and the counts, as a dict. Nothing scanned."""
+    """The preflight report and the counts, as a dict. Nothing scanned.
+
+    The census runs when the input can be listed and the review folder can
+    hold its work files; the report then includes checks 15-19.
+    """
     report = cfg.validate()
     counts: dict = {"report": report, "fingerprint": cfg.fingerprint()}
-    if not _input_is_listable(cfg):
+    if not _input_is_listable(cfg) or _NO_WORK_FOLDER & {f.check for f in report.errors}:
         return counts
     if cfg.is_s3_input and s3_client is None:
         s3_client = _s3_client(cfg)
@@ -90,12 +101,19 @@ def dry_run(cfg: PdfReviewConfig, *, s3_client=None) -> dict:
     }
     counts["selected"] = dict(sorted(Counter(u.kind for u in chosen.units).items()))
     counts["selected"]["units"] = len(chosen.units)
+    census = take_census(chosen, review_dir=cfg.review_dir, s3_client=s3_client,
+                         limits=cfg.archive_limits, count_pages=cfg.counts_pages)
+    counts["report"] = cfg.validate(census=census)
+    if census.counted:
+        limit = cfg.max_pages_per_document
+        valid = isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1
+        counts["census"] = census.counts(limit if valid else None)
     return counts
 
 
 def format_counts(counts: dict) -> str:
     lines = [counts["report"].summary()]
-    for section in ("discovery", "selected"):
+    for section in ("discovery", "selected", "census"):
         if section not in counts:
             continue
         lines.append(f"{section}:")

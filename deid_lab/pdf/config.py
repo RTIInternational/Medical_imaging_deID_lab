@@ -45,6 +45,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from deid_lab.audit.logger import AUDIT_NAME
 from deid_lab.findings import ERROR, INFO, WARN, Finding, Report
 from deid_lab.pdf import memory
+from deid_lab.pdf.containers import ArchiveLimits
 from deid_lab.redaction.ocr_pii import PIIDetector
 from deid_lab.runner.config import IO_WORKERS_WARN_ABOVE
 from deid_lab.runner.discovery import path_is_excluded
@@ -60,6 +61,11 @@ REPORT_SOURCE = "pdf-review"
 SCANS: Tuple[str, ...] = ("image", "text_layer", "metadata", "annotations")
 _SCAN_FIELDS = {"image": "image_scan", "text_layer": "text_layer_scan",
                 "metadata": "metadata_scan", "annotations": "annotation_scan"}
+
+#: Seconds per page of the image scan -- sparse, typewritten, dense -- as
+#: projected after Phase 0's speed work (2026-10-05, about +-30% run to run).
+#: The run-time estimate (check 18) is a range over these.
+ESTIMATE_SECONDS_PER_PAGE: Tuple[int, int, int] = (15, 60, 135)
 
 #: The size limit for a loose file: the same 1 GiB as an archive member
 #: (:attr:`~deid_lab.pdf.containers.ArchiveLimits.max_member_bytes`).
@@ -169,6 +175,18 @@ class PdfReviewConfig:
     def is_s3_input(self) -> bool:
         return str(self.input_path or "").startswith(S3_SCHEME)
 
+    @property
+    def counts_pages(self) -> bool:
+        """Will the census open the documents? Always for local input; on S3
+        only with :attr:`census_s3`, since counting means reading twice."""
+        return not self.is_s3_input or self.census_s3 is True
+
+    @property
+    def archive_limits(self) -> ArchiveLimits:
+        """The archive limits, with ``max_file_bytes`` as the member limit:
+        one size limit for a PDF, loose or in an archive."""
+        return dataclasses.replace(ArchiveLimits(), max_member_bytes=self.max_file_bytes)
+
     def scans(self) -> Dict[str, bool]:
         """``{scan: on}`` for the four scans, in :data:`SCANS` order."""
         return {name: bool(getattr(self, _SCAN_FIELDS[name])) for name in SCANS}
@@ -219,15 +237,18 @@ class PdfReviewConfig:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     # ── validation ────────────────────────────────────────────────────────
-    def validate(self) -> Report:
+    def validate(self, *, census=None) -> Report:
         """Report every way this configuration is likely to disappoint.
 
         Never raises on a finding and never loads a model, opens a document
-        or calls S3.
+        or calls S3. *census* is :func:`deid_lab.pdf.census.take_census`'s
+        result for this configuration; without it only checks 1-14 run.
         """
         findings: List[Finding] = []
         for check in _CHECKS:
             findings.extend(check(self))
+        if census is not None:
+            findings.extend(_census_checks(self, census))
         return Report(source=REPORT_SOURCE, findings=tuple(findings))
 
 
@@ -603,3 +624,138 @@ _CHECKS = (
     _resume_run_exists,                     # 13
     _memory_is_enough,                      # 14
 )
+
+
+# ───────────────────────────────────────────── the census checks, 15 to 19
+# Each takes the config and a deid_lab.pdf.census.Census. Counts only: a
+# message never names a document.
+
+def _selection_is_not_empty(cfg: PdfReviewConfig, census):
+    """15. Nothing to review -- and which step left nothing."""
+    if census.units:
+        return []
+    if not census.listed:
+        why = "nothing was listed under the input (after exclude_dir)"
+    elif not census.matched:
+        why = f"path_filter kept none of the {census.listed:,} name(s) listed"
+    elif not census.found:
+        why = (f"none of the {census.matched:,} name(s) kept is a PDF or an "
+               f"archive")
+    else:
+        why = (f"start_index, max_files or file_indices kept none of the "
+               f"{census.found:,} PDF(s) and archive(s) found")
+    return [Finding(
+        "empty-selection", ERROR,
+        f"the run would review nothing: {why}",
+        remedy="Check input_path, exclude_dir, path_filter (with "
+               "require_all_filters) and the index settings.",
+    )]
+
+
+def _size_limit(cfg: PdfReviewConfig, census):
+    """16. Over the size limit: a ``too_large`` row, never clean."""
+    over = census.over_size()
+    if not over:
+        return []
+    inside = sum(1 for d in over if d.in_archive)
+    return [Finding(
+        "documents-over-size-limit", WARN,
+        f"{len(over):,} document(s) are over the size limit of "
+        f"{cfg.max_file_bytes:,} bytes ({inside:,} of them in archives): they "
+        f"will not be scanned, and will be reported too_large, never clean",
+        remedy="Raise max_file_bytes if these must be read, or review them "
+               "separately.",
+    )]
+
+
+def _page_limit_cuts(cfg: PdfReviewConfig, census):
+    """17. What the page limit will leave unread (Plan Rev. 10)."""
+    limit = cfg.max_pages_per_document
+    if limit is None or not _whole(limit) or limit < 1:
+        return []
+    cut = census.cut(limit)
+    if not cut:
+        return []
+    skipped = sum(d.pages_skipped(limit) for d in cut)
+    return [Finding(
+        "page-limit-cuts-documents", WARN,
+        f"max_pages_per_document={limit} cuts {len(cut):,} document(s): "
+        f"{skipped:,} page(s) will not be read by the image and text-layer "
+        f"scans, and those documents will be partial, never clean",
+        remedy="Set max_pages_per_document=None to read every page; a limit "
+               "is for a first look, not a review.",
+    )]
+
+
+def _hours(seconds: float) -> str:
+    return f"{seconds / 3600:,.1f} h"
+
+
+def _estimate(pages: int) -> str:
+    low, typical, high = (pages * s for s in ESTIMATE_SECONDS_PER_PAGE)
+    return f"{pages:,} page(s), {_hours(low)} to {_hours(high)} (typically {_hours(typical)})"
+
+
+def _run_time_estimate(cfg: PdfReviewConfig, census):
+    """18. How long the image scan may take, with and without the limit."""
+    if not cfg.image_scan:
+        return []
+    limit = cfg.max_pages_per_document
+    limit = limit if _whole(limit) and limit >= 1 else None
+    message = f"image scan estimate: {_estimate(census.pages(limit))}"
+    if limit is not None:
+        message += f"; without the page limit: {_estimate(census.pages())}"
+    return [Finding("run-time-estimate", INFO,
+                    message + f", at {'/'.join(map(str, ESTIMATE_SECONDS_PER_PAGE))} "
+                              f"s a page for sparse/typewritten/dense pages")]
+
+
+def _documents_open(cfg: PdfReviewConfig, census):
+    """19. Documents that won't open: error rows, never clean."""
+    unopened, refused = census.unopened(), census.refusals()
+    if not unopened and not refused:
+        return []
+
+    def kinds(counter):
+        return ", ".join(f"{kind} {n:,}" for kind, n in sorted(counter.items()))
+
+    parts = []
+    if unopened:
+        parts.append(f"{sum(unopened.values()):,} document(s) won't open "
+                     f"({kinds(unopened)})")
+    if refused:
+        parts.append(f"{sum(refused.values()):,} item(s) were refused before "
+                     f"opening ({kinds(refused)})")
+    return [Finding(
+        "documents-will-not-open", WARN,
+        "; ".join(parts) + ": each will be an error row, never clean",
+        remedy="Ask for unlocked or re-exported copies, or review these by hand.",
+    )]
+
+
+def _census_skipped(cfg: PdfReviewConfig, census):
+    """An S3 run without ``census_s3``: say what is not known."""
+    return [Finding(
+        "census-skipped", INFO,
+        "pages were not counted before this S3 run (census_s3=False), so the "
+        "run-time estimate, the page-limit count, the size check and the "
+        "documents that won't open are not available until the run",
+    )]
+
+
+_CENSUS_CHECKS = (
+    _size_limit,                            # 16
+    _page_limit_cuts,                       # 17
+    _run_time_estimate,                     # 18
+    _documents_open,                        # 19
+)
+
+
+def _census_checks(cfg: PdfReviewConfig, census):
+    """15 always; 16-19 only when the census opened the documents."""
+    findings = _selection_is_not_empty(cfg, census)
+    if not census.counted:
+        return findings + _census_skipped(cfg, census)
+    for check in _CENSUS_CHECKS:
+        findings.extend(check(cfg, census))
+    return findings
