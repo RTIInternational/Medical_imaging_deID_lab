@@ -1,0 +1,163 @@
+"""A PDF review, as a dry run: discover, select, preflight -- and print counts.
+
+    python tools/pdf_review.py <input> --review-dir <dir> [options]
+
+Builds a :class:`deid_lab.pdf.config.PdfReviewConfig` from the arguments,
+runs its preflight checks, lists and selects the PDFs and archives under
+``<input>`` (a local folder or an ``s3://`` prefix; credentials come from the
+environment, as boto3 finds them) and prints the preflight report and
+**counts only** -- never a path, a file name or anything read from a
+document. Exit status 1 when the preflight has an error, else 0.
+
+It loads no model and scans nothing: the run itself is Phase 5-6, which
+grows this tool into the PDF pipeline's command line. Until then it is the
+caller the dead-exports rule needs for the Phase 5 modules.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import sys
+from collections import Counter
+from typing import List, Optional
+
+from deid_lab.pdf.config import PdfReviewConfig
+from deid_lab.pdf.discover import PdfDiscovery, discover_pdfs
+from deid_lab.runner.discovery import (NameFilter, apply_filters_and_selection,
+                                       make_s3_client, parse_s3_uri)
+
+
+class _CountingFilter(NameFilter):
+    """``path_filter`` at listing (#35), reporting without the input's name:
+    :meth:`NameFilter.report` logs the listing's label, which is a path."""
+
+    def report(self, where: str) -> None:
+        super().report("the input")
+
+
+def _s3_client(cfg: PdfReviewConfig):
+    return make_s3_client(region=cfg.aws_region, access_key=cfg.aws_access_key_id,
+                          secret_key=cfg.aws_secret_access_key,
+                          max_pool_connections=cfg.io_workers)
+
+
+def discover(cfg: PdfReviewConfig, s3_client=None) -> PdfDiscovery:
+    """Every PDF, archive and refusal under the input that ``exclude_dir``
+    and ``path_filter`` let through."""
+    selection = cfg.selection()
+    names = _CountingFilter(selection["terms"], selection["require_all"])
+    if cfg.is_s3_input:
+        bucket, prefix = parse_s3_uri(cfg.input_path)
+        return discover_pdfs(prefix, bucket=bucket, s3_client=s3_client,
+                             exclude_dir=cfg.exclude_dir, name_filter=names,
+                             probe=cfg.probe_magic, io_workers=cfg.io_workers)
+    return discover_pdfs(cfg.input_path, exclude_dir=cfg.exclude_dir, name_filter=names,
+                         probe=cfg.probe_magic, io_workers=cfg.io_workers)
+
+
+def select(cfg: PdfReviewConfig, discovery: PdfDiscovery) -> PdfDiscovery:
+    """*discovery* narrowed by the config's selection -- the path filter
+    again, then the index settings -- in the listing's order."""
+    selection = cfg.selection()
+    keys = apply_filters_and_selection(
+        [unit.key for unit in discovery.units], tuple(selection["terms"]),
+        selection["require_all"], selection["start_index"], selection["max_files"],
+        selection["indices"])
+    by_key = {unit.key: unit for unit in discovery.units}
+    return dataclasses.replace(discovery, units=tuple(by_key[key] for key in keys))
+
+
+def _input_is_listable(cfg: PdfReviewConfig) -> bool:
+    import os
+
+    return cfg.is_s3_input or bool(cfg.input_path and os.path.isdir(cfg.input_path))
+
+
+def dry_run(cfg: PdfReviewConfig, *, s3_client=None) -> dict:
+    """The preflight report and the counts, as a dict. Nothing scanned."""
+    report = cfg.validate()
+    counts: dict = {"report": report, "fingerprint": cfg.fingerprint()}
+    if not _input_is_listable(cfg):
+        return counts
+    if cfg.is_s3_input and s3_client is None:
+        s3_client = _s3_client(cfg)
+    found = discover(cfg, s3_client)
+    chosen = select(cfg, found)
+    counts["discovery"] = {
+        "listed": found.listed, "matched": found.matched,
+        "not_pdf_or_archive": len(found.unrecognised),
+        **{f"units_{kind}": n for kind, n in sorted(Counter(u.kind for u in found.units).items())},
+    }
+    counts["selected"] = dict(sorted(Counter(u.kind for u in chosen.units).items()))
+    counts["selected"]["units"] = len(chosen.units)
+    return counts
+
+
+def format_counts(counts: dict) -> str:
+    lines = [counts["report"].summary()]
+    for section in ("discovery", "selected"):
+        if section not in counts:
+            continue
+        lines.append(f"{section}:")
+        for key, value in counts[section].items():
+            lines.append(f"  {key:<28}{value:>10,}")
+    lines.append(f"settings fingerprint: {counts['fingerprint']}")
+    return "\n".join(lines)
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("input", help="a local folder or an s3:// prefix")
+    p.add_argument("--review-dir", required=True,
+                   help="where the review goes: local, outside every checkout")
+    p.add_argument("--exclude-dir", default=None)
+    p.add_argument("--no-probe", dest="probe_magic", action="store_false",
+                   help="on S3, do not read undecided keys' first bytes")
+    p.add_argument("--io-workers", type=int, default=32)
+    p.add_argument("--path-filter", action="append", default=[],
+                   help="keep paths containing this (repeatable)")
+    p.add_argument("--any-filter", dest="require_all_filters", action="store_false",
+                   help="keep a path matching any --path-filter, not all")
+    p.add_argument("--start-index", type=int, default=0)
+    p.add_argument("--max-files", type=int, default=None)
+    p.add_argument("--file-indices", default=None, help="e.g. 0,3,7")
+    p.add_argument("--aws-region", default="us-east-1")
+    p.add_argument("--census-s3", action="store_true",
+                   help="count pages before an S3 run (reads every object twice)")
+    p.add_argument("--resume", default=None, help="the run ID to resume")
+    for which in ("image", "text-layer", "metadata", "annotation"):
+        p.add_argument(f"--no-{which}-scan", dest=f"{which.replace('-', '_')}_scan",
+                       action="store_false")
+    p.add_argument("--dpi", type=int, default=200)
+    p.add_argument("--detect-all-text", action="store_true")
+    p.add_argument("--no-lean", dest="lean", action="store_false")
+    p.add_argument("--no-gliner", dest="use_gliner", action="store_false")
+    p.add_argument("--no-builtin-patterns", dest="use_builtin_patterns",
+                   action="store_false")
+    p.add_argument("--custom-pii-patterns", default=None, help="a JSON file of {name: regex}")
+    p.add_argument("--torch-threads", type=int, default=6)
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--max-pages-per-document", type=int, default=None)
+    p.add_argument("--max-file-bytes", type=int, default=None)
+    p.add_argument("--write-page-images", action="store_true")
+    p.add_argument("--strict", action="store_true")
+    return p
+
+
+def config_from_args(argv: Optional[List[str]] = None) -> PdfReviewConfig:
+    args = vars(_parser().parse_args(argv))
+    args["input_path"] = args.pop("input")
+    if args["max_file_bytes"] is None:
+        del args["max_file_bytes"]
+    return PdfReviewConfig(**args)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    cfg = config_from_args(argv)
+    counts = dry_run(cfg)
+    print(format_counts(counts))
+    return 1 if counts["report"].errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

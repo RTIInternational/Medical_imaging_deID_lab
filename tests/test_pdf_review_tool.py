@@ -1,0 +1,160 @@
+"""``tools/pdf_review.py`` -- the PDF review's dry run: preflight and counts.
+
+It grows with Phase 5 into the pipeline's command line; until the run exists
+it is the caller of the Phase 5 modules. What it must never do: print a
+path, a file name or anything read from a document, or load a model.
+"""
+from __future__ import annotations
+
+import importlib.util
+import logging
+import pathlib
+import shutil
+
+import pytest
+
+pytest.importorskip("pypdfium2")
+pytest.importorskip("pypdf")
+pytest.importorskip("reportlab")
+
+import pdf_corpus  # noqa: E402
+
+from deid_lab.pdf import memory  # noqa: E402
+
+TOOL = pathlib.Path(__file__).resolve().parents[1] / "tools" / "pdf_review.py"
+
+
+@pytest.fixture(scope="module")
+def tool():
+    spec = importlib.util.spec_from_file_location("pdf_review_tool", TOOL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(autouse=True)
+def plenty_of_memory(monkeypatch):
+    monkeypatch.setattr(memory, "available_memory", lambda: 10 ** 12)
+
+
+@pytest.fixture(scope="module")
+def synth(tmp_path_factory):
+    return pdf_corpus.synth_corpus(tmp_path_factory)
+
+
+@pytest.fixture
+def batch(synth, tmp_path):
+    """A private copy of the synthetic set in a folder with a revealing name."""
+    folder, manifest = synth
+    source = tmp_path / "Patient_Jane_Doe_batch"
+    shutil.copytree(folder, source)
+    return source, tmp_path / "review", manifest
+
+
+def _run(tool, capsys, *argv):
+    code = tool.main([str(a) for a in argv])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _names(folder: pathlib.Path):
+    names = {str(folder), folder.name}
+    for path in folder.rglob("*"):
+        names.update({path.name, path.stem})
+    return {n for n in names if len(n) > 3}
+
+
+class TestTheDryRun:
+    def test_it_counts_what_it_found_and_selected(self, tool, batch, capsys):
+        source, review, manifest = batch
+        code, out, _err = _run(tool, capsys, source, "--review-dir", review)
+        assert code == 0, out
+        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir",
+                                                     str(review)]))
+        units = len(manifest["documents"])
+        assert counts["discovery"]["listed"] == units + 1          # + manifest.json
+        assert counts["discovery"]["not_pdf_or_archive"] == 1
+        assert counts["discovery"]["units_archive"] == 3           # S8's three
+        # s8_misnamed.bin is a PDF by its first bytes; manifest.json is nothing
+        assert counts["discovery"]["units_pdf"] == units - 3
+        assert counts["selected"]["units"] == units
+        assert "selected:" in out and "checks passed" in out
+        assert "settings fingerprint:" in out
+
+    def test_the_selection_is_the_configs(self, tool, batch):
+        source, review, _ = batch
+        cfg = tool.config_from_args([str(source), "--review-dir", str(review),
+                                     "--path-filter", "s9_", "--max-files", "2"])
+        counts = tool.dry_run(cfg)
+        assert counts["discovery"]["matched"] == 3
+        assert counts["selected"] == {"pdf": 2, "units": 2}
+        chosen = tool.select(cfg, tool.discover(cfg))
+        assert [pathlib.Path(u.key).name for u in chosen.units] == [
+            "s9_owner_only.pdf", "s9_truncated.pdf"]
+
+    def test_an_error_is_exit_one(self, tool, batch, capsys):
+        source, review, _ = batch
+        code, out, _err = _run(tool, capsys, source, "--review-dir", review, "--dpi", "10")
+        assert code == 1
+        assert "invalid-dpi" in out
+
+    def test_an_input_that_is_not_a_folder_is_reported_not_listed(self, tool, tmp_path,
+                                                                    capsys):
+        code, out, _err = _run(tool, capsys, tmp_path / "nowhere", "--review-dir",
+                               tmp_path / "review")
+        assert code == 1
+        assert "input-not-a-folder" in out and "discovery:" not in out
+
+    def test_nothing_names_a_file(self, tool, batch, capsys, caplog):
+        source, review, _ = batch
+        caplog.set_level(logging.DEBUG)
+        code, out, err = _run(tool, capsys, source, "--review-dir", review,
+                              "--path-filter", "nothing-matches-this")
+        _run(tool, capsys, source, "--review-dir", review)
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        for name in _names(source):
+            assert name not in out and name not in err and name not in logged, name
+
+    def test_no_model_is_built(self, tool, batch, monkeypatch):
+        import deid_lab.redaction.ocr_pii as ocr_mod
+
+        def explode(*_args, **_kwargs):
+            raise AssertionError("a model was constructed during the dry run")
+
+        monkeypatch.setattr(ocr_mod.OCREngine, "__init__", explode)
+        monkeypatch.setattr(ocr_mod.PIIDetector, "__init__", explode)
+        source, review, _ = batch
+        tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
+
+
+class TestTheArguments:
+    def test_every_flag_reaches_the_config(self, tool, tmp_path):
+        cfg = tool.config_from_args([
+            "s3://bucket/prefix/", "--review-dir", str(tmp_path), "--exclude-dir", "/x/",
+            "--no-probe", "--io-workers", "8", "--path-filter", "a", "--path-filter", "b",
+            "--any-filter", "--start-index", "1", "--max-files", "2", "--file-indices",
+            "0,1", "--aws-region", "eu-west-1", "--census-s3", "--resume", "r",
+            "--no-image-scan", "--no-text-layer-scan", "--no-metadata-scan",
+            "--no-annotation-scan", "--dpi", "300", "--detect-all-text", "--no-lean",
+            "--no-gliner", "--no-builtin-patterns", "--custom-pii-patterns", "p.json",
+            "--torch-threads", "2", "--batch-size", "4", "--max-pages-per-document", "5",
+            "--max-file-bytes", "1000", "--write-page-images", "--strict"])
+        assert cfg.input_path == "s3://bucket/prefix/"
+        assert cfg.review_dir == str(tmp_path)
+        assert (cfg.exclude_dir, cfg.probe_magic, cfg.io_workers) == ("/x/", False, 8)
+        assert cfg.selection() == {"terms": ("a", "b"), "require_all": False,
+                                   "start_index": 1, "max_files": 2, "indices": "0,1"}
+        assert (cfg.aws_region, cfg.census_s3, cfg.resume) == ("eu-west-1", True, "r")
+        assert cfg.scans() == dict.fromkeys(cfg.scans(), False)
+        assert (cfg.dpi, cfg.detect_all_text, cfg.lean, cfg.use_gliner,
+                cfg.use_builtin_patterns, cfg.custom_pii_patterns) == (
+            300, True, False, False, False, "p.json")
+        assert (cfg.torch_threads, cfg.batch_size, cfg.max_pages_per_document,
+                cfg.max_file_bytes, cfg.write_page_images, cfg.strict) == (
+            2, 4, 5, 1000, True, True)
+
+    def test_the_defaults_are_the_configs(self, tool, tmp_path):
+        from deid_lab.pdf.config import PdfReviewConfig
+
+        cfg = tool.config_from_args(["in", "--review-dir", str(tmp_path)])
+        assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")

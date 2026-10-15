@@ -879,6 +879,9 @@ class TestSelectionIsReadInOnePlace:
         "RunConfig.selection": "the one reader",
         "RunConfig.__post_init__": "normalises path_filter to a tuple; "
                                    "does not select",
+        "PdfReviewConfig.selection": "the PDF pipeline's one reader (5-1)",
+        "PdfReviewConfig.__post_init__": "normalises path_filter to a tuple; "
+                                         "does not select",
     }
 
     def _readers(self, tree):

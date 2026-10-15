@@ -588,6 +588,7 @@ deid_lab/pdf/annotations.py          scan 4: comments, form fields, attachment n
 deid_lab/pdf/coverage.py             the places no scan reads yet, counted
 deid_lab/pdf/optional_content.py     which text sits in a layer pdfium hides
 deid_lab/pdf/memory.py               a memory budget for text detection: whole or tiled
+deid_lab/pdf/config.py               the review's settings, fingerprint and preflight checks
 
 deid_lab/pipeline/batch.py           job orchestration
 deid_lab/pipeline/archive_handler.py       local archives
