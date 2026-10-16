@@ -591,6 +591,7 @@ deid_lab/pdf/memory.py               a memory budget for text detection: whole o
 deid_lab/pdf/config.py               the review's settings, fingerprint and preflight checks
 deid_lab/pdf/census.py               pages counted before a run, no model loaded
 deid_lab/pdf/outcome.py              scan status and document outcome: when clean is clean
+deid_lab/pdf/image_scan.py           scan 1: each page image read by OCR, upright
 
 deid_lab/pipeline/batch.py           job orchestration
 deid_lab/pipeline/archive_handler.py       local archives
