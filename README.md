@@ -590,6 +590,7 @@ deid_lab/pdf/optional_content.py     which text sits in a layer pdfium hides
 deid_lab/pdf/memory.py               a memory budget for text detection: whole or tiled
 deid_lab/pdf/config.py               the review's settings, fingerprint and preflight checks
 deid_lab/pdf/census.py               pages counted before a run, no model loaded
+deid_lab/pdf/outcome.py              scan status and document outcome: when clean is clean
 
 deid_lab/pipeline/batch.py           job orchestration
 deid_lab/pipeline/archive_handler.py       local archives

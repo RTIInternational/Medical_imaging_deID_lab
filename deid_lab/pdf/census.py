@@ -36,6 +36,7 @@ from typing import Dict, Optional, Tuple
 from deid_lab.pdf.containers import ArchiveLimits
 from deid_lab.pdf.discover import PdfDiscovery
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
+from deid_lab.pdf.outcome import is_cut
 from deid_lab.pdf.records import KIND_ARCHIVE, MEMBER_TOO_LARGE, OK
 from deid_lab.pdf.source import iter_documents
 from deid_lab.pdf.workdir import WorkDir
@@ -121,7 +122,7 @@ class Census:
 
     def cut(self, limit: Optional[int]) -> Tuple[DocumentCensus, ...]:
         """The documents the page limit cuts short."""
-        return tuple(d for d in self.documents if d.pages_skipped(limit) > 0)
+        return tuple(d for d in self.documents if is_cut(d.page_count, limit))
 
     def over_size(self) -> Tuple[DocumentCensus, ...]:
         """Loose files over the limit, and archive members the walker refused."""

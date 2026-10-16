@@ -25,6 +25,7 @@ from typing import List, Optional
 from deid_lab.pdf.census import take_census
 from deid_lab.pdf.config import PdfReviewConfig
 from deid_lab.pdf.discover import PdfDiscovery, discover_pdfs
+from deid_lab.pdf.outcome import document_outcome, is_cut, scan_status
 from deid_lab.runner.discovery import (NameFilter, apply_filters_and_selection,
                                        make_s3_client, parse_s3_uri)
 
@@ -108,12 +109,41 @@ def dry_run(cfg: PdfReviewConfig, *, s3_client=None) -> dict:
         limit = cfg.max_pages_per_document
         valid = isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1
         counts["census"] = census.counts(limit if valid else None)
+        counts["before_scanning"] = predict(cfg, census, limit if valid else None)
     return counts
+
+
+#: The scans the page limit covers (Plan Rev. 10).
+_LIMITED = ("image", "text_layer")
+
+
+def predict(cfg: PdfReviewConfig, census, limit) -> dict:
+    """What the outcome rules already say before anything is scanned: each
+    document's outcome if every scan ran without an error and found nothing.
+    A document incomplete here cannot be reported clean whatever the scans
+    find. Counts by reason only."""
+    enabled = cfg.scans()
+    off = [name for name, on in enabled.items() if not on]
+    reasons: Counter = Counter()
+    complete = 0
+    for doc in census.documents:
+        cut = is_cut(doc.page_count, limit)
+        statuses = {name: scan_status(on, doc.opened, 0, (), cut and name in _LIMITED)
+                    for name, on in enabled.items()}
+        outcome = document_outcome(
+            statuses=statuses, findings=0, scans_off=off, problems=doc.problems,
+            open_error=doc.error_kind, too_large=doc.too_large, source_status=doc.status)
+        complete += outcome.complete
+        reasons.update(outcome.incomplete_reasons)
+    result = {"can_be_complete": complete,
+              "cannot_be_complete": len(census.documents) - complete}
+    result.update((f"reason_{reason}", n) for reason, n in sorted(reasons.items()))
+    return result
 
 
 def format_counts(counts: dict) -> str:
     lines = [counts["report"].summary()]
-    for section in ("discovery", "selected", "census"):
+    for section in ("discovery", "selected", "census", "before_scanning"):
         if section not in counts:
             continue
         lines.append(f"{section}:")

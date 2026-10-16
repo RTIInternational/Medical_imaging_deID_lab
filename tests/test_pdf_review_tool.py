@@ -89,6 +89,37 @@ class TestTheDryRun:
         assert counts["census"]["will_not_open"] == 2
         assert counts["census"]["in_archives"] == 3
 
+    def test_it_says_what_cannot_be_clean_before_scanning(self, tool, batch, capsys):
+        source, review, manifest = batch
+        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir",
+                                                     str(review)]))
+        before = counts["before_scanning"]
+        assert before == {"can_be_complete": counts["census"]["documents_opened"],
+                          "cannot_be_complete": 3, "reason_corrupt": 1,
+                          "reason_encrypted": 1, "reason_not_pdf": 1}
+        limited = tool.dry_run(tool.config_from_args([
+            str(source), "--review-dir", str(review), "--max-pages-per-document", "1",
+            "--no-annotation-scan"]))["before_scanning"]
+        assert limited["can_be_complete"] == 0
+        assert limited.get("reason_scan_off:annotations") == len(manifest["documents"])
+        assert limited.get("reason_page_limit") == sum(
+            1 for d in manifest["documents"]
+            if d["is_pdf"] and not d["expected_error"] and len(d["pages"]) > 1) > 0
+        code, out, _err = _run(tool, capsys, source, "--review-dir", review)
+        assert "before_scanning:" in out and "cannot_be_complete" in out
+
+    def test_pypdf_failing_alone_cannot_be_complete(self, tool, synth, tmp_path):
+        folder, _ = synth
+        source = tmp_path / "in"
+        source.mkdir()
+        (source / "a.pdf").write_bytes(
+            pdf_corpus.tail_cut((folder / "s1_baseline.pdf").read_bytes()))
+        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir",
+                                                     str(tmp_path / "review")]))
+        assert counts["census"]["metadata_unreadable"] == 1
+        assert counts["before_scanning"] == {"can_be_complete": 0, "cannot_be_complete": 1,
+                                             "reason_metadata_unreadable": 1}
+
     def test_the_page_limit_reaches_the_census(self, tool, batch):
         source, review, _ = batch
         counts = tool.dry_run(tool.config_from_args([
