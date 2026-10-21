@@ -182,6 +182,58 @@ class TestTheDryRun:
         tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
 
 
+class TestCountingAttachments:
+    """``--count-attachments``: every document opened again, its attached
+    files read the way the run will (5-5), counted by kind and status."""
+
+    @pytest.fixture
+    def folder(self, tmp_path):
+        from pdf_containers_fixtures import std_zip, tiny_pdf
+        from test_pdf_attachments import attach
+
+        inner = attach(tiny_pdf("inner"), document=[("Jane_Doe_note.txt", b"no data")])
+        parent = attach(tiny_pdf("parent"), document=[
+            ("Jane_Doe_inner.pdf", inner), ("Doe_bundle.zip", std_zip([("Doe_z.pdf", tiny_pdf())])),
+            ("Doe_labs.txt", b"no data")])
+        source = tmp_path / "Patient_Jane_Doe_batch"
+        source.mkdir()
+        (source / "Jane_Doe_visit.pdf").write_bytes(parent)
+        (source / "Doe_plain.pdf").write_bytes(tiny_pdf("plain"))
+        return source, tmp_path / "review"
+
+    def test_off_by_default(self, tool, folder):
+        source, review = folder
+        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
+        assert "attachments" not in counts and "not_scanned" not in counts
+
+    def test_attachments_are_counted_by_kind_and_status(self, tool, folder):
+        source, review = folder
+        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]),
+                              attachments=True)
+        assert counts["attachments"] == {"documents_read": 4, "archive_ok": 1,
+                                         "entry_not_pdf": 2, "pdf_ok": 2}
+        assert counts["not_scanned"] == {"attachment_contents": 2}
+        assert not (review / ".deid_pdf_work").exists()
+
+    def test_the_flag_names_nothing(self, tool, folder, capsys, caplog):
+        source, review = folder
+        caplog.set_level(logging.DEBUG)
+        code, out, err = _run(tool, capsys, source, "--review-dir", review,
+                              "--count-attachments")
+        assert code == 0, out
+        assert "attachments:" in out and "not_scanned:" in out and "pdf_ok" in out
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        for name in _names(source) | {"Jane_Doe_inner", "Doe_bundle", "Doe_labs", "Doe_z",
+                                      "Jane_Doe_note"}:
+            assert name not in out and name not in err and name not in logged, name
+
+    def test_the_flag_is_not_a_setting(self, tool, tmp_path):
+        from deid_lab.pdf.config import PdfReviewConfig
+
+        cfg = tool.config_from_args(["in", "--review-dir", str(tmp_path), "--count-attachments"])
+        assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")
+
+
 class FakeS3:
     """A listing and get_object, recording every call."""
 

@@ -39,6 +39,13 @@ place                       what is counted
                             cannot see an image or scan there
 ==========================  ===================================================
 
+``attachments_scanned=True`` is for a run that reads attachments as
+documents of their own (:mod:`~deid_lab.pdf.attachments`, Phase 5-5): an
+attached PDF, ZIP or tar (by :func:`~deid_lab.pdf.discover.sniff`) is then
+scanned or recorded, so ``attachment_pdfs`` is never listed and
+``attachment_contents`` counts only the attachments whose bytes nothing
+reads (text, images, 7z, RAR...). The default keeps the Phase 4a answer.
+
 pdfium gives the attachment count, the trailer ends, the XFA packets and the
 document scripts; pypdf the rest. When pypdf could not read the document
 (METADATA_UNREADABLE), the pypdf places cannot be counted and a linearized
@@ -51,10 +58,11 @@ import ctypes
 import re
 from collections import Counter
 from dataclasses import dataclass
-from typing import Iterable, Tuple
+from typing import Iterable, Optional, Tuple
 
 import pypdfium2.raw as pdfium_c
 
+from .discover import sniff
 from .document import PdfDocumentHandle
 from .optional_content import OptionalContent
 
@@ -88,8 +96,21 @@ def _is_pdf(data: bytes) -> bool:
     return b"%PDF-" in data[:_HEAD]
 
 
+#: What :func:`~deid_lab.pdf.discover.sniff` calls the attachments that are
+#: read when attachments are scanned: PDFs, and the archives walked for theirs.
+_READ_KINDS = frozenset({"pdf", "zip", "tar", "compressed"})
+
+
+def _attachment_place(head: bytes, scanned: bool) -> Optional[str]:
+    """Where an attachment with this *head* is counted, or ``None`` when a
+    run that scans attachments reads it."""
+    if scanned:
+        return None if sniff(head) in _READ_KINDS else "attachment_contents"
+    return "attachment_pdfs" if _is_pdf(head) else "attachment_contents"
+
+
 # ──────────────────────────────────────────────────────────────── pdfium ──
-def _document_attachments(pdf) -> Counter:
+def _document_attachments(pdf, scanned: bool) -> Counter:
     counts = Counter()
     for index in range(pdfium_c.FPDFDoc_GetAttachmentCount(pdf)):
         attachment = pdfium_c.FPDFDoc_GetAttachment(pdf, index)
@@ -100,7 +121,9 @@ def _document_attachments(pdf) -> Counter:
             buffer = ctypes.create_string_buffer(size.value)
             pdfium_c.FPDFAttachment_GetFile(attachment, buffer, size.value, ctypes.byref(size))
             head = buffer.raw[:_HEAD]
-        counts["attachment_pdfs" if _is_pdf(head) else "attachment_contents"] += 1
+        place = _attachment_place(head, scanned)
+        if place is not None:
+            counts[place] += 1
     return counts
 
 
@@ -174,7 +197,7 @@ def _fields(form) -> Iterable:
             stack.extend(_resolved(field.get("/Kids")) or [])
 
 
-def _from_pypdf(reader) -> Counter:
+def _from_pypdf(reader, scanned: bool) -> Counter:
     counts = Counter()
     root = reader.trailer["/Root"].get_object()
     open_action = root.get("/OpenAction")
@@ -194,7 +217,9 @@ def _from_pypdf(reader) -> Counter:
                 embedded = _resolved(_resolved(spec.get("/EF")).get("/F")) \
                     if hasattr(spec, "get") and spec.get("/EF") is not None else None
                 head = embedded.get_data()[:_HEAD] if embedded is not None else b""
-                counts["attachment_pdfs" if _is_pdf(head) else "attachment_contents"] += 1
+                place = _attachment_place(head, scanned)
+                if place is not None:
+                    counts[place] += 1
     form = _resolved(root.get("/AcroForm"))
     if hasattr(form, "get"):
         on_pages = {ref.idnum for page in reader.pages
@@ -224,12 +249,14 @@ def _head(reader) -> bytes:
         return b""
 
 
-def not_scanned(handle: PdfDocumentHandle) -> Tuple[NotScanned, ...]:
+def not_scanned(handle: PdfDocumentHandle, *,
+                attachments_scanned: bool = False) -> Tuple[NotScanned, ...]:
     """The places in *handle*'s document no scan reads, each with a count
-    above zero, in :data:`PLACES` order. See the module docstring."""
+    above zero, in :data:`PLACES` order. See the module docstring;
+    *attachments_scanned* for a run that reads attachments (5-5)."""
     pdf, reader = handle.pdfium, handle.pypdf          # raise if closed
     counts = Counter()
-    counts.update(_document_attachments(pdf))
+    counts.update(_document_attachments(pdf, attachments_scanned))
     revisions = pdfium_c.FPDF_GetTrailerEnds(pdf, None, 0) - 1
     if reader is not None and linearized(_head(reader)):
         revisions -= 1
@@ -237,5 +264,5 @@ def not_scanned(handle: PdfDocumentHandle) -> Tuple[NotScanned, ...]:
     counts["xfa_datasets"] = _xfa_datasets(pdf)
     counts["javascript"] = max(pdfium_c.FPDFDoc_GetJavaScriptActionCount(pdf), 0)
     if reader is not None:
-        counts.update(_from_pypdf(reader))
+        counts.update(_from_pypdf(reader, attachments_scanned))
     return tuple(NotScanned(place, counts[place]) for place in PLACES if counts[place] > 0)

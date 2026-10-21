@@ -10,6 +10,13 @@ document opened with pdfium and pypdf to count its pages (on S3 only with
 ``--census-s3``) -- and prints the preflight report and **counts only** -- never a path, a file name or anything read from a
 document. Exit status 1 when the preflight has an error, else 0.
 
+``--count-attachments`` also opens every document again and reads its
+attached files the way the run will (:mod:`deid_lab.pdf.attachments`):
+attached PDFs opened in turn, attached archives walked, within the same
+depth and size limits -- and counts them by kind and status, with the places
+no scan will read (:func:`deid_lab.pdf.coverage.not_scanned`). Off by
+default: it reads every document a second time.
+
 It loads no model and scans nothing: the run itself is Phase 5-6, which
 grows this tool into the PDF pipeline's command line. Until then it is the
 caller the dead-exports rule needs for the Phase 5 modules.
@@ -22,12 +29,20 @@ import sys
 from collections import Counter
 from typing import List, Optional
 
+from deid_lab.pdf.attachments import iter_attachments
 from deid_lab.pdf.census import take_census
 from deid_lab.pdf.config import PdfReviewConfig
+from deid_lab.pdf.containers import ArchiveBudget
+from deid_lab.pdf.coverage import not_scanned
 from deid_lab.pdf.discover import PdfDiscovery, discover_pdfs
+from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
 from deid_lab.pdf.outcome import document_outcome, is_cut, scan_status
+from deid_lab.pdf.records import KIND_PDF, OK
+from deid_lab.pdf.source import iter_documents
+from deid_lab.pdf.workdir import WorkDir
 from deid_lab.runner.discovery import (NameFilter, apply_filters_and_selection,
                                        make_s3_client, parse_s3_uri)
+from deid_lab.utils.run_stamp import new_run_id
 
 
 class _CountingFilter(NameFilter):
@@ -81,11 +96,12 @@ def _input_is_listable(cfg: PdfReviewConfig) -> bool:
 _NO_WORK_FOLDER = {"review-dir-in-repository", "no-review-dir", "review-dir-is-s3"}
 
 
-def dry_run(cfg: PdfReviewConfig, *, s3_client=None) -> dict:
+def dry_run(cfg: PdfReviewConfig, *, s3_client=None, attachments: bool = False) -> dict:
     """The preflight report and the counts, as a dict. Nothing scanned.
 
     The census runs when the input can be listed and the review folder can
-    hold its work files; the report then includes checks 15-19.
+    hold its work files; the report then includes checks 15-19. With
+    *attachments*, every counted document's attachments too (a second read).
     """
     report = cfg.validate()
     counts: dict = {"report": report, "fingerprint": cfg.fingerprint()}
@@ -110,7 +126,62 @@ def dry_run(cfg: PdfReviewConfig, *, s3_client=None) -> dict:
         valid = isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1
         counts["census"] = census.counts(limit if valid else None)
         counts["before_scanning"] = predict(cfg, census, limit if valid else None)
+        if attachments:
+            counts["attachments"], counts["not_scanned"] = count_attachments(
+                cfg, chosen, s3_client=s3_client)
     return counts
+
+
+#: The work folder of the attachment count, beside the census's.
+_ATTACHMENTS_SUFFIX = "_attachments"
+
+
+def count_attachments(cfg: PdfReviewConfig, chosen: PdfDiscovery, *, s3_client=None):
+    """``(attachments, not_scanned)``: every selected document opened, its
+    attached files read as the run will, counted as ``<kind>_<status>``
+    (plus ``documents_read``), and the places no scan reads, summed.
+
+    ⚠️ Each listed key gets its own byte budget here, which its archive walk
+    in :func:`iter_documents` does not share -- that budget is internal to
+    the walk. The runner (5-6) must pass one budget to both.
+    """
+    limits = cfg.archive_limits
+    found: Counter = Counter()
+    places: Counter = Counter()
+    budgets: dict = {}
+    with WorkDir(cfg.review_dir, f"{new_run_id()}{_ATTACHMENTS_SUFFIX}") as work:
+        for item in iter_documents(chosen, work=work, s3_client=s3_client, limits=limits):
+            record = item.record
+            if record.kind != KIND_PDF or record.status != OK or item.payload is None:
+                continue
+            if len(record.chain) == 1 and (record.size or 0) > limits.max_member_bytes:
+                continue                    # too_large: the run will not open it
+            budget = budgets.setdefault(record.chain[0], ArchiveBudget(limits))
+            _read_attachments(item, work, budget, found, places)
+    result = {"documents_read": found.pop("documents_read", 0)}
+    result.update(sorted(found.items()))
+    return result, dict(sorted(places.items()))
+
+
+def _read_attachments(item, work, budget, found: Counter, places: Counter) -> None:
+    """Open one PDF, count what no scan reads in it, and read its
+    attachments -- each attached PDF in turn, closed before the next."""
+    payload = item.payload
+    try:
+        handle = PdfDocumentHandle.open(payload.data if payload.data is not None
+                                        else payload.path)
+    except PdfOpenError:
+        return                              # the census counted it as won't open
+    with handle:
+        found["documents_read"] += 1
+        places.update({n.place: n.count
+                       for n in not_scanned(handle, attachments_scanned=True)})
+        for child in iter_attachments(handle, chain=item.record.chain,
+                                      positions=item.record.positions, work=work,
+                                      budget=budget):
+            found[f"{child.record.kind}_{child.record.status}"] += 1
+            if child.record.kind == KIND_PDF and child.record.status == OK:
+                _read_attachments(child, work, budget, found, places)
 
 
 #: The scans the page limit covers (Plan Rev. 10).
@@ -143,7 +214,8 @@ def predict(cfg: PdfReviewConfig, census, limit) -> dict:
 
 def format_counts(counts: dict) -> str:
     lines = [counts["report"].summary()]
-    for section in ("discovery", "selected", "census", "before_scanning"):
+    for section in ("discovery", "selected", "census", "before_scanning", "attachments",
+                    "not_scanned"):
         if section not in counts:
             continue
         lines.append(f"{section}:")
@@ -189,20 +261,33 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--max-file-bytes", type=int, default=None)
     p.add_argument("--write-page-images", action="store_true")
     p.add_argument("--strict", action="store_true")
+    # the tool's own options -- not settings of a run
+    p.add_argument("--count-attachments", action="store_true",
+                   help="also read every document's attachments and count them "
+                        "(reads every document a second time)")
     return p
 
 
-def config_from_args(argv: Optional[List[str]] = None) -> PdfReviewConfig:
+#: Arguments that are the tool's, not the config's.
+_TOOL_OPTIONS = ("count_attachments",)
+
+
+def _parse(argv: Optional[List[str]]):
     args = vars(_parser().parse_args(argv))
+    options = {name: args.pop(name) for name in _TOOL_OPTIONS}
     args["input_path"] = args.pop("input")
     if args["max_file_bytes"] is None:
         del args["max_file_bytes"]
-    return PdfReviewConfig(**args)
+    return PdfReviewConfig(**args), options
+
+
+def config_from_args(argv: Optional[List[str]] = None) -> PdfReviewConfig:
+    return _parse(argv)[0]
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    cfg = config_from_args(argv)
-    counts = dry_run(cfg)
+    cfg, options = _parse(argv)
+    counts = dry_run(cfg, attachments=options["count_attachments"])
     print(format_counts(counts))
     return 1 if counts["report"].errors else 0
 
