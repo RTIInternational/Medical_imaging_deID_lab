@@ -17,6 +17,12 @@ depth and size limits -- and counts them by kind and status, with the places
 no scan will read (:func:`deid_lab.pdf.coverage.not_scanned`). Off by
 default: it reads every document a second time.
 
+It also prints what the run's audit would record about the machine --
+library versions read from package metadata, thread settings, the memory
+free (:func:`deid_lab.pdf.review_audit.environment`) -- and the keys of the
+audit's ``run_start`` record. It writes no audit: an audit in the review
+folder is what a resume looks for.
+
 It loads no model and scans nothing: the run itself is Phase 5-6, which
 grows this tool into the PDF pipeline's command line. Until then it is the
 caller the dead-exports rule needs for the Phase 5 modules.
@@ -38,6 +44,7 @@ from deid_lab.pdf.discover import PdfDiscovery, discover_pdfs
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
 from deid_lab.pdf.outcome import document_outcome, is_cut, scan_status
 from deid_lab.pdf.records import KIND_PDF, OK
+from deid_lab.pdf.review_audit import environment, run_start_record
 from deid_lab.pdf.source import iter_documents
 from deid_lab.pdf.workdir import WorkDir
 from deid_lab.runner.discovery import (NameFilter, apply_filters_and_selection,
@@ -104,7 +111,8 @@ def dry_run(cfg: PdfReviewConfig, *, s3_client=None, attachments: bool = False) 
     *attachments*, every counted document's attachments too (a second read).
     """
     report = cfg.validate()
-    counts: dict = {"report": report, "fingerprint": cfg.fingerprint()}
+    counts: dict = {"report": report, "fingerprint": cfg.fingerprint(),
+                    "environment": _environment()}
     if not _input_is_listable(cfg) or _NO_WORK_FOLDER & {f.check for f in report.errors}:
         return counts
     if cfg.is_s3_input and s3_client is None:
@@ -121,6 +129,8 @@ def dry_run(cfg: PdfReviewConfig, *, s3_client=None, attachments: bool = False) 
     census = take_census(chosen, review_dir=cfg.review_dir, s3_client=s3_client,
                          limits=cfg.archive_limits, count_pages=cfg.counts_pages)
     counts["report"] = cfg.validate(census=census)
+    counts["audit_run_start"] = sorted(run_start_record(
+        cfg, unit_keys=[unit.key for unit in chosen.units], census=census))
     if census.counted:
         limit = cfg.max_pages_per_document
         valid = isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1
@@ -130,6 +140,20 @@ def dry_run(cfg: PdfReviewConfig, *, s3_client=None, attachments: bool = False) 
             counts["attachments"], counts["not_scanned"] = count_attachments(
                 cfg, chosen, s3_client=s3_client)
     return counts
+
+
+def _environment() -> dict:
+    """What the run's audit records about the machine (5-7), flattened for
+    printing: versions, thread settings, the memory free. No model loaded."""
+    env = environment()
+    flat = {key: value for key, value in env["versions"].items()
+            if key != "opencv_distributions"}
+    flat["opencv_distributions"] = ", ".join(
+        f"{name} {version}" for name, version in env["versions"]["opencv_distributions"].items())
+    flat.update(env["threads"])
+    available = env["memory_available_bytes"]
+    flat["memory_available_gb"] = None if available is None else round(available / 1e9, 1)
+    return flat
 
 
 #: The work folder of the attachment count, beside the census's.
@@ -221,6 +245,11 @@ def format_counts(counts: dict) -> str:
         lines.append(f"{section}:")
         for key, value in counts[section].items():
             lines.append(f"  {key:<28}{value:>10,}")
+    lines.append("environment:")
+    for key, value in counts["environment"].items():
+        lines.append(f"  {key:<28}{value if value is not None else '-'}")
+    if "audit_run_start" in counts:
+        lines.append(f"audit run_start keys: {', '.join(counts['audit_run_start'])}")
     lines.append(f"settings fingerprint: {counts['fingerprint']}")
     return "\n".join(lines)
 

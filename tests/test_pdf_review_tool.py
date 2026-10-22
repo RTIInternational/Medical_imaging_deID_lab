@@ -182,6 +182,33 @@ class TestTheDryRun:
         tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
 
 
+class TestTheAudit:
+    """5-7: what the run's audit would record at its start -- the keys, and
+    the environment -- printed without writing an audit."""
+
+    def test_the_run_start_keys_and_the_environment(self, tool, batch, capsys):
+        from deid_lab.pdf.review_audit import run_start_record
+
+        source, review, _ = batch
+        cfg = tool.config_from_args([str(source), "--review-dir", str(review)])
+        counts = tool.dry_run(cfg)
+        assert counts["audit_run_start"] == sorted(run_start_record(cfg, unit_keys=[]))
+        assert {"page_limit", "threads", "versions", "memory_policy"} <= set(
+            counts["audit_run_start"])
+        env = counts["environment"]
+        assert {"python", "pypdf", "pdfium", "torch", "paddleocr", "gliner", "cpu_count",
+                "omp_num_threads", "torch_threads", "memory_available_gb"} <= set(env)
+        code, out, _err = _run(tool, capsys, source, "--review-dir", review)
+        assert "environment:" in out and "audit run_start keys:" in out
+        assert "page_limit" in out
+        assert not list(review.glob("*audit*")), "a dry run writes no audit"
+
+    def test_the_environment_without_an_input(self, tool, tmp_path, capsys):
+        code, out, _err = _run(tool, capsys, tmp_path / "nowhere", "--review-dir",
+                               tmp_path / "review")
+        assert code == 1 and "environment:" in out and "audit run_start keys:" not in out
+
+
 class TestCountingAttachments:
     """``--count-attachments``: every document opened again, its attached
     files read the way the run will (5-5), counted by kind and status."""
