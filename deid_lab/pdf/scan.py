@@ -16,6 +16,8 @@ returns a :class:`ScanResult` and never prints:
 ``read_counts``
     How much was read -- pages, lines, values -- so "no rows" can be told
     apart from "nothing read".
+``pages``
+    One row per page, where the scan keeps a page ledger (scan 1, 4b-3).
 """
 from __future__ import annotations
 
@@ -50,9 +52,14 @@ class ScanError:
 
 @dataclass(frozen=True)
 class ScanResult:
+    """``pages`` (4b-3, additive): one row per page of the document, for the
+    scans that keep a page ledger -- the image scan's
+    ``IMAGE_PAGE_COLUMNS``; empty for the others."""
+
     rows: Tuple[Dict[str, object], ...]
     errors: Tuple[ScanError, ...]
     read_counts: Dict[str, int] = field(default_factory=dict)
+    pages: Tuple[Dict[str, object], ...] = ()
 
 
 def finding_fields(text: str, findings: PiiFindings) -> List[Dict[str, object]]:

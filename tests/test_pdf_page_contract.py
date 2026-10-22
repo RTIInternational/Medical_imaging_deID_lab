@@ -70,12 +70,47 @@ def _annotation_scan(handle, pages):
     return [row["page_number"] for row in result.rows]
 
 
+class _ReadsEveryLine:
+    """An OCR engine for the image scan (4b-3): three wide regions on any
+    image, each read as an MRN line -- confidently enough that orientation
+    stops at 0 degrees -- so every scanned page has rows."""
+
+    REGIONS = [(60.0, 80.0, 400.0, 100.0), (60.0, 120.0, 400.0, 140.0),
+               (60.0, 160.0, 400.0, 180.0)]
+
+    def __init__(self, **kwargs):
+        pass
+
+    def detect_text_regions(self, image):
+        return list(self.REGIONS)
+
+    def detect_text_quads(self, image):
+        return [((x0, y0), (x1, y0), (x1, y1), (x0, y1)) for x0, y0, x1, y1 in self.REGIONS]
+
+    def recognize_crops(self, crops):
+        return [("Scanned line MRN 22618841", 0.97)] * len(crops)
+
+    def release_workspace(self):
+        pass
+
+
+def _image_scan(handle, pages):
+    from deid_lab.pdf.image_scan import scan_image
+    from deid_lab.pdf.ocr_engines import OcrEngineCache
+
+    result = scan_image(handle, DETECTOR, OcrEngineCache(factory=_ReadsEveryLine),
+                        pages=pages, dpi=72)
+    assert result.errors == ()
+    return [row["page_number"] for row in result.rows]
+
+
 #: name -> function(handle, pages) returning the page number of every result,
 #: in order. A scan's results must name only listed pages.
 SCANS = {
     "read_text_lines": _text_layer,
     "scan_text_layer": _text_layer_scan,
     "scan_annotations": _annotation_scan,
+    "scan_image": _image_scan,
 }
 
 

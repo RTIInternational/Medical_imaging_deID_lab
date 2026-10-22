@@ -72,26 +72,35 @@ the page's own median, so a dark or yellowed scan is judged by its paper.
 from __future__ import annotations
 
 import difflib
+import logging
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
-from ..redaction.ocr_pii import OCRFailed
+from ..redaction.ocr_pii import OCRFailed, PiiFindings, needs_gliner
+from .document import PdfDocumentHandle
 from .geometry import PageGeometry
 from .memory import MemoryPolicy, Quad
 from .ocr_engines import OcrEngineCache
-from .orient import PageOrientation, upright_pixels
-from .render import PageImage
+from .orient import PageOrientation, orient_page, upright_pixels
+from .pages import check_page_numbers
+from .render import PageError, PageImage, iter_page_images
+from .scan import (FINDING_COLUMNS, GLINER_FAILED, ScanError, ScanResult, finding_fields,
+                   gliner_failures)
 
 __all__ = [
-    "INK_DELTA", "INK_MIN_FRACTION", "LOW_CONFIDENCE", "MERGE_OVERLAP", "MERGE_SIMILARITY",
-    "OcrBox", "OcrReading", "PageReading", "ReadingFailed", "ink_fraction", "merge_readings",
-    "read_page",
+    "IMAGE_PAGE_COLUMNS", "IMAGE_SCAN_COLUMNS", "INK_DELTA", "INK_MIN_FRACTION",
+    "LOW_CONFIDENCE", "MERGE_OVERLAP", "MERGE_SIMILARITY", "OCR_FAILED", "OcrBox",
+    "OcrReading", "PageReading", "ReadingFailed", "ink_fraction", "merge_readings",
+    "read_page", "scan_image",
 ]
+
+logger = logging.getLogger(__name__)
 
 #: A pixel this many grey levels darker than the page's median is ink.
 INK_DELTA = 16
@@ -109,6 +118,8 @@ TEXT = "text"
 INK_NO_TEXT = "ink_no_text"
 NO_TEXT = "no_text"
 ERROR = "error"
+NOT_SCANNED = "not_scanned"
+STATES = (TEXT, INK_NO_TEXT, NO_TEXT, ERROR, NOT_SCANNED)
 
 Box = Tuple[float, float, float, float]
 
@@ -419,3 +430,233 @@ def read_page(page: PageImage, engines: OcrEngineCache, orientation: PageOrienta
         policy.after_page(engines)
     return _summary(page, orientation, readings, empty, done, ink,
                     time.perf_counter() - started, failed=False)
+
+
+# ──────────────────────────────────────────────────────── the scan (4b-3) ──
+#: One row per finding (and, with ``detect_all_text``, per box without one).
+#: ``px_*`` are pixels of the page as rendered at ``dpi`` (the DPI used);
+#: ``x0..y1`` PDF points. ``rotations_read`` is ``;``-joined. ``gliner`` is
+#: ``ran``, ``skipped`` (the lean rule kept every reading of the box from
+#: GLiNER), ``failed`` or ``off`` (no model). Of
+#: :data:`~deid_lab.pdf.scan.FINDING_COLUMNS`, ``start``/``end`` index
+#: ``text`` -- or are blank when the finding came from another rotation's
+#: reading merged into the box; ``matched`` is then that reading's text.
+IMAGE_SCAN_COLUMNS = ("page_number", "box_number", "text", "confidence", "rotation",
+                      "rotations_read", "readings_merged", "dpi", "px_x0", "px_y0", "px_x1",
+                      "px_y1", "x0", "y0", "x1", "y1", "gliner") + FINDING_COLUMNS
+
+#: One row per page of the document, these keys in this order on every row
+#: -- blank where unknown, as on an error or a page not scanned: the image
+#: scan's ``pages.csv`` columns. ``clean`` is True only for a page read in
+#: full (``text`` or ``no_text``) with no finding and no GLiNER failure.
+#: The memory plan's ``ledger_fields()``, the reading, orientation's
+#: ``PageOrientation.as_row()`` (``state`` as ``orientation_state``), and
+#: every timing last, each named ``*_seconds``, so a ledger that must be
+#: identical between runs can leave them out (Phase 5).
+IMAGE_PAGE_COLUMNS = (
+    "page_number", "image_state", "clean", "dpi_requested", "dpi_used",
+    "det_mode", "det_side_used", "det_reduced", "tiles", "det_est_mb",
+    "rotations_scanned", "readings", "boxes", "empty_readings", "low_confidence_boxes",
+    "merged", "ink_fraction", "findings", "gliner_skipped", "gliner_failed", "torch_threads",
+    "rotation", "orientation_state", "margin", "flagged", "reason", "vertical_fraction",
+    "text_regions", "boxes_recognised", "candidates_scored", "orientation_scores",
+    "early_exit", "first_candidate_confidence", "scan_rotations",
+    "orientation_seconds", "ocr_seconds", "pii_seconds")
+
+#: ScanError.kind when OCR failed on a page.
+OCR_FAILED = "ocr_failed"
+
+_TALLIES = ("boxes", "readings", "merged", "empty_readings", "low_confidence_boxes",
+            "findings", "gliner_skipped", "gliner_failed")
+
+
+def _blank_page_row(number: int, state: str) -> Dict[str, object]:
+    row: Dict[str, object] = {column: "" for column in IMAGE_PAGE_COLUMNS}
+    row.update(page_number=number, image_state=state, clean=False)
+    return row
+
+
+def _orientation_fields(orientation: PageOrientation) -> Dict[str, object]:
+    fields = orientation.as_row()
+    fields.pop("page_number")
+    fields["orientation_state"] = fields.pop("state")
+    return fields
+
+
+def _normal(matched: str) -> str:
+    plain = re.sub(r"\W+", "", matched).casefold()
+    return plain or matched.casefold()
+
+
+def _gliner_state(found: Sequence[PiiFindings], gliner_on: bool) -> str:
+    if not gliner_on:
+        return "off"
+    if any(f.gliner_error for f in found):
+        return "failed"
+    if any(f.gliner_ran for f in found):
+        return "ran"
+    return "skipped"
+
+
+def _rounded(value: Optional[float], places: int = 2) -> Optional[float]:
+    return None if value is None else round(float(value), places)
+
+
+def _root(exc: BaseException) -> str:
+    """The type name of the innermost cause: the engine's own error."""
+    while exc.__cause__ is not None:
+        exc = exc.__cause__
+    return type(exc).__name__
+
+
+def _box_rows(page_number: int, number: int, box: OcrBox, dpi: int,
+              by_text: Dict[str, PiiFindings], gliner_on: bool,
+              detect_all_text: bool) -> Tuple[List[Dict[str, object]], int]:
+    """The rows for one box, and how many of them are findings."""
+    found = [by_text[r.text] for r in box.readings]
+    px, pt = box.pixels, box.points
+    base = {"page_number": page_number, "box_number": number, "text": box.text,
+            "confidence": _rounded(box.confidence, 4), "rotation": box.rotation,
+            "rotations_read": ";".join(str(r) for r in box.rotations_read),
+            "readings_merged": box.readings_merged, "dpi": dpi,
+            "px_x0": _rounded(px[0], 1), "px_y0": _rounded(px[1], 1),
+            "px_x1": _rounded(px[2], 1), "px_y1": _rounded(px[3], 1),
+            "x0": _rounded(pt[0]), "y0": _rounded(pt[1]),
+            "x1": _rounded(pt[2]), "y1": _rounded(pt[3]),
+            "gliner": _gliner_state(found, gliner_on)}
+    # One row per distinct label + normalised match, over every reading
+    # merged into the box: the kept reading's first, each in its own order.
+    findings: Dict[Tuple[str, str], Dict[str, object]] = {}
+    for index, (reading, result) in enumerate(zip(box.readings, found)):
+        for fields in finding_fields(reading.text, result):
+            key = (fields["label"], _normal(fields["matched"]))
+            if key in findings:
+                continue
+            if index:                       # offsets into another reading's text
+                fields.update(start=None, end=None)
+            findings[key] = fields
+    if findings:
+        return [{**base, **fields} for fields in findings.values()], len(findings)
+    if detect_all_text:
+        return [{**base, **{column: None for column in FINDING_COLUMNS}}], 0
+    return [], 0
+
+
+def scan_image(handle: PdfDocumentHandle, detector, engines: OcrEngineCache, *,
+               pages: Optional[Sequence[int]] = None, dpi: int = 200,
+               detect_all_text: bool = False, lean: bool = True,
+               memory_policy: Optional[MemoryPolicy] = None,
+               batch_size: int = 16) -> ScanResult:
+    """Scan 1: every listed page's image, read by OCR and checked for PII.
+
+    Page by page, in the order of *pages* (``None``: every page; checked by
+    ``check_page_numbers`` through ``iter_page_images``): render at *dpi*;
+    plan detection under *memory_policy* (``MemoryPolicy()`` when None);
+    orient (:func:`~deid_lab.pdf.orient.orient_page`, on the policy's one
+    engine); read (:func:`read_page`); then one batched
+    :meth:`~deid_lab.redaction.ocr_pii.PIIDetector.find_pii_many` call for
+    every distinct reading on the page -- ``gliner_for=needs_gliner`` when
+    *lean* -- and one row per finding (:data:`IMAGE_SCAN_COLUMNS`), plus one
+    per box without a finding when *detect_all_text* (off by default, as in
+    the DICOM pipeline).
+
+    ``ScanResult.pages`` holds one :data:`IMAGE_PAGE_COLUMNS` row per page
+    of the document: the listed pages in order, then the others, ascending,
+    as ``not_scanned``. Nothing reads as clean that was not read: a page that
+    will not render is a :class:`~deid_lab.pdf.scan.ScanError` of its kind,
+    state ``error``; an OCR failure is :data:`OCR_FAILED` (the exception's
+    type only), state ``error``, keeping the rows of the rotations read
+    before it; GLiNER failing is :data:`~deid_lab.pdf.scan.GLINER_FAILED`, as
+    in scan 2. ``read_counts``: pages by state (``pages_<state>``),
+    ``pages_clean``, ``boxes_flagged`` and the page rows' tallies. Logs carry
+    counts only.
+
+    Nothing of pdfium's is open while OCR runs: ``iter_page_images`` closes
+    each page before yielding it.
+    """
+    policy = memory_policy if memory_policy is not None else MemoryPolicy()
+    rendered = iter_page_images(handle, dpi=dpi, pages=pages)      # checks *pages* now
+    listed = set(check_page_numbers(pages, handle.page_count))
+    gliner_on = bool(getattr(detector, "use_gliner", False)
+                     and getattr(detector, "model", None) is not None)
+    rows: List[Dict[str, object]] = []
+    errors: List[ScanError] = []
+    page_rows: List[Dict[str, object]] = []
+    for item in rendered:
+        if isinstance(item, PageError):
+            errors.append(ScanError(item.page_number, item.kind.value, item.detail))
+            row = _blank_page_row(item.page_number, ERROR)
+            row["dpi_requested"] = dpi
+            page_rows.append(row)
+            continue
+        row = _blank_page_row(item.page_number, ERROR)
+        row.update(dpi_requested=item.dpi_requested, dpi_used=item.dpi_used,
+                   **policy.plan(*item.pixels.shape[:2]).ledger_fields())
+        try:
+            orientation = orient_page(item, engines, limit=policy.engine_limit)
+        except OCRFailed as exc:
+            policy.after_page(engines)
+            errors.append(ScanError(item.page_number, OCR_FAILED,
+                                    f"OCR failed during orientation ({_root(exc)})"))
+            page_rows.append(row)
+            continue
+        row.update(_orientation_fields(orientation))
+        failure: Optional[ReadingFailed] = None
+        try:
+            reading = read_page(item, engines, orientation, policy=policy)
+        except ReadingFailed as exc:
+            failure, reading = exc, exc.partial
+            errors.append(ScanError(item.page_number, OCR_FAILED,
+                                    f"OCR failed at rotation {exc.rotation} ({_root(exc)})"))
+
+        texts = list(dict.fromkeys(r.text for box in reading.boxes for r in box.readings))
+        started = time.perf_counter()
+        results = (detector.find_pii_many(texts, batch_size=batch_size,
+                                          gliner_for=needs_gliner if lean else None)
+                   if texts else [])
+        pii_seconds = time.perf_counter() - started
+        by_text = dict(zip(texts, results))
+        page_findings = 0
+        for number, box in enumerate(reading.boxes, start=1):
+            box_rows, found = _box_rows(item.page_number, number, box, item.dpi_used,
+                                        by_text, gliner_on, detect_all_text)
+            rows.extend(box_rows)
+            page_findings += found
+        failed = gliner_failures(results)
+        if failed:
+            errors.append(ScanError(
+                item.page_number, GLINER_FAILED,
+                f"GLiNER failed on {sum(failed.values())} of {len(texts)} text(s) "
+                f"({', '.join(sorted(failed))}); the regex patterns alone were applied"))
+        state = ERROR if failure is not None else reading.state
+        row.update(
+            image_state=state,
+            clean=state in (TEXT, NO_TEXT) and page_findings == 0 and not failed,
+            rotations_scanned=";".join(str(r) for r in reading.rotations_scanned),
+            readings=reading.readings, boxes=len(reading.boxes),
+            empty_readings=reading.empty_readings, low_confidence_boxes=reading.low_confidence,
+            merged=reading.merged, ink_fraction=round(reading.ink_fraction, 6),
+            findings=page_findings,
+            gliner_skipped=sum(gliner_on and f.chunks == 0 and not f.gliner_error
+                               for f in results),
+            gliner_failed=sum(failed.values()),
+            torch_threads=next((f.torch_threads for f in results
+                                if f.torch_threads is not None), ""),
+            ocr_seconds=round(reading.ocr_seconds, 3), pii_seconds=round(pii_seconds, 3))
+        page_rows.append(row)
+        logger.info("Image scan: page %d %s, %d box(es), %d finding(s)", item.page_number,
+                    state, len(reading.boxes), page_findings)
+    page_rows.extend(_blank_page_row(number, NOT_SCANNED)
+                     for number in range(1, handle.page_count + 1) if number not in listed)
+
+    counts: Counter = Counter({f"pages_{state}": 0 for state in STATES})
+    counts.update({key: 0 for key in _TALLIES + ("pages_clean", "boxes_flagged")})
+    for row in page_rows:
+        counts[f"pages_{row['image_state']}"] += 1
+        counts["pages_clean"] += row["clean"] is True
+        for key in _TALLIES:
+            counts[key] += row[key] or 0
+    counts["boxes_flagged"] = len({(r["page_number"], r["box_number"]) for r in rows
+                                   if r["label"] is not None})
+    return ScanResult(rows=tuple(rows), errors=tuple(errors), read_counts=dict(counts),
+                      pages=tuple(page_rows))

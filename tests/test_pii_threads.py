@@ -18,8 +18,10 @@ count set once -- or set after the call -- is caught.
 **Which texts.** ``find_pii_many(gliner_for=)`` sends a text to GLiNER only
 when the predicate accepts it; a rejected text keeps its pattern spans and is
 recorded as not read by GLiNER (not as a failure). The predicate is asked
-once per distinct text. :func:`_needs_gliner` is the PDF image scan's rule:
-at least two letters, or at least four digits (``4/5/66``, ``555-O155``).
+once per distinct text. :func:`needs_gliner` is the PDF image scan's rule:
+at least two letters, or at least four digits (``4/5/66``, ``555-O155``),
+or a ``/`` between digits (``5/08``, ``4 / 5``; operator, 2026-10-13, made
+public with its caller, the image scan, in 4b-3).
 
 No real model loads here except in the ``models`` tests at the end.
 """
@@ -33,7 +35,7 @@ import pytest
 
 from deid_lab.redaction import ocr_pii
 from deid_lab.redaction.ocr_pii import PIIDetector, PiiFindings, set_torch_threads
-from deid_lab.redaction.ocr_pii import _needs_gliner as needs_gliner
+from deid_lab.redaction.ocr_pii import needs_gliner
 from test_find_pii import StubGliner, _detector
 
 
@@ -292,14 +294,26 @@ class TestGlinerFor:
 class TestNeedsGliner:
     @pytest.mark.parametrize("text", ["ab", "a1b", "AB", "Dr", "José", "李明",
                                       "1234", "4/5/1966", "555-O155", "4/5/66",
-                                      "12 34", "123-45-6789", "(919) 555-0155", "LVEF 55%"])
+                                      "12 34", "123-45-6789", "(919) 555-0155", "LVEF 55%",
+                                      "5/08", "4/5", "12/8", "1/2", "4 / 5", "4 /5", "x 3/4"])
     def test_yes(self, text):
         assert needs_gliner(text) is True
 
     @pytest.mark.parametrize("text", ["", "   ", "a", "1a", "a 1 2", "123", "1.2.3",
-                                      "12", "3.5", "x12", "#3", "12/8", "%%--//"])
+                                      "12", "3.5", "x12", "#3", "%%--//", "5.08", "2.13",
+                                      "4-5", "5 08", "/5", "4/", "1:2", "4\\5"])
     def test_no(self, text):
         assert needs_gliner(text) is False
+
+    def test_a_slash_between_digits_goes_to_gliner(self):
+        """Decision 3 (2026-10-13): GLiNER calls ``5/08`` a date and no
+        pattern does, so a short string with a ``/`` between digits -- spaces
+        allowed around it -- is read; a plain decimal like ``5.08`` is not."""
+        assert (needs_gliner("5/08"), needs_gliner("5.08")) == (True, False)
+        assert (needs_gliner("4 / 5"), needs_gliner("4  /  5"), needs_gliner("4/ 5")) == (
+            True, True, True)
+        assert (needs_gliner("4/x"), needs_gliner("x/5"), needs_gliner("/")) == (
+            False, False, False)
 
     def test_the_boundaries(self):
         assert (needs_gliner("a"), needs_gliner("ab")) == (False, True)
@@ -335,7 +349,11 @@ NUMERIC_TABLE = (
 #: hold them. Likely measurements, possibly European dates; whether such
 #: shapes should reach GLiNER is the operator's decision. A subset, not an
 #: equality: at 0.51 the score can cross the threshold either way.
+#: Decided 2026-10-13 (decision 3): accepted for plain decimals; a ``/``
+#: between digits goes to GLiNER, so ``5/08`` (also called a date) agrees.
 LEAN_DIFFERS_ON = ("5.08", "2.13")
+#: Slash shapes outside the 56-string table that must now agree.
+SLASH_SHAPES = ("5/08", "4/5", "4 / 5", "12/8")
 
 
 def test_the_table_has_what_the_plan_names():
@@ -421,3 +439,12 @@ class TestWithTheRealModels:
         skipped = [t for t, f in zip(NUMERIC_TABLE, lean) if f.chunks == 0]
         assert skipped == [t for t in NUMERIC_TABLE if not needs_gliner(t)]
         assert all(f.gliner_ran for f in every)
+
+    def test_a_slash_between_digits_agrees(self, ocr_then_gliner):
+        """``5/08`` reaches GLiNER under the lean rule too, so both rules
+        decide it the same way, whatever GLiNER decides."""
+        _engine, detector = ocr_then_gliner
+        every = detector.find_pii_many(list(SLASH_SHAPES))
+        lean = detector.find_pii_many(list(SLASH_SHAPES), gliner_for=needs_gliner)
+        assert [f.spans for f in lean] == [f.spans for f in every]
+        assert all(f.gliner_ran for f in lean)

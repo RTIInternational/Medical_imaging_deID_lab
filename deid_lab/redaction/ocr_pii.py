@@ -1011,8 +1011,13 @@ def set_torch_threads(n: int) -> Optional[int]:
     return previous
 
 
-def _needs_gliner(text: str) -> bool:
-    """Is *text* worth GLiNER's time? At least two letters, or at least four digits.
+#: A ``/`` between two digits, spaces allowed around it (``5/08``, ``4 / 5``).
+_DIGIT_SLASH_DIGIT = re.compile(r"\d\s*/\s*\d")
+
+
+def needs_gliner(text: str) -> bool:
+    """Is *text* worth GLiNER's time? At least two letters, or at least four
+    digits, or a ``/`` between digits.
 
     The PDF image scan's ``gliner_for`` rule (PDF pipeline, 4b): a box with
     fewer than two letters -- ``12``, ``3.5``, ``#3`` -- gets the regex
@@ -1023,19 +1028,20 @@ def _needs_gliner(text: str) -> bool:
 
     ⚠️ Not zero everywhere: real GLiNER calls the bare decimals ``5.08`` and
     ``2.13`` (and ``1.04``, ``3.14``, ``5/08``) "date" just over its
-    threshold, and this rule skips them (measured in 4b-1; see
-    ``tests/test_pii_threads.py``).
+    threshold (measured in 4b-1; see ``tests/test_pii_threads.py``). Decided
+    2026-10-13: a short string with a ``/`` between digits -- ``5/08``,
+    ``4/5``, ``4 / 5`` -- goes to GLiNER (it reads like a date); plain
+    decimals like ``5.08`` still do not.
 
     Letters and digits are Unicode's (``str.isalpha`` / ``str.isdecimal``), so
     a name in any script reaches the model. They are counted apart: ``a12``
     is one letter and two digits, and is not enough.
 
-    Private until its caller exists: nothing in the package passes it yet
-    (the text layer keeps reading every line), and ``test_dead_exports``
-    fails a public name nothing calls. The wave-2 image scan makes it public
-    with that caller.
+    Its caller is :func:`deid_lab.pdf.image_scan.scan_image` (``lean=True``,
+    the default); the text layer reads every line.
     """
-    return sum(map(str.isalpha, text)) >= 2 or sum(map(str.isdecimal, text)) >= 4
+    return (sum(map(str.isalpha, text)) >= 2 or sum(map(str.isdecimal, text)) >= 4
+            or _DIGIT_SLASH_DIGIT.search(text) is not None)
 
 
 class PIIDetector:
@@ -1404,7 +1410,7 @@ class PIIDetector:
 
         *gliner_for* (4b-1), when given, is asked once per distinct non-blank
         text whether GLiNER should read it -- the PDF image scan passes
-        :func:`_needs_gliner`. A text it rejects never reaches the model: its
+        :func:`needs_gliner`. A text it rejects never reaches the model: its
         findings are the pattern spans, with ``chunks=0``,
         ``gliner_ran=False`` and no ``gliner_error`` (not asked is not
         failed). None, the default, sends every text.

@@ -155,3 +155,86 @@ class TestCounts:
 
     def test_not_a_folder(self, tool, tmp_path, capsys):
         assert tool.main([str(tmp_path / "missing")]) == 2
+
+
+# ──────────────────────────────────────────────────────── --detect (4b-3) ──
+@pytest.fixture
+def stub_detector(tool, monkeypatch):
+    """GLiNER that finds the name "Maria"; records how the tool asked for it."""
+    from test_find_pii import StubGliner, _detector
+
+    asked = []
+
+    def build(use_gliner):
+        asked.append(use_gliner)
+        return _detector(StubGliner(names=["Maria"]), torch_threads=6)
+
+    monkeypatch.setattr(tool, "_detector", build)
+    return asked
+
+
+class TestDetect:
+    def test_the_detector_reads_with_six_threads(self, tool):
+        assert tool._detector(use_gliner=False).torch_threads == 6
+
+    def test_counts(self, tool, synth, factory, stub_detector):
+        folder, manifest = synth
+        detector = tool._detector(True)
+        summary = tool.survey_detect(folder, detector, engines=tool.OcrEngineCache())
+        pages = _pages(manifest)
+        assert summary["image_states"]["text"] == pages
+        scan = summary["scan"]
+        assert (scan["pages_scanned"], scan["boxes"], scan["boxes_flagged"]) == (
+            pages, 2 * pages, pages)
+        assert scan["pages_flagged"] == pages and scan["pages_clean"] == 0
+        assert summary["labels"] == {"name": pages}
+        assert summary["flags_per_box"] == 0.5 and summary["flags_per_page"] == 1.0
+        assert summary["torch_threads"] in ({}, {"6": pages})       # {} without torch
+        assert sum(v["pages"] for v in summary["seconds_by_boxes"].values()) == pages
+        assert summary["seconds_by_boxes"]["under_40_boxes"]["pages"] == pages
+
+    def test_pages_not_asked_for_are_counted_not_scanned(self, tool, synth, factory,
+                                                         stub_detector):
+        folder, manifest = synth
+        summary = tool.survey_detect(folder, tool._detector(True), pages=[1],
+                                     engines=tool.OcrEngineCache())
+        opened = [d for d in manifest["documents"]
+                  if d["file"].endswith(".pdf") and not d["expected_error"]]
+        assert summary["scan"]["pages_scanned"] == len(opened)
+        assert summary["image_states"]["not_scanned"] == sum(len(d["pages"]) - 1
+                                                             for d in opened)
+
+    def test_out_writes_the_rows_and_page_rows(self, tool, synth, factory, stub_detector,
+                                               tmp_path, capsys):
+        import csv
+        import json
+
+        folder, manifest = synth
+        out = tmp_path / "out"
+        assert tool.main([str(folder), "--detect", "--documents", "1", "--out", str(out)]) == 0
+        printed = capsys.readouterr().out
+        assert "Maria" not in printed and "flags per box" in printed
+        with open(out / "image_pages.csv", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            assert reader.fieldnames == ["document", *tool.IMAGE_PAGE_COLUMNS]
+            pages = list(reader)
+        with open(out / "image_scan.csv", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            assert reader.fieldnames == ["document", *tool.IMAGE_SCAN_COLUMNS]
+            rows = list(reader)
+        first = sorted(p.name for p in folder.iterdir() if p.suffix.lower() == ".pdf")[0]
+        assert {p["document"] for p in pages} == {first}
+        assert rows and {r["matched"] for r in rows} == {"Maria"}
+        assert json.loads((out / "pdf_image_scan_summary.json").read_text())["scan"]
+        assert stub_detector == [True]
+
+    def test_no_gliner(self, tool, synth, factory, stub_detector):
+        folder, _manifest = synth
+        assert tool.main([str(folder), "--detect", "--no-gliner", "--documents", "1"]) == 0
+        assert stub_detector == [False]
+
+    def test_out_inside_a_checkout_is_refused(self, tool, synth, factory, capsys):
+        folder, _manifest = synth
+        inside = pathlib.Path(__file__).resolve().parent / "image_scan_out"
+        assert tool.main([str(folder), "--detect", "--out", str(inside)]) == 2
+        assert not inside.exists()
