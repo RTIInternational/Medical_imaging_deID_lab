@@ -651,6 +651,42 @@ class OCREngine:
                 raise OCRFailed(f"Text detection failed: {e}") from e
             return []
 
+    def detect_text_quads(self, image: np.ndarray) -> List[Tuple[Tuple[float, float], ...]]:
+        """Where text is on *image*, as PaddleOCR's quadrilaterals.
+
+        :meth:`detect_text_regions` with the four corners kept -- in
+        PaddleOCR's order, top-left, top-right, bottom-right, bottom-left --
+        rather than reduced to their extremes, so a slanted line can be cut
+        out along its own slant (PDF pipeline 4b-2b: an axis-aligned crop of
+        a line skewed 2.6 degrees takes in its neighbours). Each corner is
+        ``(x, y)`` in pixels of *image*, Python floats.
+
+        Same call, same failures: ``[]`` for no text; a failure ``[]``
+        (logged at ERROR) unless ``strict``, when it raises
+        :class:`OCRFailed` with the original exception as ``__cause__``. A
+        quadrilateral without four corners is a failure. Not used by the
+        DICOM path.
+        """
+        if self.ocr is None:
+            logger.warning("OCR not available, skipping text detection")
+            if self.strict:
+                raise OCRFailed("OCR engine not available")
+            return []
+        try:
+            raw = self.ocr.ocr(self._to_bgr(image), det=True, rec=False, cls=False)
+            quads: List[Tuple[Tuple[float, float], ...]] = []
+            for page in (raw or []):
+                for points in (page or []):
+                    if len(points) != 4:
+                        raise ValueError(f"a text region with {len(points)} corners")
+                    quads.append(tuple((float(p[0]), float(p[1])) for p in points))
+            return quads
+        except Exception as e:
+            logger.error("Error during text detection: %s", e)
+            if self.strict:
+                raise OCRFailed(f"Text detection failed: {e}") from e
+            return []
+
     def recognize_crops(
         self, crops: List[np.ndarray]
     ) -> List[Tuple[str, Optional[float]]]:

@@ -44,6 +44,9 @@ So, the policy (operator-approved 2026-10-13, canvas added in 4b-M):
   moved back to end at the far edge -- **plus one overview pass**: the whole
   page scaled down to fit the canvas. The boxes are merged (:func:`_merge`,
   rules below) into one list in pixels of the page.
+* :meth:`MemoryPolicy.detect_quads` (4b-2b) is the same passes with each
+  region's quadrilateral kept, for the image scan to cut slanted lines
+  along their slant; the merge rules decide on the quads' bounding boxes.
 * After each page, :meth:`MemoryPolicy.after_page` releases every engine's
   temporary memory (:meth:`OCREngine.release_workspace`).
 * Recognition runs in calls of at most six crops, and the recogniser's
@@ -130,6 +133,8 @@ SHARED_HEIGHT = 0.5
 OVERVIEW_COVERED = 0.5
 
 Box = Tuple[float, float, float, float]
+#: Four ``(x, y)`` corners: top-left, top-right, bottom-right, bottom-left.
+Quad = Tuple[Tuple[float, float], ...]
 #: ``(x0, y0, x1, y1)`` in whole pixels of the page, end-exclusive.
 Window = Tuple[int, int, int, int]
 
@@ -275,6 +280,30 @@ class MemoryPolicy:
         overview = engine.detect_text_regions(on_canvas(small, plan.canvas))
         return _merge(plan, per_window, overview)
 
+    def detect_quads(self, cache: OcrEngineCache, pixels: np.ndarray,
+                     plan: DetectionPlan) -> Tuple[Quad, ...]:
+        """:meth:`detect` with each region's quadrilateral kept (4b-2b):
+        ``OCREngine.detect_text_quads`` on the same passes, the same merge
+        rules decided on the quads' bounding boxes. Corners are in pixels of
+        *pixels*; a line joined across a tile edge is the rectangle of its
+        pieces. Same order as :meth:`detect`, whose boxes are these quads'
+        bounding boxes."""
+        if tuple(pixels.shape[:2]) != (plan.height, plan.width):
+            raise ValueError(f"the plan is for {plan.height} x {plan.width} pixels, "
+                             f"not {pixels.shape[0]} x {pixels.shape[1]}")
+        engine = cache.for_limit(plan.det_limit_side_len)
+
+        def found(image: np.ndarray):
+            return [(_quad_box(q), q) for q in engine.detect_text_quads(image)]
+
+        if plan.mode == WHOLE:
+            return tuple(engine.detect_text_quads(on_canvas(pixels, plan.canvas)))
+        per_window = [found(on_canvas(pixels[y0:y1, x0:x1], plan.canvas))
+                      for x0, y0, x1, y1 in plan.windows]
+        small = cv2.resize(pixels, plan.overview_size, interpolation=cv2.INTER_AREA)
+        overview = found(on_canvas(small, plan.canvas))
+        return tuple(quad for _box, quad in _merge_items(plan, per_window, overview))
+
     def after_page(self, cache: OcrEngineCache) -> None:
         """Release the temporary memory of every engine *cache* holds."""
         for engine in cache.engines:
@@ -337,27 +366,56 @@ def _cut(box: Box, window: Window, width: int, height: int) -> bool:
 def _merge(plan: DetectionPlan, per_window: Sequence[Sequence[Box]],
            overview: Sequence[Box]) -> Tuple[Box, ...]:
     """One list of boxes from the tiles and the overview; see the module docstring."""
-    whole: List[Tuple[Box, int]] = []
-    cut: List[Box] = []
+    items = _merge_items(plan, [[(box, None) for box in regions] for regions in per_window],
+                         [(box, None) for box in overview])
+    return tuple(box for box, _quad in items)
+
+
+def _quad_box(quad: Quad) -> Box:
+    xs, ys = [p[0] for p in quad], [p[1] for p in quad]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _rectangle(box: Box) -> Quad:
+    x0, y0, x1, y1 = box
+    return ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+
+
+def _merge_items(plan: DetectionPlan, per_window, overview) -> List[Tuple[Box, Optional[Quad]]]:
+    """:func:`_merge` on ``(box, quad)`` pairs (4b-2b): the rules decide on
+    the boxes, in pixels of the page; each kept box keeps its quad (None
+    when there is none). Pieces joined across a tile edge become one box,
+    and their quad the rectangle of it. *per_window* is in each tile's
+    pixels, *overview* in the overview's; both are moved to the page here."""
+    def moved(quad: Optional[Quad], dx: float, dy: float, sx: float = 1.0,
+              sy: float = 1.0) -> Optional[Quad]:
+        if quad is None:
+            return None
+        return tuple((float(x) / sx + dx, float(y) / sy + dy) for x, y in quad)
+
+    whole: List[Tuple[Box, int, Optional[Quad]]] = []
+    cut: List[Tuple[Box, Optional[Quad]]] = []
     for index, (window, regions) in enumerate(zip(plan.windows, per_window)):
-        for x0, y0, x1, y1 in regions:
+        for (x0, y0, x1, y1), quad in regions:
             box = (float(x0) + window[0], float(y0) + window[1],
                    float(x1) + window[0], float(y1) + window[1])
+            quad = moved(quad, window[0], window[1])
             if _cut(box, window, plan.width, plan.height):
-                cut.append(box)
+                cut.append((box, quad))
             else:
-                whole.append((box, index))
+                whole.append((box, index, quad))
 
     # 1. one box seen whole by two tiles: keep the larger
-    kept: List[Tuple[Box, int]] = []
-    for box, index in sorted(whole, key=lambda item: (-_area(item[0]), item[0][1], item[0][0])):
+    kept: List[Tuple[Box, int, Optional[Quad]]] = []
+    for box, index, quad in sorted(whole, key=lambda item: (-_area(item[0]), item[0][1],
+                                                            item[0][0])):
         if not any(other != index and _overlap_area(box, k) >= DUPLICATE_OVERLAP * _area(box)
-                   for k, other in kept):
-            kept.append((box, index))
-    boxes = [box for box, _index in kept]
+                   for k, other, _q in kept):
+            kept.append((box, index, quad))
+    items: List[Tuple[Box, Optional[Quad]]] = [(box, quad) for box, _index, quad in kept]
 
     # 2. a piece of a box another tile saw whole
-    pieces = [c for c in cut if not any(_inside(c, w) for w in boxes)]
+    pieces = [(c, q) for c, q in cut if not any(_inside(c, w) for w, _q in items)]
 
     # 3. pieces of one line, joined
     joined = True
@@ -365,26 +423,28 @@ def _merge(plan: DetectionPlan, per_window: Sequence[Sequence[Box]],
         joined = False
         for i in range(len(pieces)):
             for j in range(i + 1, len(pieces)):
-                if _one_line(pieces[i], pieces[j]):
-                    a, b = pieces[i], pieces[j]
-                    pieces[i] = (min(a[0], b[0]), min(a[1], b[1]),
-                                 max(a[2], b[2]), max(a[3], b[3]))
+                if _one_line(pieces[i][0], pieces[j][0]):
+                    (a, qa), (b, _qb) = pieces[i], pieces[j]
+                    union = (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+                    pieces[i] = (union, None if qa is None else _rectangle(union))
                     del pieces[j]
                     joined = True
                     break
             if joined:
                 break
-    boxes.extend(pieces)
+    items.extend(pieces)
 
     # 4. the overview fills in what the tiles did not see
     sx = plan.overview_size[0] / plan.width
     sy = plan.overview_size[1] / plan.height
-    wide = [(float(x0) / sx, float(y0) / sy, float(x1) / sx, float(y1) / sy)
-            for x0, y0, x1, y1 in overview]
-    wide = [o for o in wide if _covered(o, boxes) < OVERVIEW_COVERED]
-    boxes = [b for b in boxes if not any(_inside(b, o) for o in wide)]
-    boxes.extend(wide)
-    return tuple(sorted(boxes, key=lambda b: (b[1], b[0], b[3], b[2])))
+    wide = [((float(x0) / sx, float(y0) / sy, float(x1) / sx, float(y1) / sy),
+             moved(quad, 0.0, 0.0, sx, sy))
+            for (x0, y0, x1, y1), quad in overview]
+    boxes = [box for box, _q in items]
+    wide = [(o, q) for o, q in wide if _covered(o, boxes) < OVERVIEW_COVERED]
+    items = [(b, q) for b, q in items if not any(_inside(b, o) for o, _q in wide)]
+    items.extend(wide)
+    return sorted(items, key=lambda item: (item[0][1], item[0][0], item[0][3], item[0][2]))
 
 
 def available_memory() -> Optional[int]:

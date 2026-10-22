@@ -9,26 +9,30 @@ Reading a page (:func:`read_page`, 4b-2)
 For each rotation in ``orientation.scan_rotations``:
 
 1. **Detect** on the upright copy (:func:`~deid_lab.pdf.orient.upright_pixels`)
-   through the memory policy (:meth:`~deid_lab.pdf.memory.MemoryPolicy.detect`):
-   one fixed canvas per pass, whole or tiles plus an overview.
-2. **Recognise** each region, cropped from the upright copy, with
-   :meth:`~deid_lab.redaction.ocr_pii.OCREngine.recognize_crops` -- in calls of
-   at most six crops, the recogniser's memory cleared after every call. The
-   page is already upright, so the angle classifier is not used. All on the
-   one shared engine, ``engines.for_limit(policy.engine_limit)``.
-3. **Map** each box through ``page.geometry.upright(rotation)`` to PDF user
-   space (points), and from there to pixels of the page **as rendered**.
+   through the memory policy
+   (:meth:`~deid_lab.pdf.memory.MemoryPolicy.detect_quads`): one fixed canvas
+   per pass, whole or tiles plus an overview, each region's quadrilateral
+   kept.
+2. **Cut** each line out along its quadrilateral (a perspective warp, as
+   PaddleOCR's full path does, 4b-2b) and **recognise** the crops with
+   :meth:`~deid_lab.redaction.ocr_pii.OCREngine.recognize_crops`, handed over
+   sorted by width over height and the readings put back in order -- in
+   calls of at most six crops, the recogniser's memory cleared after every
+   call. The page is already upright, so the angle classifier is not used.
+   All on the one shared engine, ``engines.for_limit(policy.engine_limit)``.
+3. **Map** each quadrilateral's bounding box through
+   ``page.geometry.upright(rotation)`` to PDF user space (points), and from
+   there to pixels of the page **as rendered**.
 
-⚠️ Measured against PaddleOCR's full path (detect, angle classifier,
-recognise, on the uncanvassed page) on 75 corpus pages, 4b-2: the same text
-on 85.6% of its 4,582 boxes (overlap >= half, text >= 80% alike), not the
-99% asked for; the same share of the text layer's words on the 28 pages that
-have one (0.820 both); 102 of the full path's 539 distinct findings not
-matched exactly and 104 found that it missed; peak commit 5.7 GB against
-13.6. The boxes are **axis-aligned**, so a skewed line's crop takes in its
-neighbours: on corpus 02 (skewed about 2.6 degrees) 50 of 82 boxes agree.
-Cutting each line along its own quadrilateral instead brings that to 75 of
-82 (86.6% overall). Awaiting the operator's decision before 4b-3.
+Why this path (measured on 75 corpus pages in 4b-2, decided 2026-10-16):
+against PaddleOCR's full path on the page as it is, the same share of the
+text layer's words on the 28 pages that have one (0.820 both), about as
+many findings (541 to 539, each finding ~100 the other missed), and a peak
+commit of 5.7 GB against 13.6. Box-for-box agreement is 85.6%, mostly OCR
+jitter on noisy typewriting -- not the 99% first asked for; the operator
+dropped that rule. Axis-aligned crops read a skewed line with its
+neighbours (corpus 02, 2.6 degrees: 50 of 82 boxes agreed); quadrilateral
+crops, 75 of 82.
 
 A reading with no letter or digit (``"-- :"``, ``"~"``) is counted as an
 empty reading -- ink OCR could not read -- and kept as no box. A reading
@@ -78,7 +82,7 @@ import numpy as np
 
 from ..redaction.ocr_pii import OCRFailed
 from .geometry import PageGeometry
-from .memory import MemoryPolicy
+from .memory import MemoryPolicy, Quad
 from .ocr_engines import OcrEngineCache
 from .orient import PageOrientation, upright_pixels
 from .render import PageImage
@@ -272,9 +276,59 @@ def _has_text(text: str) -> bool:
     return any(ch.isalnum() for ch in text or "")
 
 
-def _crop(image: np.ndarray, region: Box) -> np.ndarray:
-    x0, y0, x1, y1 = region
-    return image[max(0, int(y0)):max(0, int(y1) + 1), max(0, int(x0)):max(0, int(x1) + 1)]
+def _clockwise(quad: Quad) -> np.ndarray:
+    """The corners as top-left, top-right, bottom-right, bottom-left
+    (PaddleOCR's ``order_points_clockwise``): the two leftmost by y, the
+    two rightmost by y."""
+    points = np.array(quad, dtype=np.float32).reshape(4, 2)
+    by_x = points[np.argsort(points[:, 0], kind="stable")]
+    left = by_x[:2][np.argsort(by_x[:2, 1], kind="stable")]
+    right = by_x[2:][np.argsort(by_x[2:, 1], kind="stable")]
+    return np.array([left[0], right[0], right[1], left[1]], dtype=np.float32)
+
+
+def _warp_crop(image: np.ndarray, quad: Quad) -> np.ndarray:
+    """The line inside *quad*, cut out along its slant and laid flat -- what
+    PaddleOCR's full path reads (``get_rotate_crop_image``): a perspective
+    warp to a rectangle as wide as the quad's longer top/bottom edge and as
+    tall as its longer side, edges replicated; a result at least 1.5 times
+    taller than wide is turned a quarter counter-clockwise, as PaddleOCR
+    does, so vertical text is read along its length."""
+    corners = _clockwise(quad)
+    width = int(max(np.linalg.norm(corners[0] - corners[1]),
+                    np.linalg.norm(corners[2] - corners[3])))
+    height = int(max(np.linalg.norm(corners[0] - corners[3]),
+                     np.linalg.norm(corners[1] - corners[2])))
+    if width < 1 or height < 1:
+        return np.zeros((0, 0, 3), dtype=np.uint8)
+    target = np.array([[0, 0], [width, 0], [width, height], [0, height]], dtype=np.float32)
+    matrix = cv2.getPerspectiveTransform(corners, target)
+    crop = cv2.warpPerspective(np.ascontiguousarray(image), matrix, (width, height),
+                               borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_CUBIC)
+    if crop.shape[0] / crop.shape[1] >= 1.5:
+        crop = np.rot90(crop)
+    return crop
+
+
+def _read_in_width_order(engine, crops: List[np.ndarray]):
+    """``engine.recognize_crops`` with the crops sorted by width over height,
+    as PaddleOCR's own recogniser batches them -- each call of six then pads
+    to a similar width (the 1040 took 51 s a page in detection order, 25 s
+    in PaddleOCR's) -- and the readings put back in the crops' order."""
+    order = sorted(range(len(crops)),
+                   key=lambda i: crops[i].shape[1] / max(1, crops[i].shape[0]))
+    got = engine.recognize_crops([crops[i] for i in order])
+    if len(got) != len(crops):
+        return got
+    readings: List = [None] * len(crops)
+    for position, index in enumerate(order):
+        readings[index] = got[position]
+    return readings
+
+
+def _quad_box(quad: Quad) -> Box:
+    xs, ys = [p[0] for p in quad], [p[1] for p in quad]
+    return (min(xs), min(ys), max(xs), max(ys))
 
 
 def _to_pixels(geometry: PageGeometry, points: Box) -> Box:
@@ -338,9 +392,9 @@ def read_page(page: PageImage, engines: OcrEngineCache, orientation: PageOrienta
             try:
                 upright = upright_pixels(page.pixels, rotation)
                 plan = policy.plan(*upright.shape[:2])
-                regions = policy.detect(engines, upright, plan)
-                crops = [_crop(upright, region) for region in regions]
-                got = engine.recognize_crops(crops) if crops else []
+                quads = policy.detect_quads(engines, upright, plan)
+                crops = [_warp_crop(upright, quad) for quad in quads]
+                got = _read_in_width_order(engine, crops) if crops else []
                 if len(got) != len(crops):
                     raise OCRFailed(f"{len(got)} readings for {len(crops)} regions")
             except OCRFailed as exc:
@@ -351,7 +405,8 @@ def read_page(page: PageImage, engines: OcrEngineCache, orientation: PageOrienta
                     f"{len(orientation.scan_rotations)} rotation(s)",
                     rotation=rotation, partial=partial) from exc
             geometry = page.geometry.upright(rotation)
-            for (x0, y0, x1, y1), (text, confidence) in zip(regions, got):
+            for quad, (text, confidence) in zip(quads, got):
+                x0, y0, x1, y1 = _quad_box(quad)
                 if not _has_text(text):
                     empty += 1
                     continue

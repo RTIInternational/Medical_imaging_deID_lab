@@ -60,8 +60,8 @@ def read_crop(crop):
     """``(number, turn)``: the bar's number and the clockwise turn of its
     content in the crop (0 marker left, 90 top, 180 right, 270 bottom)."""
     gray = crop[..., 0] if crop.ndim == 3 else crop
-    body = gray[(gray > 0) & (gray < 200)]
-    marker = np.argwhere(gray == 0)
+    body = gray[(gray >= 5) & (gray < 200)]
+    marker = np.argwhere(gray < 5)
     if body.size == 0 or marker.size == 0:
         return None, None
     number = int(round(float(np.median(body)) / 10))
@@ -81,6 +81,7 @@ class BarEngine:
         self.kwargs = kwargs
         self.detected = []
         self.recognised = []
+        self.widths = []
         self.released = 0
         self.fail_on_call = fail_on_call
 
@@ -95,8 +96,22 @@ class BarEngine:
             boxes.append((float(x), float(y), float(x + w - 1), float(y + h - 1)))
         return sorted(boxes, key=lambda b: (b[1], b[0]))
 
+    def detect_text_quads(self, image):
+        """Each bar's smallest enclosing rectangle, turned with the bar,
+        corners in an arbitrary order (the code under test orders them)."""
+        self.detected.append(image.shape)
+        gray = image[..., 0] if image.ndim == 3 else image
+        ink = (gray < 200).astype(np.uint8)
+        contours, _ = cv2.findContours(ink, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        quads = []
+        for contour in contours:
+            corners = cv2.boxPoints(cv2.minAreaRect(contour))
+            quads.append(tuple((float(x), float(y)) for x, y in corners))
+        return sorted(quads, key=lambda q: (min(p[1] for p in q), min(p[0] for p in q)))
+
     def recognize_crops(self, crops):
         self.recognised.append(len(crops))
+        self.widths.append([c.shape[1] / max(1, c.shape[0]) for c in crops])
         if self.fail_on_call is not None and len(self.recognised) == self.fail_on_call:
             raise OCRFailed("Text recognition failed: stub")
         return [self.table.get(read_crop(c), ("~", 0.2)) for c in crops]
@@ -379,7 +394,7 @@ class TestReadPage:
         photo = cv2.resize(coarse, (600, 800), interpolation=cv2.INTER_CUBIC)
         cache, built = cache_for({})
         built_engine = cache.for_limit(POLICY.engine_limit)
-        built_engine.detect_text_regions = lambda image: []
+        built_engine.detect_text_quads = lambda image: []
         result = read_page(page_image(photo), cache, orientation(0), policy=POLICY)
         assert result.state == "ink_no_text" and result.ink_fraction > 0.1
         assert result.boxes == () and result.empty_readings == 0
@@ -388,7 +403,7 @@ class TestReadPage:
         page = np.full((800, 600), 246, np.uint8)
         page[400:404, 300:315] = 225                   # 56 px after the blur: 1.2e-4
         cache, built = cache_for({})
-        cache.for_limit(POLICY.engine_limit).detect_text_regions = lambda image: []
+        cache.for_limit(POLICY.engine_limit).detect_text_quads = lambda image: []
         result = read_page(page_image(page), cache, orientation(0), policy=POLICY)
         assert result.ink_fraction > INK_MIN_FRACTION
         assert result.state == "ink_no_text"
@@ -458,6 +473,70 @@ class TestReadPage:
         result = read_page(page_image(lines_page()), cache, orientation(0), policy=small)
         assert [b.text for b in result.boxes] == [TEXTS[1], TEXTS[2], TEXTS[3]]
         assert set(built[0].detected) == {(512, 512, 3)}
+
+
+def slanted_bar(img, start, length, height, degrees, number):
+    """A bar for line *number* from *start* (its top-left), *degrees* below
+    level to the right, its black marker at the left end."""
+    a = math.radians(degrees)
+    along, across = np.array([math.cos(a), math.sin(a)]), np.array([-math.sin(a), math.cos(a)])
+    p0 = np.array(start, dtype=float)
+
+    def poly(a0, a1):
+        corners = [p0 + a0 * along, p0 + a1 * along, p0 + a1 * along + height * across,
+                   p0 + a0 * along + height * across]
+        return np.round(np.array(corners)).astype(np.int32)
+
+    cv2.fillPoly(img, [poly(0, length)], 10 * number)
+    cv2.fillPoly(img, [poly(0, length / 8)], 0)
+
+
+class TestQuadCrops:
+    """4b-2b: each line is cut out along its own quadrilateral."""
+
+    def test_a_skewed_page_reads_each_line_alone(self):
+        """Lines slanting 4 degrees, 30 px apart over 700 px: each line's
+        upright box takes in its neighbours, its quadrilateral does not."""
+        upright = np.full((800, 900), PAPER, np.uint8)
+        for n in (1, 2, 3):
+            slanted_bar(upright, (60, 100 + 30 * n), 700, 16, 4.0, n)
+        boxes = BarEngine({}).detect_text_regions(upright)
+        assert len(boxes) == 3
+        assert boxes[0][3] > boxes[1][1] and boxes[1][3] > boxes[2][1]   # they overlap
+        cache, _built = cache_for(upright_table())
+        result = read_page(page_image(upright), cache, orientation(0), policy=POLICY)
+        assert [b.text for b in result.boxes] == [TEXTS[1], TEXTS[2], TEXTS[3]]
+        assert result.empty_readings == 0
+
+    def test_the_corner_order_does_not_matter(self):
+        img = np.full((100, 300), PAPER, np.uint8)
+        slanted_bar(img, (20, 30), 250, 20, 3.0, 4)
+        [quad] = BarEngine({}).detect_text_quads(img)
+        tl, tr, br, bl = image_scan._clockwise(quad)
+        ordered = image_scan._warp_crop(img, (tuple(tl), tuple(tr), tuple(br), tuple(bl)))
+        for scrambled in ((bl, tr, tl, br), (br, bl, tr, tl), (tr, tl, bl, br)):
+            crop = image_scan._warp_crop(img, tuple(tuple(p) for p in scrambled))
+            assert np.array_equal(crop, ordered)
+        assert read_crop(ordered) == (4, 0)                      # level, marker at the left
+        assert ordered.shape[1] > 4 * ordered.shape[0]
+
+    def test_a_tall_crop_is_turned_to_read_along_its_length(self):
+        img = np.full((400, 200), PAPER, np.uint8)
+        bar(img, (80, 40, 100, 360), 5, start="top")             # text running downwards
+        cache, _built = cache_for({(5, 0): ("Maria Gonzalez", 0.9)})
+        result = read_page(page_image(img), cache, orientation(0), policy=POLICY)
+        assert [b.text for b in result.boxes] == ["Maria Gonzalez"]
+
+    def test_crops_go_to_recognition_by_width_and_come_back_in_order(self):
+        lines = {1: (50, 60, 300, 80), 2: (50, 120, 550, 140), 3: (50, 180, 120, 200),
+                 4: (50, 240, 420, 260)}
+        texts = {1: "one Maria", 2: "two Gonzalez", 3: "three 22618841", 4: "four Durham"}
+        cache, built = cache_for({(n, 0): (t, 0.9) for n, t in texts.items()})
+        result = read_page(page_image(lines_page(lines=lines)), cache, orientation(0),
+                           policy=POLICY)
+        [handed] = built[0].widths
+        assert handed == sorted(handed) and len(handed) == 4
+        assert [b.text for b in result.boxes] == [texts[1], texts[2], texts[3], texts[4]]
 
 
 class TestFailures:

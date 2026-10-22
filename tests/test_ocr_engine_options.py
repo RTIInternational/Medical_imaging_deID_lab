@@ -730,6 +730,54 @@ class TestDetectTextRegions:
         assert engine.ocr.calls == [{"cls": True}]
 
 
+class TestDetectTextQuads:
+    """PDF pipeline 4b-2b: detection with the quadrilaterals kept, so the
+    image scan can cut a slanted line out along its slant."""
+
+    def test_detection_only_on_the_main_engine(self, paddle):
+        engine = OCREngine(det_limit_side_len=4128, drop_score=0.0, strict=True)
+        engine.detect_text_quads(IMAGE)
+        assert len(paddle.instances) == 1
+        assert engine.ocr.calls == [{"det": True, "rec": False, "cls": False}]
+
+    def test_the_corners_as_paddle_gave_them(self, paddle):
+        paddle.det_results = [[TILTED, PTS2]]
+        quads = OCREngine().detect_text_quads(IMAGE)
+        assert quads == [tuple(map(tuple, TILTED)), tuple(map(tuple, PTS2))]
+        assert all(type(v) is float for quad in quads for corner in quad for v in corner)
+
+    def test_its_extremes_are_detect_text_regions(self, paddle):
+        paddle.det_results = [[TILTED, PTS2]]
+        engine = OCREngine()
+        boxes = [(min(x for x, _y in q), min(y for _x, y in q),
+                  max(x for x, _y in q), max(y for _x, y in q))
+                 for q in engine.detect_text_quads(IMAGE)]
+        assert boxes == engine.detect_text_regions(IMAGE)
+
+    def test_no_text_is_an_empty_list(self, paddle):
+        paddle.det_results = [None]
+        assert OCREngine(strict=True).detect_text_quads(IMAGE) == []
+
+    def test_strict_raises_with_the_cause(self, paddle):
+        boom = RuntimeError("boom")
+        paddle.raises = boom
+        with pytest.raises(ocr_pii.OCRFailed) as info:
+            OCREngine(strict=True).detect_text_quads(IMAGE)
+        assert info.value.__cause__ is boom
+
+    def test_a_region_without_four_corners_is_a_failure(self, paddle):
+        paddle.det_results = [[[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]]]
+        with pytest.raises(ocr_pii.OCRFailed):
+            OCREngine(strict=True).detect_text_quads(IMAGE)
+        assert OCREngine().detect_text_quads(IMAGE) == []
+
+    def test_a_missing_engine(self, paddle):
+        engine = OCREngine(strict=True)
+        engine.ocr = None
+        with pytest.raises(ocr_pii.OCRFailed, match="not available"):
+            engine.detect_text_quads(IMAGE)
+
+
 def _crop(h, w, channels=3, value=200):
     shape = (h, w, channels) if channels else (h, w)
     return np.full(shape, value, dtype=np.uint8)
@@ -869,6 +917,15 @@ class TestRecognitionInCalls:
         engine.recognize_crops(crops)
         seen = [c.shape[1] for batch in engine.ocr.images for c in batch]
         assert seen == list(range(10, 24))
+
+    def test_the_crops_are_not_reordered(self, paddle):
+        """Orientation reads its boxes here and scores them in order; the
+        image scan sorts by width itself (4b-2b), never this method."""
+        engine = OCREngine(strict=True)
+        widths = [50, 10, 90, 30, 70, 20, 60, 40]
+        readings = engine.recognize_crops([_crop(20, w) for w in widths])
+        assert [c.shape[1] for batch in engine.ocr.images for c in batch] == widths
+        assert readings == [(f"W{w}", 0.75) for w in widths]
 
     def test_tiny_crops_are_skipped_before_chunking(self, paddle):
         engine = OCREngine(strict=True)

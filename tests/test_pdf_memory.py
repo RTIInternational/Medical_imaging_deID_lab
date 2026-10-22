@@ -27,6 +27,7 @@ from deid_lab.pdf.ocr_engines import OcrEngineCache
 
 POLICY = MemoryPolicy()
 RATE = memory.DETECTION_BYTES_PER_PIXEL
+TILT = 2.0
 CANVAS = 2432
 CANVAS_BYTES = CANVAS * CANVAS * RATE
 
@@ -50,6 +51,13 @@ class ContourEngine:
             x, y, w, h = cv2.boundingRect(contour)
             boxes.append((float(x), float(y), float(x + w), float(y + h)))
         return sorted(boxes, key=lambda b: (b[1], b[0]))
+
+    def detect_text_quads(self, image):
+        """The same regions as quadrilaterals, the top edge leaning down by
+        ``TILT`` px to the right -- a slant, so a quad turned into a
+        rectangle somewhere shows."""
+        return [((x0, y0), (x1, y0 + TILT), (x1, y1), (x0, y1 - TILT))
+                for x0, y0, x1, y1 in self.detect_text_regions(image)]
 
     def release_workspace(self):
         self.released += 1
@@ -418,6 +426,87 @@ class TestMergeRules:
     def test_an_overview_box_the_tiles_missed_is_kept(self):
         merged = self.merge([(100, 100, 600, 130)], [], overview=[(100, 800, 900, 900)])
         close(merged, [(100.0, 100.0, 600.0, 130.0), (100.0, 800.0, 900.0, 900.0)], tol=0.01)
+
+
+# ──────────────────────────────────────────────────────────────── quads ──
+def bbox(quad):
+    xs, ys = [p[0] for p in quad], [p[1] for p in quad]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def quads_of(pixels, policy=POLICY):
+    factory = Factory()
+    cache = OcrEngineCache(factory=factory)
+    plan = policy.plan(*pixels.shape[:2])
+    return policy.detect_quads(cache, pixels, plan), plan, factory
+
+
+class TestDetectQuads:
+    """4b-2b: the same passes and merge, each region's quadrilateral kept."""
+
+    def test_a_whole_page_keeps_every_quad_as_given(self):
+        pixels = page(2200, 1700, [(100, 100, 600, 130), (100, 300, 900, 340)])
+        quads, _plan, factory = quads_of(pixels)
+        [engine] = factory.built
+        assert [img.shape for img in engine.images] == [(CANVAS, CANVAS, 3)]
+        assert quads == (((100.0, 100.0), (600.0, 102.0), (600.0, 130.0), (100.0, 128.0)),
+                         ((100.0, 300.0), (900.0, 302.0), (900.0, 340.0), (100.0, 338.0)))
+
+    def test_tiled_their_boxes_are_detects_boxes(self):
+        pixels = page(*TILED_SIZE, BARS)
+        quads, _plan, _factory = quads_of(pixels)
+        regions, _plan, _factory = detect(pixels)
+        assert tuple(bbox(q) for q in quads) == regions
+
+    def test_a_quad_seen_whole_in_a_tile_moves_with_the_tile_and_keeps_its_slant(self):
+        pixels = page(*TILED_SIZE, BARS)
+        quads, _plan, _factory = quads_of(pixels)
+        [inside] = [q for q in quads if bbox(q) == (300.0, 300.0, 900.0, 340.0)]
+        assert inside == ((300.0, 300.0), (900.0, 302.0), (900.0, 340.0), (300.0, 338.0))
+        # seen whole only by the bottom-right tile (3568, 3568): moved back to the page
+        [corner] = [q for q in quads if bbox(q) == (4000.0, 5900.0, 5000.0, 5960.0)]
+        assert corner == ((4000.0, 5900.0), (5000.0, 5902.0), (5000.0, 5960.0), (4000.0, 5958.0))
+
+    def test_pieces_joined_across_a_tile_edge_are_the_rectangle(self):
+        pixels = page(*TILED_SIZE, BARS)
+        quads, _plan, _factory = quads_of(pixels)
+        [joined] = [q for q in quads if bbox(q) == (50.0, 3000.0, 5950.0, 3040.0)]
+        assert joined == ((50.0, 3000.0), (5950.0, 3000.0), (5950.0, 3040.0), (50.0, 3040.0))
+
+    def test_an_overview_quad_is_scaled_back_to_the_page(self):
+        word = (1000, 1800, 4800, 3400)
+        pixels = page(*TILED_SIZE, [word])
+        specks = page(*TILED_SIZE, [(1200, 2000, 1220, 2020)])
+        factory = Factory()
+        cache = OcrEngineCache(factory=factory)
+        plan = POLICY.plan(*TILED_SIZE)
+        engine = cache.for_limit(plan.det_limit_side_len)
+        real, calls = engine.detect_text_quads, []
+
+        def tiles_see_specks(image):
+            calls.append(image.shape)
+            if len(calls) == plan.tiles + 1:
+                small = cv2.resize(pixels, plan.overview_size, interpolation=cv2.INTER_AREA)
+                return real(on_canvas(small, plan.canvas))
+            return real(image)
+
+        engine.detect_text_quads = tiles_see_specks
+        [quad] = POLICY.detect_quads(cache, specks, plan)
+        scale = plan.overview_size[0] / TILED_SIZE[1]
+        assert all(abs(a - b) <= 3 for a, b in zip(bbox(quad), word))
+        # the slant is scaled back too: TILT overview pixels
+        assert quad[1][1] - quad[0][1] == pytest.approx(TILT / scale, rel=1e-6)
+
+    def test_the_plan_must_fit_the_pixels(self):
+        with pytest.raises(ValueError, match="plan"):
+            POLICY.detect_quads(OcrEngineCache(factory=Factory()), page(100, 200, []),
+                                POLICY.plan(200, 100))
+
+    def test_the_box_merge_is_unchanged(self):
+        """``_merge`` on boxes alone gives what it gave before quads existed."""
+        plan = POLICY.plan(2000, 4100)
+        merged = memory._merge(plan, [[(1500, 100, 2431, 130)], [(0, 102, 1132, 131)]], [])
+        assert merged == ((1500.0, 100.0, 2800.0, 131.0),)
 
 
 # ─────────────────────────────────────────────────────────── after a page ──

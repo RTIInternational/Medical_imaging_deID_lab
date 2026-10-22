@@ -40,6 +40,9 @@ class FakeEngine:
     def detect_text_regions(self, image):
         return list(REGIONS)
 
+    def detect_text_quads(self, image):
+        return [((x0, y0), (x1, y0), (x1, y1), (x0, y1)) for x0, y0, x1, y1 in REGIONS]
+
     def recognize_crops(self, crops):
         self.calls += 1
         if self.fail_after is not None and self.calls > self.fail_after:
