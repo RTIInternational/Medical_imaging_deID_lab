@@ -154,6 +154,42 @@ released yet.
     GLiNER several-fold whenever both ran in one process; the count is now
     set again before every GLiNER batch. `gliner_for` lets a caller send
     only some strings to GLiNER. Both are off by default.
+- **PDF review pipeline: scan 1, the page image** (`pdf/image_scan.py`,
+  `scan_image`). Each page is rendered, turned upright, read by OCR at
+  every rotation orientation asks for, and checked for PII. Text is found
+  on the fixed detection canvas and each line is cut along its own
+  quadrilateral, so skewed scans read cleanly; crops are read in width
+  order. Readings of the same text from two rotations are merged, keeping
+  the most confident reading and every finding. A page is `text`,
+  `ink_no_text` (marks on the page but nothing readable — never reported
+  as clean), `no_text`, `error` or `not_scanned`; readings below 0.5
+  confidence are kept. Strings with fewer than 2 letters skip GLiNER
+  unless they hold 4 or more digits or a digit–`/`–digit pattern
+  (`needs_gliner`). Rows give each box in render pixels and PDF points;
+  one page row per page has a fixed column list (`IMAGE_PAGE_COLUMNS`).
+  On the public corpus: every planted test item found; 22, 21 and 76 s a
+  page for sparse, typewritten and dense pages; peak memory 8.9 GB.
+  `tools/pdf_image_scan.py` prints counts only.
+- **PDF review pipeline: the runner's first parts** — not yet runnable end
+  to end:
+  - `PdfReviewConfig` (`pdf/config.py`): every setting, a fingerprint of
+    those that change results, and 19 numbered preflight checks, among
+    them an output folder inside a git repository or a cloud-synced
+    folder, the page limit, and the memory estimate against free memory;
+  - the census (`pdf/census.py`): each document opened without models to
+    count its pages before a run, for the page-limit warning and a
+    run-time estimate with and without the limit;
+  - the rules for a scan's status and a document's outcome
+    (`pdf/outcome.py`): clean means every scan ran in full with no
+    finding, and nothing else;
+  - attachments (`pdf/attachments.py`): files attached inside a PDF are
+    read as documents of their own, archives included, within the same
+    depth and size limits;
+  - the run audit (`pdf/review_audit.py`): settings, library versions,
+    thread and memory settings and timings, with no path, file name or
+    secret;
+  - `tools/pdf_review.py`, a dry run that prints the preflight report and
+    counts without loading a model.
 
 ### Fixed
 
