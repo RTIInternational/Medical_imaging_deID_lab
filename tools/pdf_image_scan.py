@@ -2,7 +2,7 @@
 
     python tools/pdf_image_scan.py <folder> [--documents 1,3] [--pages 1,2] [--dpi 200]
                                    [--detect [--no-gliner] [--all-text] [--batch-size 16]]
-                                   [--out <dir>]
+                                   [--out <dir> [--page-images]]
 
 Renders the pages of every ``*.pdf`` directly inside ``<folder>`` (not its
 subfolders), decides each page's orientation
@@ -41,6 +41,16 @@ each after a ``document`` column holding the file name, into ``<dir>`` --
 which must be outside every git checkout. Those files hold PHI, which is why
 they exist only on request and only there.
 
+``--page-images`` (5-9; only with ``--detect`` and ``--out``) also writes a
+review image of every page orientation flagged or with a finding
+(:func:`deid_lab.pdf.page_images.write_page_image`) into
+``<dir>/<run_id>_page_images/``, each named ``<position>_p<page>.png`` --
+the document's position in name order (as ``--documents`` counts), never
+its file name -- and prints how many: pages, boxes, boxes found only at
+another rotation than the first, pages downscaled, and pages that could not
+be rendered again. The page is rendered a second time, at the scan's DPI,
+for its image.
+
 This is the caller the dead-exports rule needs for the image scan until the
 PDF runner exists (Phase 5).
 """
@@ -61,9 +71,11 @@ from deid_lab.pdf.image_scan import (IMAGE_PAGE_COLUMNS, IMAGE_SCAN_COLUMNS, Rea
 from deid_lab.pdf.memory import MemoryPolicy
 from deid_lab.pdf.ocr_engines import OcrEngineCache
 from deid_lab.pdf.orient import orient_page
+from deid_lab.pdf.page_images import write_page_image
 from deid_lab.pdf.render import PageError, iter_page_images
 from deid_lab.redaction.ocr_pii import OCRFailed
 from deid_lab.utils.output_guard import OutputInsideRepositoryError, refuse_if_in_git_repo
+from deid_lab.utils.run_stamp import new_run_id
 
 SECTIONS = ("documents", "errors", "pages", "page_errors", "states", "detection",
             "rotations", "reading")
@@ -79,6 +91,8 @@ TORCH_THREADS = 6
 #: Pages by how many boxes they have: few, a typewritten page's worth, a dense form's.
 BOX_BUCKETS = ((0, 40, "under_40_boxes"), (40, 150, "40_to_149_boxes"),
                (150, None, "150_boxes_or_more"))
+#: ``--page-images``: what is counted (printed even when zero).
+PAGE_IMAGE_COUNTS = ("pages", "boxes", "other_rotation_boxes", "downscaled", "page_errors")
 
 
 def _pdfs(folder: Path) -> List[Path]:
@@ -86,9 +100,10 @@ def _pdfs(folder: Path) -> List[Path]:
 
 
 def _chosen(folder: Path, documents: Optional[Sequence[int]]):
+    """(position in name order, path) of each chosen PDF."""
     for position, path in enumerate(_pdfs(folder), start=1):
         if documents is None or position in documents:
-            yield path
+            yield position, path
 
 
 def _mean_max(values: List[float]) -> Dict[str, Optional[float]]:
@@ -124,7 +139,7 @@ def survey(folder: Path, *, documents: Optional[Sequence[int]] = None,
     orient_seconds: List[float] = []
     ocr_seconds: List[float] = []
     started = time.perf_counter()
-    for path in _chosen(folder, documents):
+    for _position, path in _chosen(folder, documents):
         counts["documents"]["found"] += 1
         try:
             handle = PdfDocumentHandle.open(path)
@@ -187,18 +202,64 @@ def _page_seconds(row) -> Optional[float]:
     return float(sum(parts))
 
 
+def _first_rotation(page_row) -> Optional[int]:
+    rotations = str(page_row["scan_rotations"] or "")
+    return int(rotations.split(";")[0]) if rotations else None
+
+
+def _write_page_images(handle, position: int, result, dpi: int, review_dir: Path,
+                       run_id: str, tally: Counter) -> None:
+    """A review image of every page of *result* that orientation flagged or
+    with a finding: the page rendered again at *dpi* (as scan_image did, so
+    the rows' pixel boxes fit it), named by *position* -- never the file."""
+    wanted = {}
+    for page_row in result.pages:
+        first = _first_rotation(page_row)
+        if first is not None and (page_row["flagged"] is True or page_row["findings"]):
+            wanted[page_row["page_number"]] = (page_row, first)
+    if not wanted:
+        return
+    for page in iter_page_images(handle, dpi=dpi, pages=sorted(wanted)):
+        if isinstance(page, PageError):
+            tally["page_errors"] += 1
+            continue
+        page_row, first = wanted[page.page_number]
+        if page.dpi_used != page_row["dpi_used"]:      # not the render the rows fit
+            tally["page_errors"] += 1
+            continue
+        written = write_page_image(
+            page.pixels, [r for r in result.rows if r["page_number"] == page.page_number],
+            review_dir=review_dir, run_id=run_id, doc_index=position,
+            page_number=page.page_number, flagged=page_row["flagged"] is True,
+            first_rotation=first)
+        if written is None:
+            continue
+        tally["pages"] += 1
+        tally["boxes"] += written.boxes
+        tally["other_rotation_boxes"] += written.other_rotation_boxes
+        tally["downscaled"] += written.downscaled
+
+
 def survey_detect(folder: Path, detector, *, documents: Optional[Sequence[int]] = None,
                   pages: Optional[Sequence[int]] = None, dpi: int = 200,
                   detect_all_text: bool = False, batch_size: int = 16,
                   engines: Optional[OcrEngineCache] = None,
                   policy: Optional[MemoryPolicy] = None,
-                  rows: Optional[Dict[str, list]] = None) -> Dict[str, object]:
+                  rows: Optional[Dict[str, list]] = None,
+                  page_images_to: Optional[Path] = None,
+                  run_id: Optional[str] = None) -> Dict[str, object]:
     """Scan 1 over the chosen PDFs in *folder*: counts, and with *rows* the
     finding rows (``rows["image_scan"]``) and page rows (``rows["image_pages"]``)
-    each with its document's file name. No names in the counts."""
+    each with its document's file name. No names in the counts.
+
+    With *page_images_to* (a review folder) and *run_id*, a review image of
+    every page flagged or with a finding
+    (:func:`deid_lab.pdf.page_images.write_page_image`), counted under
+    ``page_images``."""
     engines = engines if engines is not None else OcrEngineCache()
     policy = policy if policy is not None else MemoryPolicy()
     engines.for_limit(policy.engine_limit)
+    images = Counter({key: 0 for key in PAGE_IMAGE_COUNTS})
     counts: Dict[str, Counter] = {name: Counter() for name in DETECT_SECTIONS}
     counts["image_states"].update({state: 0 for state in IMAGE_STATES})
     scan_keys = ("pages_scanned", "pages_clean", "pages_flagged", "boxes", "boxes_flagged",
@@ -207,7 +268,7 @@ def survey_detect(folder: Path, detector, *, documents: Optional[Sequence[int]] 
     seconds: Dict[str, List[float]] = {name: [] for _l, _h, name in BOX_BUCKETS}
     threads = Counter()
     started = time.perf_counter()
-    for path in _chosen(folder, documents):
+    for position, path in _chosen(folder, documents):
         counts["documents"]["found"] += 1
         try:
             handle = PdfDocumentHandle.open(path)
@@ -221,6 +282,9 @@ def survey_detect(folder: Path, detector, *, documents: Optional[Sequence[int]] 
             result = scan_image(handle, detector, engines, pages=wanted, dpi=dpi,
                                 detect_all_text=detect_all_text, memory_policy=policy,
                                 batch_size=batch_size)
+            if page_images_to is not None:
+                _write_page_images(handle, position, result, dpi, page_images_to, run_id,
+                                   images)
         tally = counts["scan"]
         for page in result.pages:
             counts["image_states"][page["image_state"]] += 1
@@ -254,6 +318,8 @@ def survey_detect(folder: Path, detector, *, documents: Optional[Sequence[int]] 
     summary["seconds_by_boxes"] = {name: {"pages": len(values), **_mean_max(values)}
                                    for name, values in seconds.items()}
     summary["torch_threads"] = dict(threads)
+    if page_images_to is not None:
+        summary["page_images"] = dict(images)
     summary["engines"] = {"built": engines.engines_built, "limits": list(engines.limits),
                           "start_seconds": round(engines.start_seconds, 1)}
     summary["seconds"] = round(time.perf_counter() - started, 1)
@@ -276,6 +342,10 @@ def format_summary(summary: Dict[str, object]) -> str:
         lines.append(f"flags per box: {summary['flags_per_box']}; "
                      f"flags per page: {summary['flags_per_page']}")
         lines.append(f"torch threads (pages): {summary['torch_threads']}")
+        if "page_images" in summary:
+            lines.append("page_images:")
+            for key, value in summary["page_images"].items():
+                lines.append(f"  {key:<34}{value:>8,}")
     else:
         for key in ("orientation_seconds_per_page", "ocr_seconds_per_page"):
             lines.append(f"{key}: mean {summary[key]['mean']}, max {summary[key]['max']}")
@@ -319,8 +389,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--out", type=Path, default=None,
                         help="write the counts as JSON (and with --detect the rows as CSV) "
                              "here (outside any repository)")
+    parser.add_argument("--page-images", action="store_true",
+                        help="with --detect and --out: a review image of every page "
+                             "flagged or with a finding, in <out>/<run_id>_page_images/")
     args = parser.parse_args(argv)
 
+    if args.page_images and (not args.detect or args.out is None):
+        print("--page-images needs --detect and --out", file=sys.stderr)
+        return 2
     out = None
     if args.out is not None:
         try:
@@ -338,7 +414,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         summary = survey_detect(args.folder, _detector(use_gliner=not args.no_gliner),
                                 documents=args.documents, pages=args.pages, dpi=args.dpi,
                                 detect_all_text=args.all_text, batch_size=args.batch_size,
-                                engines=OcrEngineCache(), policy=MemoryPolicy(), rows=rows)
+                                engines=OcrEngineCache(), policy=MemoryPolicy(), rows=rows,
+                                page_images_to=out if args.page_images else None,
+                                run_id=new_run_id() if args.page_images else None)
     else:
         summary = survey(args.folder, documents=args.documents, pages=args.pages,
                          dpi=args.dpi, engines=OcrEngineCache(), policy=MemoryPolicy())

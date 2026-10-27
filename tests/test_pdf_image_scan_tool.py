@@ -10,7 +10,10 @@ every count the tool prints is known per page. (Merging is
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
+import re
+import shutil
 
 import pytest
 
@@ -20,6 +23,7 @@ pytest.importorskip("reportlab")
 
 import pdf_corpus  # noqa: E402
 from deid_lab.pdf.ocr_engines import OcrEngineCache  # noqa: E402
+from deid_lab.utils.run_stamp import RUN_ID_RE, stamped  # noqa: E402
 
 TOOL = pathlib.Path(__file__).resolve().parents[1] / "tools" / "pdf_image_scan.py"
 
@@ -238,3 +242,96 @@ class TestDetect:
         inside = pathlib.Path(__file__).resolve().parent / "image_scan_out"
         assert tool.main([str(folder), "--detect", "--out", str(inside)]) == 2
         assert not inside.exists()
+
+
+# ─────────────────────────────────────────────────── --page-images (5-9) ──
+PAGE_IMAGE_NAME = re.compile(r"^(\d+)_p(\d+)\.png$")
+
+
+def _image_folders(out):
+    return sorted(p for p in out.iterdir() if p.is_dir() and p.name.endswith("_page_images"))
+
+
+class TestPageImages:
+    """``--page-images`` writes a review image of every page orientation
+    flagged or with a finding -- named by the document's position and the
+    page, in a run-stamped folder under ``--out`` -- and prints counts only."""
+
+    def test_one_image_per_page_with_a_finding(self, tool, synth, factory, stub_detector,
+                                               tmp_path, capsys):
+        folder, manifest = synth
+        out = tmp_path / "out"
+        assert tool.main([str(folder), "--detect", "--documents", "2,4", "--out", str(out),
+                          "--page-images"]) == 0
+        printed = capsys.readouterr().out
+        [images] = _image_folders(out)
+        assert RUN_ID_RE.match(images.name) and images.name == stamped(
+            RUN_ID_RE.match(images.name).group(1), "page_images")
+        names = _pdf_names(folder)
+        expected = {f"{position}_p{number}.png"
+                    for position in (2, 4)
+                    for d in manifest["documents"] if d["file"] == names[position - 1]
+                    and not d["expected_error"]
+                    for number in range(1, len(d["pages"]) + 1)}
+        assert expected and {p.name for p in images.iterdir()} == expected
+        summary = json.loads((out / "pdf_image_scan_summary.json").read_text())
+        assert summary["page_images"]["pages"] == len(expected)
+        assert summary["page_images"]["boxes"] == len(expected)       # one "Maria" a page
+        assert summary["page_images"]["other_rotation_boxes"] == 0
+        assert "page_images:" in printed
+
+    def test_no_name_no_path_and_no_text_is_printed_or_named(self, tool, synth, factory,
+                                                             stub_detector, tmp_path,
+                                                             capsys):
+        folder, _manifest = synth
+        out = tmp_path / "out"
+        assert tool.main([str(folder), "--detect", "--documents", "1,2", "--out", str(out),
+                          "--page-images"]) == 0
+        printed = capsys.readouterr().out
+        [images] = _image_folders(out)
+        for path in folder.iterdir():
+            assert path.name not in printed and path.stem not in printed
+            for image in images.iterdir():
+                assert path.stem not in image.name
+        assert str(out) not in printed and images.name not in printed
+        assert "Maria" not in printed
+        assert all(PAGE_IMAGE_NAME.match(p.name) for p in images.iterdir())
+
+    def test_no_finding_and_no_flag_writes_nothing(self, tool, synth, factory, monkeypatch,
+                                                   tmp_path):
+        from test_find_pii import StubGliner, _detector
+
+        monkeypatch.setattr(tool, "_detector",
+                            lambda use_gliner: _detector(StubGliner(names=[]),
+                                                         torch_threads=6))
+        folder, _manifest = synth
+        out = tmp_path / "out"
+        assert tool.main([str(folder), "--detect", "--documents", "1", "--out", str(out),
+                          "--page-images"]) == 0
+        assert _image_folders(out) == []
+        summary = json.loads((out / "pdf_image_scan_summary.json").read_text())
+        assert summary["page_images"]["pages"] == 0
+
+    @pytest.mark.parametrize("argv", [["--detect", "--page-images"],
+                                      ["--page-images", "--out", "OUT"]])
+    def test_only_with_detect_and_out(self, tool, synth, factory, stub_detector, tmp_path,
+                                      capsys, argv):
+        folder, _manifest = synth
+        out = tmp_path / "out"
+        argv = [str(out) if a == "OUT" else a for a in argv]
+        assert tool.main([str(folder), *argv]) == 2
+        assert "--page-images" in capsys.readouterr().err
+        assert not out.exists()
+        assert factory.built == [], "refused before any page is read"
+
+    def test_inside_a_checkout_is_refused(self, tool, synth, factory, stub_detector):
+        folder, _manifest = synth
+        inside = pathlib.Path(__file__).resolve().parent / "tool_page_images_out"
+        assert not inside.exists(), f"{inside} is left over from an earlier run"
+        try:
+            assert tool.main([str(folder), "--detect", "--out", str(inside),
+                              "--page-images"]) == 2
+            assert not inside.exists()
+        finally:
+            if inside.exists():          # a broken guard wrote here: not the next run's
+                shutil.rmtree(inside)
