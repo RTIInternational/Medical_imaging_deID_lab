@@ -17,6 +17,12 @@ depth and size limits -- and counts them by kind and status, with the places
 no scan will read (:func:`deid_lab.pdf.coverage.not_scanned`). Off by
 default: it reads every document a second time.
 
+It prints how many columns each of the run's six ledgers has
+(:mod:`deid_lab.pdf.ledgers`). ``--ledgers-dry-run`` also writes them --
+headers only, under a fresh run ID, the way the run will -- in a work folder
+under the review folder, reads each back, and removes the folder: proof the
+review folder takes them, with nothing left behind.
+
 It also prints what the run's audit would record about the machine --
 library versions read from package metadata, thread settings, the memory
 free (:func:`deid_lab.pdf.review_audit.environment`) -- and the keys of the
@@ -30,6 +36,7 @@ caller the dead-exports rule needs for the Phase 5 modules.
 from __future__ import annotations
 
 import argparse
+import csv
 import dataclasses
 import sys
 from collections import Counter
@@ -42,6 +49,7 @@ from deid_lab.pdf.containers import ArchiveBudget
 from deid_lab.pdf.coverage import not_scanned
 from deid_lab.pdf.discover import PdfDiscovery, discover_pdfs
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
+from deid_lab.pdf.ledgers import LEDGER_COLUMNS, LedgerWriter
 from deid_lab.pdf.outcome import document_outcome, is_cut, scan_status
 from deid_lab.pdf.records import KIND_PDF, OK
 from deid_lab.pdf.review_audit import environment, run_start_record
@@ -103,17 +111,25 @@ def _input_is_listable(cfg: PdfReviewConfig) -> bool:
 _NO_WORK_FOLDER = {"review-dir-in-repository", "no-review-dir", "review-dir-is-s3"}
 
 
-def dry_run(cfg: PdfReviewConfig, *, s3_client=None, attachments: bool = False) -> dict:
+def dry_run(cfg: PdfReviewConfig, *, s3_client=None, attachments: bool = False,
+            ledgers: bool = False) -> dict:
     """The preflight report and the counts, as a dict. Nothing scanned.
 
     The census runs when the input can be listed and the review folder can
     hold its work files; the report then includes checks 15-19. With
     *attachments*, every counted document's attachments too (a second read).
+    With *ledgers*, the six ledgers are written -- headers only -- and
+    removed again (:func:`write_empty_ledgers`), when the review folder can
+    hold them.
     """
     report = cfg.validate()
     counts: dict = {"report": report, "fingerprint": cfg.fingerprint(),
-                    "environment": _environment()}
-    if not _input_is_listable(cfg) or _NO_WORK_FOLDER & {f.check for f in report.errors}:
+                    "environment": _environment(),
+                    "ledgers": {name: len(columns) for name, columns in LEDGER_COLUMNS.items()}}
+    no_work_folder = bool(_NO_WORK_FOLDER & {f.check for f in report.errors})
+    if ledgers and not no_work_folder:
+        counts["ledgers_written"] = write_empty_ledgers(cfg.review_dir)
+    if not _input_is_listable(cfg) or no_work_folder:
         return counts
     if cfg.is_s3_input and s3_client is None:
         s3_client = _s3_client(cfg)
@@ -154,6 +170,29 @@ def _environment() -> dict:
     available = env["memory_available_bytes"]
     flat["memory_available_gb"] = None if available is None else round(available / 1e9, 1)
     return flat
+
+
+#: The work folder of the ledgers dry run, beside the census's.
+_LEDGERS_SUFFIX = "_ledgers"
+
+
+def write_empty_ledgers(review_dir) -> dict:
+    """Write the run's six ledgers the way the run will -- each created with
+    its header, under a fresh run ID -- in a work folder under *review_dir*,
+    read each back, and remove the folder. ``{ledger: columns in its
+    header}``. Raises if a file does not hold exactly its header."""
+    run_id = new_run_id()
+    written = {}
+    with WorkDir(review_dir, f"{run_id}{_LEDGERS_SUFFIX}") as work:
+        with LedgerWriter(work.root, run_id) as writer:
+            paths = dict(writer.paths)
+        for name, path in paths.items():
+            with open(path, encoding="utf-8", newline="") as handle:
+                rows = list(csv.reader(handle))
+            if rows != [list(LEDGER_COLUMNS[name])]:
+                raise RuntimeError(f"the {name} ledger was not created as its header alone")
+            written[name] = len(rows[0])
+    return written
 
 
 #: The work folder of the attachment count, beside the census's.
@@ -239,7 +278,7 @@ def predict(cfg: PdfReviewConfig, census, limit) -> dict:
 def format_counts(counts: dict) -> str:
     lines = [counts["report"].summary()]
     for section in ("discovery", "selected", "census", "before_scanning", "attachments",
-                    "not_scanned"):
+                    "not_scanned", "ledgers", "ledgers_written"):
         if section not in counts:
             continue
         lines.append(f"{section}:")
@@ -294,11 +333,14 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--count-attachments", action="store_true",
                    help="also read every document's attachments and count them "
                         "(reads every document a second time)")
+    p.add_argument("--ledgers-dry-run", action="store_true",
+                   help="also write the six ledgers, headers only, in a work folder under "
+                        "the review folder, read them back and remove them")
     return p
 
 
 #: Arguments that are the tool's, not the config's.
-_TOOL_OPTIONS = ("count_attachments",)
+_TOOL_OPTIONS = ("count_attachments", "ledgers_dry_run")
 
 
 def _parse(argv: Optional[List[str]]):
@@ -316,7 +358,8 @@ def config_from_args(argv: Optional[List[str]] = None) -> PdfReviewConfig:
 
 def main(argv: Optional[List[str]] = None) -> int:
     cfg, options = _parse(argv)
-    counts = dry_run(cfg, attachments=options["count_attachments"])
+    counts = dry_run(cfg, attachments=options["count_attachments"],
+                     ledgers=options["ledgers_dry_run"])
     print(format_counts(counts))
     return 1 if counts["report"].errors else 0
 

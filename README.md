@@ -593,6 +593,7 @@ deid_lab/pdf/census.py               pages counted before a run, no model loaded
 deid_lab/pdf/outcome.py              scan status and document outcome: when clean is clean
 deid_lab/pdf/attachments.py          files attached inside a PDF, as documents of their own
 deid_lab/pdf/review_audit.py         the run audit: settings, versions, counts, timings
+deid_lab/pdf/ledgers.py              the run's ledgers: documents, pages, one CSV per scan
 deid_lab/pdf/image_scan.py           scan 1: each page image read by OCR, upright
 
 deid_lab/pipeline/batch.py           job orchestration

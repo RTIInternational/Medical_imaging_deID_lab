@@ -261,6 +261,71 @@ class TestCountingAttachments:
         assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")
 
 
+class TestTheLedgers:
+    """5-4: the six ledgers' column counts, and ``--ledgers-dry-run``, which
+    writes them -- headers only -- the way the run will and removes them."""
+
+    def test_the_column_counts_are_printed_and_nothing_is_written(self, tool, batch, capsys):
+        from deid_lab.pdf.ledgers import DOCUMENT_COLUMNS, LEDGER_COLUMNS, PAGE_COLUMNS
+
+        source, review, _ = batch
+        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
+        assert counts["ledgers"] == {name: len(c) for name, c in LEDGER_COLUMNS.items()}
+        assert counts["ledgers"]["documents"] == len(DOCUMENT_COLUMNS)
+        assert counts["ledgers"]["pages"] == len(PAGE_COLUMNS)
+        assert "ledgers_written" not in counts
+        code, out, _err = _run(tool, capsys, source, "--review-dir", review)
+        assert "ledgers:" in out and "ledgers_written:" not in out
+        assert not list(review.rglob("*.csv"))
+
+    def test_the_dry_run_writes_all_six_and_leaves_nothing(self, tool, batch, capsys, caplog):
+        source, review, _ = batch
+        caplog.set_level(logging.DEBUG)
+        code, out, err = _run(tool, capsys, source, "--review-dir", review,
+                              "--ledgers-dry-run")
+        assert code == 0, out
+        assert "ledgers_written:" in out
+        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir",
+                                                     str(review)]), ledgers=True)
+        assert counts["ledgers_written"] == counts["ledgers"]
+        assert len(counts["ledgers_written"]) == 6
+        assert not list(review.rglob("*.csv"))
+        assert not (review / ".deid_pdf_work").exists()
+        logged = "\n".join(r.getMessage() for r in caplog.records)
+        for name in _names(source):
+            assert name not in out and name not in err and name not in logged, name
+
+    def test_it_needs_no_input(self, tool, tmp_path):
+        counts = tool.dry_run(tool.config_from_args([str(tmp_path / "nowhere"), "--review-dir",
+                                                     str(tmp_path / "review")]), ledgers=True)
+        assert len(counts["ledgers_written"]) == 6
+
+    def test_not_inside_a_checkout(self, tool, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        counts = tool.dry_run(tool.config_from_args([str(tmp_path), "--review-dir",
+                                                     str(repo / "review")]), ledgers=True)
+        assert "review-dir-in-repository" in {f.check for f in counts["report"].errors}
+        assert "ledgers_written" not in counts
+        assert not (repo / "review").exists()
+
+    def test_a_ledger_that_is_not_its_header_alone_is_an_error(self, tool, tmp_path,
+                                                               monkeypatch):
+        from deid_lab.pdf.ledgers import LEDGER_COLUMNS
+
+        expected = dict(LEDGER_COLUMNS, pages=("doc_index", "identity"))
+        monkeypatch.setattr(tool, "LEDGER_COLUMNS", expected)
+        with pytest.raises(RuntimeError, match="pages"):
+            tool.write_empty_ledgers(tmp_path / "review")
+        assert not (tmp_path / "review" / ".deid_pdf_work").exists()
+
+    def test_the_flag_is_not_a_setting(self, tool, tmp_path):
+        from deid_lab.pdf.config import PdfReviewConfig
+
+        cfg = tool.config_from_args(["in", "--review-dir", str(tmp_path), "--ledgers-dry-run"])
+        assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")
+
+
 class FakeS3:
     """A listing and get_object, recording every call."""
 
