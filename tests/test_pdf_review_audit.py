@@ -24,10 +24,10 @@ pytest.importorskip("pypdf")
 from deid_lab.pdf import memory, review_audit  # noqa: E402
 from deid_lab.pdf.config import PdfReviewConfig  # noqa: E402
 from deid_lab.pdf.review_audit import (  # noqa: E402
-    _document_record,
-    _page_record,
-    _ReviewAudit,
-    _run_end_record,
+    document_record,
+    page_record,
+    ReviewAudit,
+    run_end_record,
     _run_resumed_record,
     environment,
     run_start_record,
@@ -194,10 +194,10 @@ class TestEnvironment:
 # ──────────────────────────────────────────────────────────── records ──
 class TestRecords:
     def test_document(self):
-        record = _document_record(3, statuses={"image": "ran", "metadata": "error"},
-                                  error_kinds={"metadata": ["metadata_unreadable"]},
-                                  details=["pypdf could not read the document"],
-                                  torch_threads_seen=6, seconds=12.5)
+        record = document_record(3, statuses={"image": "ran", "metadata": "error"},
+                                 error_kinds={"metadata": ["metadata_unreadable"]},
+                                 details=["pypdf could not read the document"],
+                                 torch_threads_seen=6, seconds=12.5)
         assert set(record) == {"record", "doc_index", "source_status", "statuses",
                                "error_kinds", "details", "torch_threads_seen", "seconds"}
         assert record["record"] == "document" and record["doc_index"] == 3
@@ -207,13 +207,13 @@ class TestRecords:
         from deid_lab.pdf.document import PdfErrorKind
         from deid_lab.pdf.scan import ScanError
 
-        record = _document_record(0, statuses={}, error_kinds={
+        record = document_record(0, statuses={}, error_kinds={
             "image": [PdfErrorKind.RENDER_FAILED, ScanError(2, "gliner_failed", "x")]},
             seconds=1.0)
         assert record["error_kinds"] == {"image": ["render_failed", "gliner_failed"]}
 
     def test_page(self):
-        record = _page_record(3, 2, {"render_seconds": 0.5, "ocr_seconds": 11.25})
+        record = page_record(3, 2, {"render_seconds": 0.5, "ocr_seconds": 11.25})
         assert record == {"record": "page", "doc_index": 3, "page_number": 2,
                           "timings": {"ocr_seconds": 11.25, "render_seconds": 0.5}}
 
@@ -225,14 +225,14 @@ class TestRecords:
 
     @pytest.mark.parametrize("state", ["completed", "interrupted", "failed"])
     def test_run_end(self, state):
-        record = _run_end_record(state, counts={"documents": 3}, elapsed_seconds=9.5,
-                                 error_type="MemoryError" if state == "failed" else None)
+        record = run_end_record(state, counts={"documents": 3}, elapsed_seconds=9.5,
+                                error_type="MemoryError" if state == "failed" else None)
         assert set(record) == {"record", "state", "counts", "elapsed_seconds", "error_type"}
         assert record["state"] == state
 
     def test_run_end_states_are_fixed(self):
         with pytest.raises(ValueError):
-            _run_end_record("done", counts={}, elapsed_seconds=1.0)
+            run_end_record("done", counts={}, elapsed_seconds=1.0)
 
 
 # ─────────────────────────────────────────────────────────── the file ──
@@ -243,8 +243,8 @@ def _lines(path):
 class TestTheFile:
     def test_the_name_carries_the_run_id(self, tmp_path):
         run_id = new_run_id()
-        with _ReviewAudit(tmp_path / "review", run_id) as audit:
-            audit.write(_page_record(0, 1, {"render_seconds": 0.1}))
+        with ReviewAudit(tmp_path / "review", run_id) as audit:
+            audit.write(page_record(0, 1, {"render_seconds": 0.1}))
         assert audit.path == (tmp_path / "review" / f"{run_id}_audit.jsonl").resolve()
         assert run_id_of(audit.path) == run_id
         assert [p.name for p in (tmp_path / "review").iterdir()] == [f"{run_id}_audit.jsonl"]
@@ -252,7 +252,7 @@ class TestTheFile:
     def test_a_run_id_is_required(self, tmp_path):
         for bad in ("", "../x", "audit", "20261016_120000_abcdef12/../x"):
             with pytest.raises(ValueError):
-                with _ReviewAudit(tmp_path / "review", bad):
+                with ReviewAudit(tmp_path / "review", bad):
                     pass
         assert not (tmp_path / "review").exists()
 
@@ -260,25 +260,25 @@ class TestTheFile:
         repo = tmp_path / "checkout"
         (repo / ".git").mkdir(parents=True)
         with pytest.raises(OutputInsideRepositoryError):
-            with _ReviewAudit(repo / "review", new_run_id()):
+            with ReviewAudit(repo / "review", new_run_id()):
                 pass
         assert not (repo / "review").exists()
 
     def test_flushed_after_every_record(self, tmp_path):
-        with _ReviewAudit(tmp_path, new_run_id()) as audit:
-            audit.write(_page_record(0, 1, {"render_seconds": 0.1}))
+        with ReviewAudit(tmp_path, new_run_id()) as audit:
+            audit.write(page_record(0, 1, {"render_seconds": 0.1}))
             assert len(_lines(audit.path)) == 1
-            audit.write(_page_record(0, 2, {"render_seconds": 0.2}))
+            audit.write(page_record(0, 2, {"render_seconds": 0.2}))
             assert len(_lines(audit.path)) == 2
 
     def test_one_object_per_line_with_keys_in_order(self, tmp_path):
         run_id = new_run_id()
-        with _ReviewAudit(tmp_path, run_id) as audit:
+        with ReviewAudit(tmp_path, run_id) as audit:
             audit.write(run_start_record(_cfg(tmp_path), unit_keys=["k"]))
-            audit.write(_document_record(0, statuses={"text_layer": "ran", "image": "ran"},
-                                         error_kinds={}, seconds=2.0))
-            audit.write(_run_end_record("completed", counts={"b": 1, "a": 2},
-                                        elapsed_seconds=3.0))
+            audit.write(document_record(0, statuses={"text_layer": "ran", "image": "ran"},
+                                        error_kinds={}, seconds=2.0))
+            audit.write(run_end_record("completed", counts={"b": 1, "a": 2},
+                                       elapsed_seconds=3.0))
         lines = _lines(audit.path)
         assert len(lines) == 3
         for line in lines:
@@ -290,16 +290,16 @@ class TestTheFile:
 
     def test_appended_on_resume(self, tmp_path):
         run_id = new_run_id()
-        with _ReviewAudit(tmp_path, run_id) as audit:
-            audit.write(_run_end_record("interrupted", counts={}, elapsed_seconds=1.0))
-        with _ReviewAudit(tmp_path, run_id) as audit:
+        with ReviewAudit(tmp_path, run_id) as audit:
+            audit.write(run_end_record("interrupted", counts={}, elapsed_seconds=1.0))
+        with ReviewAudit(tmp_path, run_id) as audit:
             audit.write(_run_resumed_record(run_id, documents_done=1, documents_redone=0))
         assert [json.loads(line)["record"] for line in _lines(audit.path)] == \
             ["run_end", "run_resumed"]
 
     def test_a_record_missing_a_key_is_refused(self, tmp_path):
-        with _ReviewAudit(tmp_path, new_run_id()) as audit:
-            record = _page_record(0, 1, {})
+        with ReviewAudit(tmp_path, new_run_id()) as audit:
+            record = page_record(0, 1, {})
             del record["timings"]
             with pytest.raises(ValueError):
                 audit.write(record)
@@ -335,16 +335,16 @@ class TestNothingIdentifying:
             "pdfium could not open labs.zip!/Doe/visit.pdf (error code 3: format)",
         ]
         run_id = new_run_id()
-        with _ReviewAudit(review, run_id) as audit:
+        with ReviewAudit(review, run_id) as audit:
             audit.write(run_start_record(cfg, unit_keys=list(chain)))
-            audit.write(_document_record(0, statuses={"image": "error"},
-                                         error_kinds={"image": ["page_load_failed"]},
-                                         details=details, torch_threads_seen=6, seconds=3.5,
-                                         names=chain))
-            audit.write(_page_record(0, 1, {"render_seconds": 0.5}))
+            audit.write(document_record(0, statuses={"image": "error"},
+                                        error_kinds={"image": ["page_load_failed"]},
+                                        details=details, torch_threads_seen=6, seconds=3.5,
+                                        names=chain))
+            audit.write(page_record(0, 1, {"render_seconds": 0.5}))
             audit.write(_run_resumed_record(run_id, documents_done=1, documents_redone=0))
-            audit.write(_run_end_record("failed", counts={"documents": 1}, elapsed_seconds=4.0,
-                                        error_type="OSError"))
+            audit.write(run_end_record("failed", counts={"documents": 1}, elapsed_seconds=4.0,
+                                       error_type="OSError"))
         text = audit.path.read_text(encoding="utf-8")
         escaped = json.dumps(text)
         assert len(text.splitlines()) == 5

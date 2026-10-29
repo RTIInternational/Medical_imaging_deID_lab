@@ -26,7 +26,7 @@ import pytest
 from deid_lab.pdf import page_images
 from deid_lab.pdf.image_scan import IMAGE_SCAN_COLUMNS
 from deid_lab.pdf.page_images import MAX_SIDE, PageImageFile, write_page_image
-from deid_lab.triage.render import COLOR_PII, BoxAnnotation, annotate_frame
+from deid_lab.triage.render import COLOR_PII, COLOR_TEXT, BoxAnnotation, annotate_frame
 from deid_lab.utils.output_guard import OutputInsideRepositoryError
 from deid_lab.utils.run_stamp import RUN_ID_RE, new_run_id, stamped
 
@@ -135,6 +135,60 @@ class TestWhichPages:
             write(review, run_id, [row(1, (20, 20, 200, 32), page_number=2)])
         assert not review.exists()
 
+    def test_an_ink_no_text_page_gets_one(self, review, run_id):
+        """Decided 2026-10-28: ink and no text read (a photo, a signature, a
+        stamp) is a page a person must look at -- it gets an image."""
+        written = write(review, run_id, [], ink_no_text=True)
+        assert written is not None and written.path.is_file() and written.boxes == 0
+        assert "ink" in page_images._header_lines(
+            doc_index=3, page_number=1, flagged=False, first=0, other=0, amber=0, scale=1.0,
+            ink_no_text=True, detect_all_text=False)[0]
+
+
+# ──────────────────────────────────────────── detect_all_text, in amber ──
+class TestBoxesWithoutAFinding:
+    """Decided 2026-10-28: with ``detect_all_text``, a box read with no finding
+    is drawn in amber -- distinct from a finding (red) and another rotation's
+    reading (dashed blue) -- and the legend counts them. Without it, nothing
+    of such a row is drawn."""
+
+    def _rows(self):
+        return [row(1, (40, 300, 160, 340)),
+                row(2, (40, 200, 160, 240), label=None, matched="")]
+
+    def test_drawn_in_amber_with_detect_all_text(self, review, run_id):
+        pixels = page()
+        written = write(review, run_id, self._rows(), pixels=pixels, detect_all_text=True)
+        assert (written.boxes, written.text_boxes) == (1, 1)
+        image = read_png(written.path)
+        top = band_height(image, pixels)
+        assert tuple(image[top + 220, 40]) == COLOR_TEXT           # the amber box's edge
+        assert tuple(image[top + 320, 40]) == COLOR_PII            # the finding's, red
+
+    def test_not_drawn_without_it(self, review, run_id):
+        pixels = page()
+        written = write(review / "a", run_id, self._rows(), pixels=pixels)
+        alone = write(review / "b", run_id, self._rows()[:1], pixels=pixels)
+        assert written.text_boxes == 0
+        assert written.path.read_bytes() == alone.path.read_bytes()
+        image = read_png(written.path)
+        top = band_height(image, pixels)
+        assert not has_colour(image[top:], COLOR_TEXT)
+
+    def test_the_legend_counts_them(self):
+        lines = page_images._header_lines(doc_index=3, page_number=1, flagged=False, first=1,
+                                          other=0, amber=2, scale=1.0, ink_no_text=False,
+                                          detect_all_text=True)
+        assert any("2 read with no finding (amber)" in line for line in lines)
+        off = page_images._header_lines(doc_index=3, page_number=1, flagged=False, first=1,
+                                        other=0, amber=0, scale=1.0, ink_no_text=False,
+                                        detect_all_text=False)
+        assert not any("amber" in line for line in off)
+
+    def test_alone_they_give_no_image(self, review, run_id):
+        """A page whose only boxes have no finding needs no look by that alone."""
+        assert write(review, run_id, self._rows()[1:], detect_all_text=True) is None
+
 
 # ──────────────────────────────────────────────────── where, and its name ──
 class TestWhereAndName:
@@ -239,11 +293,12 @@ class TestDrawing:
         assert np.array_equal(image[top:top + 250], pixels[:250])
 
     def test_the_header_is_the_reviews_own(self, review, run_id):
-        """The band holds the review's header and nothing of annotate_frame's.
+        """The band holds the review's header and its legend, and nothing else.
 
-        ``annotate_frame`` always writes "N would be redacted (red) ..." --
-        right for DICOM, wrong for a review that redacts nothing. The band is
-        exactly what the review's header drawing makes alone."""
+        ``annotate_frame`` writes "N would be redacted (red) ..." unless it is
+        given a header -- right for DICOM, wrong for a review that redacts
+        nothing. The band is exactly what the review's header drawing makes
+        alone."""
         pixels = page()
         rows = [row(1, (40, 300, 160, 340)), row(2, (40, 350, 160, 380), rotation=180,
                                                  rotations_read="180")]
@@ -252,9 +307,26 @@ class TestDrawing:
         top = band_height(image, pixels)
         alone = page_images._header_band(
             pixels.shape[1], pixels.shape[0], doc_index=3, page_number=1, flagged=True,
-            first=1, other=1, scale=1.0)
+            first=1, other=1, amber=0, scale=1.0, ink_no_text=False, detect_all_text=False)
         assert alone.shape[0] == top
         assert np.array_equal(image[:top], alone)
+
+    def test_annotate_frame_draws_the_review_header_itself(self, review, run_id, monkeypatch):
+        """No band painted over DICOM's header (the 5-9 workaround): the
+        header text is annotate_frame's own argument, titled "review"."""
+        calls = []
+        real = page_images.annotate_frame
+
+        def spy(display, annotations, **kwargs):
+            calls.append(kwargs)
+            return real(display, annotations, **kwargs)
+
+        monkeypatch.setattr(page_images, "annotate_frame", spy)
+        write(review, run_id, [row(1, (40, 300, 160, 340))], flagged=True)
+        assert len(calls) == 1
+        header = calls[0]["header"]
+        assert header.startswith("review  |  document 3, page 1")
+        assert "redacted" not in header and calls[0]["label_text"] is False
 
     @pytest.mark.parametrize("shape", [(30, 30), (60, 1400), (2200, 1700), (3000, 400),
                                        (400, 3000)])
@@ -276,10 +348,10 @@ class TestDrawing:
         a different label is not."""
         px = (40, 200, 160, 240)
         one = write(review / "a", run_id, [row(1, px, text="Maria Fairbanks",
-                                                matched="Maria Fairbanks")])
+                                               matched="Maria Fairbanks")])
         two = write(review / "b", run_id, [row(1, px, text="Jo", matched="Jo")])
         three = write(review / "c", run_id, [row(1, px, text="Jo", matched="Jo",
-                                                  label="PHONE")])
+                                                 label="PHONE")])
         assert one.path.read_bytes() == two.path.read_bytes()
         assert one.path.read_bytes() != three.path.read_bytes()
 
@@ -426,8 +498,23 @@ class TestDicomsDrawingIsUnchanged:
         assert params["title"].default == ""
         assert params["label_text"].default is True
         assert params["max_label_chars"].default == 28
+        assert params["header"].default is None
+        assert params["header"].kind is inspect.Parameter.KEYWORD_ONLY
         assert list(params) == ["display", "annotations", "title", "label_text",
-                                "max_label_chars"]
+                                "max_label_chars", "header"]
+
+    def test_the_header_argument_replaces_dicoms_wording(self):
+        """Decided 2026-10-28: an optional header text, for the page images'
+        "review" -- DICOM, which never passes it, draws exactly as before."""
+        display, boxes = self._fixed()
+        default = annotate_frame(display, boxes)
+        given = annotate_frame(display, boxes, header="review  |  document 1, page 1")
+        assert not np.array_equal(default, given)
+        assert np.array_equal(given, annotate_frame(display, boxes, title="grp  a.dcm",
+                                                    header="review  |  document 1, page 1"))
+        assert np.array_equal(default, annotate_frame(display, boxes, header=None))
+        # outside the header's plate the two are the same drawing
+        assert np.array_equal(default[60:], given[60:])
 
     def test_the_default_call_is_the_explicit_one(self):
         """Version-independent: a changed default changes the default call."""

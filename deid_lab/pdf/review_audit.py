@@ -42,8 +42,9 @@ Library versions come from package metadata (:mod:`importlib.metadata`):
 reading them imports neither torch, paddle, PaddleOCR nor GLiNER. The torch
 thread count is read only from a torch already imported.
 
-⚠️ The writer and the record builders other than :func:`run_start_record`
-are private until the runner (5-6) calls them -- the dead-exports rule.
+The runner (:mod:`deid_lab.pdf.runner`) writes them through
+:class:`ReviewAudit`. ⚠️ ``_run_resumed_record`` stays private until resume
+(5-8) calls it -- the dead-exports rule.
 """
 from __future__ import annotations
 
@@ -65,7 +66,8 @@ from deid_lab.pdf.facts import library_versions
 from deid_lab.utils.output_guard import refuse_if_in_git_repo
 from deid_lab.utils.run_stamp import RUN_ID_RE, stamped
 
-__all__ = ["environment", "run_start_record"]
+__all__ = ["ReviewAudit", "document_record", "environment", "page_record", "run_end_record",
+           "run_start_record"]
 
 #: The record kinds, and the keys each must carry (beyond ``run_id`` and
 #: ``time``, which the writer adds).
@@ -269,10 +271,10 @@ def _clean(text: str, names: Sequence[str]) -> str:
     return text[:_DETAIL_CHARS]
 
 
-def _document_record(doc_index: int, *, statuses: Mapping[str, str],
-                     error_kinds: Mapping[str, Sequence], details: Sequence[str] = (),
-                     torch_threads_seen: Optional[int] = None, seconds: float,
-                     source_status: str = "ok", names: Sequence[str] = ()) -> Dict[str, Any]:
+def document_record(doc_index: int, *, statuses: Mapping[str, str],
+                    error_kinds: Mapping[str, Sequence], details: Sequence[str] = (),
+                    torch_threads_seen: Optional[int] = None, seconds: float,
+                    source_status: str = "ok", names: Sequence[str] = ()) -> Dict[str, Any]:
     """One document: *doc_index* is its place in the run, never its name.
     *names* (its chain) are used only to clean *details*, never written."""
     scrub = _names_in(names)
@@ -289,8 +291,8 @@ def _document_record(doc_index: int, *, statuses: Mapping[str, str],
     }
 
 
-def _page_record(doc_index: int, page_number: int,
-                 timings: Mapping[str, float]) -> Dict[str, Any]:
+def page_record(doc_index: int, page_number: int,
+                timings: Mapping[str, float]) -> Dict[str, Any]:
     return {"record": "page", "doc_index": doc_index, "page_number": page_number,
             "timings": dict(timings)}
 
@@ -301,8 +303,8 @@ def _run_resumed_record(resumed_from: str, *, documents_done: int,
             "documents_done": documents_done, "documents_redone": documents_redone}
 
 
-def _run_end_record(state: str, *, counts: Mapping[str, int], elapsed_seconds: float,
-                    error_type: Optional[str] = None) -> Dict[str, Any]:
+def run_end_record(state: str, *, counts: Mapping[str, int], elapsed_seconds: float,
+                   error_type: Optional[str] = None) -> Dict[str, Any]:
     if state not in RUN_STATES:
         raise ValueError(f"a run ends {', '.join(RUN_STATES)}, not {state!r}")
     return {"record": "run_end", "state": state, "counts": dict(counts),
@@ -310,7 +312,7 @@ def _run_end_record(state: str, *, counts: Mapping[str, int], elapsed_seconds: f
 
 
 # ──────────────────────────────────────────────────────────── the writer ──
-class _ReviewAudit:
+class ReviewAudit:
     """``<review_dir>/<run_id>_audit.jsonl``, appended, flushed per record.
 
     Nothing is created until ``__enter__``, which refuses a review folder
@@ -324,7 +326,7 @@ class _ReviewAudit:
         self.path = None
         self._fh = None
 
-    def __enter__(self) -> "_ReviewAudit":
+    def __enter__(self) -> "ReviewAudit":
         match = RUN_ID_RE.match(self.run_id or "")
         if match is None or match.group(1) != self.run_id:
             raise ValueError("run_id must be one minted by new_run_id()")

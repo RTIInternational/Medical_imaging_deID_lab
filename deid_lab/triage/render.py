@@ -154,10 +154,16 @@ def annotate_frame(
     title: str = "",
     label_text: bool = True,
     max_label_chars: int = 28,
+    header: Optional[str] = None,
 ) -> np.ndarray:
     """Outline every annotation on a copy of *display* and label it.
 
     *display* is not modified -- the caller usually wants the clean frame too.
+
+    *header*, when given, is the header line drawn exactly as written, in
+    place of ``"<title>  |  N would be redacted (red) ..."`` -- the PDF
+    review's page images redact nothing and say so (decided 2026-10-28).
+    ``None``, the default and what DICOM passes, draws exactly as before.
     """
     canvas = display.copy()
     scale = _scaled(0.38, canvas, floor=0.34)
@@ -178,8 +184,9 @@ def annotate_frame(
 
     n_pii = sum(1 for a in annotations if a.is_pii)
     n_text = len(annotations) - n_pii
-    header = (f"{title}  |  " if title else "") + \
-             f"{n_pii} would be redacted (red)   {n_text} left on image (amber)"
+    if header is None:
+        header = (f"{title}  |  " if title else "") + \
+            f"{n_pii} would be redacted (red)   {n_text} left on image (amber)"
     _put_label(canvas, header, (6, int(_scaled(22, canvas, floor=16))),
                COLOR_HEADER_FG, scale, 1)
     return canvas

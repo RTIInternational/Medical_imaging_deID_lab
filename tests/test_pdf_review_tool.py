@@ -143,9 +143,17 @@ class TestTheDryRun:
         counts = tool.dry_run(cfg)
         assert counts["discovery"]["matched"] == 3
         assert counts["selected"] == {"pdf": 2, "units": 2}
-        chosen = tool.select(cfg, tool.discover(cfg))
+        from deid_lab.pdf.runner import PdfReviewRunner
+
+        runner = PdfReviewRunner(cfg)
+        chosen = runner.select(runner.discover())
         assert [pathlib.Path(u.key).name for u in chosen.units] == [
             "s9_owner_only.pdf", "s9_truncated.pdf"]
+
+    def test_discovery_and_selection_are_the_runners(self, tool):
+        """5-6: the tool no longer has its own -- the dry run and the run
+        cannot select different files."""
+        assert not hasattr(tool, "discover") and not hasattr(tool, "select")
 
     def test_an_error_is_exit_one(self, tool, batch, capsys):
         source, review, _ = batch
@@ -154,7 +162,7 @@ class TestTheDryRun:
         assert "invalid-dpi" in out
 
     def test_an_input_that_is_not_a_folder_is_reported_not_listed(self, tool, tmp_path,
-                                                                    capsys):
+                                                                  capsys):
         code, out, _err = _run(tool, capsys, tmp_path / "nowhere", "--review-dir",
                                tmp_path / "review")
         assert code == 1
@@ -323,6 +331,62 @@ class TestTheLedgers:
         from deid_lab.pdf.config import PdfReviewConfig
 
         cfg = tool.config_from_args(["in", "--review-dir", str(tmp_path), "--ledgers-dry-run"])
+        assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")
+
+
+class TestTheRun:
+    """5-6: ``--run`` does the review into ``--review-dir``. Here with the
+    patterns only and no image scan, so no model is loaded."""
+
+    ARGS = ("--no-gliner", "--no-image-scan", "--dpi", "72")
+
+    def test_it_writes_the_ledgers_and_prints_counts(self, tool, batch, capsys):
+        source, review, _ = batch
+        code, out, err = _run(tool, capsys, source, "--review-dir", review, "--run",
+                              *self.ARGS)
+        assert code == 0, out
+        assert "run:" in out and "run ID:" in out and "written in the review folder:" in out
+        [documents] = review.glob("*_documents.csv")
+        assert documents.name.split("_documents.csv")[0] in out
+        for name in ("pages", "image_scan", "text_layer", "metadata", "annotations"):
+            assert len(list(review.glob(f"*_{name}.csv"))) == 1, name
+        assert len(list(review.glob("*_audit.jsonl"))) == 1
+        for name in _names(source):
+            assert name not in out and name not in err, name
+        assert str(review) not in out
+
+    def test_the_run_and_the_dry_run_select_the_same(self, tool, batch):
+        source, review, _ = batch
+        argv = [str(source), "--review-dir", str(review), "--path-filter", "s9_", *self.ARGS]
+        ran = tool.review(tool.config_from_args(argv))
+        dry = tool.dry_run(tool.config_from_args(argv))
+        assert ran["selected"]["units"] == dry["selected"]["units"] == 3
+        assert ran["run"]["documents"] == 3 and ran["run"]["errors"] == 2
+
+    def test_not_inside_a_git_checkout(self, tool, batch, capsys):
+        source, _review, _ = batch
+        inside = pathlib.Path(__file__).resolve().parents[1] / "tests" / "tool_run_out"
+        assert not inside.exists()
+        try:
+            code, out, _err = _run(tool, capsys, source, "--review-dir", inside, "--run",
+                                   *self.ARGS)
+            assert code == 1 and "review-dir-in-repository" in out and "run:" not in out
+            assert not inside.exists()
+        finally:
+            if inside.exists():
+                shutil.rmtree(inside)
+
+    def test_strict_refuses_on_a_preflight_error(self, tool, batch, capsys):
+        source, review, _ = batch
+        code, out, _err = _run(tool, capsys, source, "--review-dir", review, "--run",
+                               "--strict", "--max-pages-per-document", "0", *self.ARGS)
+        assert code == 1 and "invalid-page-limit" in out and "run:" not in out
+        assert not list(review.glob("*_documents.csv"))
+
+    def test_the_flag_is_not_a_setting(self, tool, tmp_path):
+        from deid_lab.pdf.config import PdfReviewConfig
+
+        cfg = tool.config_from_args(["in", "--review-dir", str(tmp_path), "--run"])
         assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")
 
 

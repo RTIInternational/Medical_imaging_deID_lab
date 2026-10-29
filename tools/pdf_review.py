@@ -1,14 +1,28 @@
-"""A PDF review, as a dry run: discover, select, preflight -- and print counts.
+"""A PDF review: a dry run by default (preflight and counts), or the review itself with --run.
 
     python tools/pdf_review.py <input> --review-dir <dir> [options]
+    python tools/pdf_review.py <input> --review-dir <dir> --run [options]
+
+``--run`` (5-6) does the review itself with :class:`deid_lab.pdf.runner.PdfReviewRunner`:
+the same discovery, selection, census and preflight, then the run -- the
+models load once it starts -- writing the six ledgers, the audit and (with
+``--write-page-images``) the page images into ``--review-dir``, which is
+refused inside a git checkout. It prints the preflight report and the run's
+counts and the names of the files it wrote under the run ID -- never a path,
+a file name of the input or anything read from a document. A preflight error
+stops the run only with ``--strict``; it is printed either way. Exit status 1
+on a preflight error, else 0.
+
+Without ``--run``:
 
 Builds a :class:`deid_lab.pdf.config.PdfReviewConfig` from the arguments,
 runs its preflight checks, lists and selects the PDFs and archives under
 ``<input>`` (a local folder or an ``s3://`` prefix; credentials come from the
 environment, as boto3 finds them), takes the census -- every selected
 document opened with pdfium and pypdf to count its pages (on S3 only with
-``--census-s3``) -- and prints the preflight report and **counts only** -- never a path, a file name or anything read from a
-document. Exit status 1 when the preflight has an error, else 0.
+``--census-s3``) -- and prints the preflight report and **counts only** --
+never a path, a file name or anything read from a document. Exit status 1
+when the preflight has an error, else 0.
 
 ``--count-attachments`` also opens every document again and reads its
 attached files the way the run will (:mod:`deid_lab.pdf.attachments`):
@@ -29,75 +43,30 @@ free (:func:`deid_lab.pdf.review_audit.environment`) -- and the keys of the
 audit's ``run_start`` record. It writes no audit: an audit in the review
 folder is what a resume looks for.
 
-It loads no model and scans nothing: the run itself is Phase 5-6, which
-grows this tool into the PDF pipeline's command line. Until then it is the
-caller the dead-exports rule needs for the Phase 5 modules.
+The dry run loads no model and scans nothing.
 """
 from __future__ import annotations
 
 import argparse
 import csv
-import dataclasses
 import sys
 from collections import Counter
 from typing import List, Optional
 
 from deid_lab.pdf.attachments import iter_attachments
-from deid_lab.pdf.census import take_census
 from deid_lab.pdf.config import PdfReviewConfig
 from deid_lab.pdf.containers import ArchiveBudget
 from deid_lab.pdf.coverage import not_scanned
-from deid_lab.pdf.discover import PdfDiscovery, discover_pdfs
+from deid_lab.pdf.discover import PdfDiscovery
 from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
-from deid_lab.pdf.ledgers import LEDGER_COLUMNS, LedgerWriter
+from deid_lab.pdf.ledgers import ENCODING, LEDGER_COLUMNS, LedgerWriter
 from deid_lab.pdf.outcome import document_outcome, is_cut, scan_status
 from deid_lab.pdf.records import KIND_PDF, OK
 from deid_lab.pdf.review_audit import environment, run_start_record
+from deid_lab.pdf.runner import PdfReviewRunner
 from deid_lab.pdf.source import iter_documents
 from deid_lab.pdf.workdir import WorkDir
-from deid_lab.runner.discovery import (NameFilter, apply_filters_and_selection,
-                                       make_s3_client, parse_s3_uri)
 from deid_lab.utils.run_stamp import new_run_id
-
-
-class _CountingFilter(NameFilter):
-    """``path_filter`` at listing (#35), reporting without the input's name:
-    :meth:`NameFilter.report` logs the listing's label, which is a path."""
-
-    def report(self, where: str) -> None:
-        super().report("the input")
-
-
-def _s3_client(cfg: PdfReviewConfig):
-    return make_s3_client(region=cfg.aws_region, access_key=cfg.aws_access_key_id,
-                          secret_key=cfg.aws_secret_access_key,
-                          max_pool_connections=cfg.io_workers)
-
-
-def discover(cfg: PdfReviewConfig, s3_client=None) -> PdfDiscovery:
-    """Every PDF, archive and refusal under the input that ``exclude_dir``
-    and ``path_filter`` let through."""
-    selection = cfg.selection()
-    names = _CountingFilter(selection["terms"], selection["require_all"])
-    if cfg.is_s3_input:
-        bucket, prefix = parse_s3_uri(cfg.input_path)
-        return discover_pdfs(prefix, bucket=bucket, s3_client=s3_client,
-                             exclude_dir=cfg.exclude_dir, name_filter=names,
-                             probe=cfg.probe_magic, io_workers=cfg.io_workers)
-    return discover_pdfs(cfg.input_path, exclude_dir=cfg.exclude_dir, name_filter=names,
-                         probe=cfg.probe_magic, io_workers=cfg.io_workers)
-
-
-def select(cfg: PdfReviewConfig, discovery: PdfDiscovery) -> PdfDiscovery:
-    """*discovery* narrowed by the config's selection -- the path filter
-    again, then the index settings -- in the listing's order."""
-    selection = cfg.selection()
-    keys = apply_filters_and_selection(
-        [unit.key for unit in discovery.units], tuple(selection["terms"]),
-        selection["require_all"], selection["start_index"], selection["max_files"],
-        selection["indices"])
-    by_key = {unit.key: unit for unit in discovery.units}
-    return dataclasses.replace(discovery, units=tuple(by_key[key] for key in keys))
 
 
 def _input_is_listable(cfg: PdfReviewConfig) -> bool:
@@ -131,22 +100,16 @@ def dry_run(cfg: PdfReviewConfig, *, s3_client=None, attachments: bool = False,
         counts["ledgers_written"] = write_empty_ledgers(cfg.review_dir)
     if not _input_is_listable(cfg) or no_work_folder:
         return counts
-    if cfg.is_s3_input and s3_client is None:
-        s3_client = _s3_client(cfg)
-    found = discover(cfg, s3_client)
-    chosen = select(cfg, found)
-    counts["discovery"] = {
-        "listed": found.listed, "matched": found.matched,
-        "not_pdf_or_archive": len(found.unrecognised),
-        **{f"units_{kind}": n for kind, n in sorted(Counter(u.kind for u in found.units).items())},
-    }
+    runner = PdfReviewRunner(cfg, s3_client=s3_client)
+    found = runner.discover()
+    chosen = runner.select(found)
+    counts["discovery"] = _discovery_counts(found)
     counts["selected"] = dict(sorted(Counter(u.kind for u in chosen.units).items()))
     counts["selected"]["units"] = len(chosen.units)
-    census = take_census(chosen, review_dir=cfg.review_dir, s3_client=s3_client,
-                         limits=cfg.archive_limits, count_pages=cfg.counts_pages)
+    census = runner.census(chosen)
     counts["report"] = cfg.validate(census=census)
-    counts["audit_run_start"] = sorted(run_start_record(
-        cfg, unit_keys=[unit.key for unit in chosen.units], census=census))
+    counts["audit_run_start"] = sorted(
+        run_start_record(cfg, unit_keys=chosen.keys, census=census))
     if census.counted:
         limit = cfg.max_pages_per_document
         valid = isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1
@@ -154,8 +117,45 @@ def dry_run(cfg: PdfReviewConfig, *, s3_client=None, attachments: bool = False,
         counts["before_scanning"] = predict(cfg, census, limit if valid else None)
         if attachments:
             counts["attachments"], counts["not_scanned"] = count_attachments(
-                cfg, chosen, s3_client=s3_client)
+                cfg, chosen.discovery, s3_client=runner.s3_client)
     return counts
+
+
+def _discovery_counts(found) -> dict:
+    return {"listed": found.discovery.listed, "matched": found.discovery.matched,
+            "not_pdf_or_archive": len(found.discovery.unrecognised),
+            **{f"units_{kind}": n
+               for kind, n in sorted(Counter(u.kind for u in found.units).items())}}
+
+
+def review(cfg: PdfReviewConfig, *, s3_client=None, observer=None) -> dict:
+    """The run (``--run``): discover, select, census, preflight -- then, unless
+    ``strict`` and the preflight has an error, the run itself. Counts only:
+    the report, the discovery and selection, the census, the run's counts
+    and the files it wrote, by name under its run ID."""
+    runner = PdfReviewRunner(cfg, observer=observer, s3_client=s3_client)
+    out: dict = {"report": cfg.validate(), "fingerprint": cfg.fingerprint(),
+                 "environment": _environment()}
+    if out["report"].errors and (cfg.strict or not _input_is_listable(cfg)
+                                 or _NO_WORK_FOLDER & {f.check for f in out["report"].errors}):
+        return out
+    found = runner.discover()
+    chosen = runner.select(found)
+    out["discovery"] = _discovery_counts(found)
+    out["selected"] = {"units": len(chosen.units)}
+    census = runner.census(chosen)
+    out["report"] = cfg.validate(census=census)
+    if census.counted:
+        limit = cfg.max_pages_per_document
+        valid = isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1
+        out["census"] = census.counts(limit if valid else None)
+    if out["report"].errors and cfg.strict:
+        return out
+    result = runner.run(chosen, census=census)
+    out["run"] = result.counts()
+    out["run_id"] = result.run_id
+    out["artifacts"] = dict(result.artifacts)
+    return out
 
 
 def _environment() -> dict:
@@ -187,7 +187,7 @@ def write_empty_ledgers(review_dir) -> dict:
         with LedgerWriter(work.root, run_id) as writer:
             paths = dict(writer.paths)
         for name, path in paths.items():
-            with open(path, encoding="utf-8", newline="") as handle:
+            with open(path, encoding=ENCODING, newline="") as handle:
                 rows = list(csv.reader(handle))
             if rows != [list(LEDGER_COLUMNS[name])]:
                 raise RuntimeError(f"the {name} ledger was not created as its header alone")
@@ -204,23 +204,26 @@ def count_attachments(cfg: PdfReviewConfig, chosen: PdfDiscovery, *, s3_client=N
     attached files read as the run will, counted as ``<kind>_<status>``
     (plus ``documents_read``), and the places no scan reads, summed.
 
-    ⚠️ Each listed key gets its own byte budget here, which its archive walk
-    in :func:`iter_documents` does not share -- that budget is internal to
-    the walk. The runner (5-6) must pass one budget to both.
+    Each listed key has one byte budget, shared by its archive walk and the
+    attachments read under it, as in the run.
     """
     limits = cfg.archive_limits
     found: Counter = Counter()
     places: Counter = Counter()
     budgets: dict = {}
+
+    def budget_for(key: str) -> ArchiveBudget:
+        return budgets.setdefault(key, ArchiveBudget(limits))
+
     with WorkDir(cfg.review_dir, f"{new_run_id()}{_ATTACHMENTS_SUFFIX}") as work:
-        for item in iter_documents(chosen, work=work, s3_client=s3_client, limits=limits):
+        for item in iter_documents(chosen, work=work, s3_client=s3_client, limits=limits,
+                                   budget_for=budget_for):
             record = item.record
             if record.kind != KIND_PDF or record.status != OK or item.payload is None:
                 continue
             if len(record.chain) == 1 and (record.size or 0) > limits.max_member_bytes:
                 continue                    # too_large: the run will not open it
-            budget = budgets.setdefault(record.chain[0], ArchiveBudget(limits))
-            _read_attachments(item, work, budget, found, places)
+            _read_attachments(item, work, budget_for(record.chain[0]), found, places)
     result = {"documents_read": found.pop("documents_read", 0)}
     result.update(sorted(found.items()))
     return result, dict(sorted(places.items()))
@@ -278,7 +281,7 @@ def predict(cfg: PdfReviewConfig, census, limit) -> dict:
 def format_counts(counts: dict) -> str:
     lines = [counts["report"].summary()]
     for section in ("discovery", "selected", "census", "before_scanning", "attachments",
-                    "not_scanned", "ledgers", "ledgers_written"):
+                    "not_scanned", "ledgers", "ledgers_written", "run"):
         if section not in counts:
             continue
         lines.append(f"{section}:")
@@ -289,6 +292,10 @@ def format_counts(counts: dict) -> str:
         lines.append(f"  {key:<28}{value if value is not None else '-'}")
     if "audit_run_start" in counts:
         lines.append(f"audit run_start keys: {', '.join(counts['audit_run_start'])}")
+    if "run_id" in counts:
+        lines.append(f"run ID: {counts['run_id']}")
+        lines.append("written in the review folder:")
+        lines.extend(f"  {name:<28}{file}" for name, file in counts["artifacts"].items())
     lines.append(f"settings fingerprint: {counts['fingerprint']}")
     return "\n".join(lines)
 
@@ -336,11 +343,14 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--ledgers-dry-run", action="store_true",
                    help="also write the six ledgers, headers only, in a work folder under "
                         "the review folder, read them back and remove them")
+    p.add_argument("--run", action="store_true",
+                   help="do the review: load the models and write the ledgers, the audit "
+                        "and the page images into --review-dir (default: a dry run)")
     return p
 
 
 #: Arguments that are the tool's, not the config's.
-_TOOL_OPTIONS = ("count_attachments", "ledgers_dry_run")
+_TOOL_OPTIONS = ("count_attachments", "ledgers_dry_run", "run")
 
 
 def _parse(argv: Optional[List[str]]):
@@ -358,8 +368,11 @@ def config_from_args(argv: Optional[List[str]] = None) -> PdfReviewConfig:
 
 def main(argv: Optional[List[str]] = None) -> int:
     cfg, options = _parse(argv)
-    counts = dry_run(cfg, attachments=options["count_attachments"],
-                     ledgers=options["ledgers_dry_run"])
+    if options["run"]:
+        counts = review(cfg)
+    else:
+        counts = dry_run(cfg, attachments=options["count_attachments"],
+                         ledgers=options["ledgers_dry_run"])
     print(format_counts(counts))
     return 1 if counts["report"].errors else 0
 

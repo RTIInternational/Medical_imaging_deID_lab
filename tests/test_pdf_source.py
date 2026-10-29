@@ -181,6 +181,28 @@ class TestEveryShape:
             record = got[f"{root}{os.sep}{archive}"][0]
             assert (record.kind, record.status, record.complete) == (KIND_ARCHIVE, OK, True)
 
+    def test_the_caller_can_hold_each_keys_budget(self, corpus, work):
+        """5-6: one byte budget per listed key, shared by its archive walk and
+        the attachments the runner reads afterwards -- so the walk must use
+        the budget the caller holds for that key."""
+        from deid_lab.pdf.containers import ArchiveBudget
+
+        asked, budgets = [], {}
+
+        def budget_for(key):
+            asked.append(key)
+            return budgets.setdefault(key, ArchiveBudget(ArchiveLimits()))
+
+        found = discover_pdfs(str(corpus))
+        res = drain(iter_documents(found, work=work, budget_for=budget_for))
+        archives = [key for key, kind in found.units if kind == "archive"]
+        assert sorted(asked) == sorted(archives), "one budget asked for per archive walked"
+        nested = budgets[str(corpus / "s8_nested.zip")]
+        assert next(h for r, h in res if r.identity.endswith("deep/scan.pdf")) is not None
+        s1 = (corpus / "s1_baseline.pdf").stat().st_size
+        assert nested.used > s1, "the walk charged the caller's budget, both layers"
+        assert budgets[str(corpus / "s8_in.zip")].used >= s1
+
     def test_s9_is_yielded_but_not_judged(self, corpus, work):
         res = drain(iter_documents(discover_pdfs(str(corpus)), work=work))
         got = {os.path.basename(r.chain[0]): (r, h) for r, h in res if len(r.chain) == 1}

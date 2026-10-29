@@ -77,7 +77,7 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -546,7 +546,10 @@ def scan_image(handle: PdfDocumentHandle, detector, engines: OcrEngineCache, *,
                pages: Optional[Sequence[int]] = None, dpi: int = 200,
                detect_all_text: bool = False, lean: bool = True,
                memory_policy: Optional[MemoryPolicy] = None,
-               batch_size: int = 16) -> ScanResult:
+               batch_size: int = 16,
+               on_page: Optional[Callable[[PageImage, Dict[str, object],
+                                           Sequence[Dict[str, object]]], None]] = None
+               ) -> ScanResult:
     """Scan 1: every listed page's image, read by OCR and checked for PII.
 
     Page by page, in the order of *pages* (``None``: every page; checked by
@@ -573,6 +576,13 @@ def scan_image(handle: PdfDocumentHandle, detector, engines: OcrEngineCache, *,
 
     Nothing of pdfium's is open while OCR runs: ``iter_page_images`` closes
     each page before yielding it.
+
+    *on_page* (5-6, additive), when given, is called after each rendered
+    page is read -- ``on_page(page_image, page_row, rows)``: the
+    :class:`~deid_lab.pdf.render.PageImage`, the page's row (the very dict
+    in ``ScanResult.pages``) and that page's rows -- so the runner can draw
+    a page image from these pixels rather than render the page again. Not
+    called for a page that did not render. Without it nothing changes.
     """
     policy = memory_policy if memory_policy is not None else MemoryPolicy()
     rendered = iter_page_images(handle, dpi=dpi, pages=pages)      # checks *pages* now
@@ -599,6 +609,8 @@ def scan_image(handle: PdfDocumentHandle, detector, engines: OcrEngineCache, *,
             errors.append(ScanError(item.page_number, OCR_FAILED,
                                     f"OCR failed during orientation ({_root(exc)})"))
             page_rows.append(row)
+            if on_page is not None:
+                on_page(item, row, ())
             continue
         row.update(_orientation_fields(orientation))
         failure: Optional[ReadingFailed] = None
@@ -617,6 +629,7 @@ def scan_image(handle: PdfDocumentHandle, detector, engines: OcrEngineCache, *,
         pii_seconds = time.perf_counter() - started
         by_text = dict(zip(texts, results))
         page_findings = 0
+        first_row = len(rows)
         for number, box in enumerate(reading.boxes, start=1):
             box_rows, found = _box_rows(item.page_number, number, box, item.dpi_used,
                                         by_text, gliner_on, detect_all_text)
@@ -646,6 +659,8 @@ def scan_image(handle: PdfDocumentHandle, detector, engines: OcrEngineCache, *,
         page_rows.append(row)
         logger.info("Image scan: page %d %s, %d box(es), %d finding(s)", item.page_number,
                     state, len(reading.boxes), page_findings)
+        if on_page is not None:
+            on_page(item, row, tuple(rows[first_row:]))
     page_rows.extend(_blank_page_row(number, NOT_SCANNED)
                      for number in range(1, handle.page_count + 1) if number not in listed)
 

@@ -54,12 +54,16 @@ TEXT_FACTS = ["text_error_kind", "text_lines", "text_chars", "text_findings",
 
 # ─────────────────────────────────────────────────────────────── helpers ──
 def read(path):
-    with open(path, encoding="utf-8", newline="") as fh:
+    with open(path, encoding="utf-8-sig", newline="") as fh:
         return list(csv.DictReader(fh))
 
 
+BOM = b"\xef\xbb\xbf"
+
+
 def header_line(columns):
-    return (",".join(columns) + "\n").encode("utf-8")
+    """A ledger's first bytes: the BOM (decided 2026-10-27, for Excel), the header."""
+    return BOM + (",".join(columns) + "\n").encode("utf-8")
 
 
 def image_page(number, *, findings=0, seconds=1.5, state="text", flagged=False):
@@ -88,15 +92,15 @@ def text_counts(findings=0, lines=3):
 def page_row(number, *, doc=0, identity=IDENTITY, image_findings=0, text_findings=0,
              annotation_findings=0, seconds=1.5, **kwargs):
     kwargs.setdefault("image", image_page(number, findings=image_findings, seconds=seconds))
-    return ledgers._page_row(
+    return ledgers.page_row(
         doc, identity, number, width_pt=612.0, height_pt=792.0, rotate=0,
         image_status="ran", text_status="ran", text=text_counts(text_findings),
         annotation_findings=annotation_findings, **kwargs)
 
 
 def skipped_row(number, *, doc=0, identity=IDENTITY, annotation_findings=0):
-    return ledgers._skipped_page_row(doc, identity, number, width_pt=612.0, height_pt=792.0,
-                                     rotate=90, annotation_findings=annotation_findings)
+    return ledgers.skipped_page_row(doc, identity, number, width_pt=612.0, height_pt=792.0,
+                                    rotate=90, annotation_findings=annotation_findings)
 
 
 def doc_row(**over):
@@ -204,6 +208,28 @@ class TestTheFiles:
         writer.document(doc_row())
         assert len(read(writer.paths["documents"])) == 1
 
+    def test_utf8_with_a_byte_order_mark_once(self, writer):
+        """Excel reads a CSV without a BOM in the machine's code page, and a
+        name like ``Zoë`` comes out as mojibake. One BOM, at the start only."""
+        clean_document(writer, identity="lote/Zoë.pdf")
+        writer.close()
+        for path in writer.paths.values():
+            data = path.read_bytes()
+            assert data.startswith(BOM) and data.count(BOM) == 1, path.name
+        assert "Zoë" in writer.paths["documents"].read_text(encoding="utf-8-sig")
+
+    def test_every_page_and_document_row_is_fsynced(self, writer, monkeypatch):
+        """Decided 2026-10-27: flushed *and* fsynced -- a crash or a power cut
+        keeps every row written before it, which is what resume trusts."""
+        synced = []
+        monkeypatch.setattr(ledgers.os, "fsync", lambda fd: synced.append(fd))
+        writer.page(page_row(1))
+        assert len(synced) == len(NAMES), "every ledger, after the page's rows"
+        assert len(set(synced)) == len(NAMES)
+        writer.page(page_row(2))
+        writer.document(doc_row())
+        assert len(synced) == 3 * len(NAMES)
+
     def test_close_is_idempotent_and_final(self, writer):
         writer.close()
         writer.close()
@@ -238,6 +264,48 @@ class TestValues:
     def test_anything_else_is_refused(self):
         with pytest.raises(TypeError):
             ledgers._cell(object())
+
+
+class TestFormulaGuard:
+    """Decided 2026-10-27: a ledger is opened in a spreadsheet, and a cell
+    starting ``=``, ``+``, ``-``, ``@``, a tab or a carriage return is read
+    as a formula -- text read from a document must never run. Such a text
+    cell gets a leading ``'``. Numbers, booleans and the run's own codes are
+    never touched: ``-3.5`` is a coordinate, not a formula."""
+
+    @pytest.mark.parametrize("text", ["=1+1", "+SUM(A1:A9)", "-2+3", "@cmd", "\tx", "\rx",
+                                      '=HYPERLINK("http://x","y")'])
+    def test_a_text_cell_that_would_be_a_formula_is_neutralised(self, text):
+        assert ledgers._cell(text) == "'" + text
+
+    @pytest.mark.parametrize("text", ["", "Maria", "a=b", "1-2", " =x", "'=x", "x\r\n"])
+    def test_other_text_is_untouched(self, text):
+        assert ledgers._cell(text) == text
+
+    @pytest.mark.parametrize("value, cell", [(-3.5, "-3.5"), (-2, "-2"),
+                                             (float("-inf"), "-inf"), ((-1, 2), "-1;2"),
+                                             (PdfErrorKind.CORRUPT, "corrupt")])
+    def test_numbers_and_codes_are_never_prefixed(self, value, cell):
+        assert ledgers._cell(value) == cell
+
+    def test_in_the_files(self, writer):
+        row = text_row()
+        row.update(text="=cmd|' /C calc'!A0", matched="=cmd", x0=-3.5, y0=-0.25)
+        writer.scan_rows("text_layer", 0, "@batch/-visit.pdf", [row])
+        writer.close()
+        written = read(writer.paths["text_layer"])[0]
+        assert written["text"] == "'=cmd|' /C calc'!A0"
+        assert written["matched"] == "'=cmd"
+        assert written["identity"] == "'@batch/-visit.pdf"
+        assert (written["x0"], written["y0"]) == ("-3.5", "-0.25")
+
+    def test_a_guarded_document_row_still_verifies(self, writer):
+        identity = "=batch/visit.pdf"
+        clean_document(writer, identity=identity)
+        writer.close()
+        row = read(writer.paths["documents"])[0]
+        assert row["identity"] == "'" + identity
+        assert verify_row(row)
         with pytest.raises(TypeError):
             ledgers._cell({"a": 1})
 
@@ -249,7 +317,7 @@ class TestTheScanCsvs:
         assert LEDGER_COLUMNS[SCAN_FILES[scan]] == ("doc_index", "identity") + SCAN_TUPLES[scan]
 
     def test_every_row_carries_the_document_and_its_identity(self, writer):
-        assert writer._scan_rows("text_layer", 3, IDENTITY, [text_row(1), text_row(2)]) == 2
+        assert writer.scan_rows("text_layer", 3, IDENTITY, [text_row(1), text_row(2)]) == 2
         writer.close()
         rows = read(writer.paths["text_layer"])
         assert [(r["doc_index"], r["identity"], r["page_number"]) for r in rows] == [
@@ -260,25 +328,25 @@ class TestTheScanCsvs:
     def test_a_column_the_file_has_no_place_for_is_refused_not_dropped(self, writer):
         extra = dict(text_row(), new_column="x")
         with pytest.raises(ValueError, match="new_column"):
-            writer._scan_rows("text_layer", 0, IDENTITY, [text_row(), extra])
+            writer.scan_rows("text_layer", 0, IDENTITY, [text_row(), extra])
         missing = text_row()
         del missing["chunked"]
         with pytest.raises(ValueError, match="chunked"):
-            writer._scan_rows("text_layer", 0, IDENTITY, [missing])
+            writer.scan_rows("text_layer", 0, IDENTITY, [missing])
         writer.close()
         assert writer.paths["text_layer"].read_bytes() == header_line(
             LEDGER_COLUMNS["text_layer"]), "a refused call writes none of its rows"
 
     def test_an_unknown_scan_is_refused(self, writer):
         with pytest.raises(ValueError):
-            writer._scan_rows("ocr", 0, IDENTITY, [])
+            writer.scan_rows("ocr", 0, IDENTITY, [])
 
     def test_one_identity_per_document(self, writer):
-        writer._scan_rows("text_layer", 0, IDENTITY, [text_row()])
+        writer.scan_rows("text_layer", 0, IDENTITY, [text_row()])
         with pytest.raises(ValueError, match="identity"):
             writer.page(page_row(1, identity="other.pdf"))
         with pytest.raises(ValueError, match="identity"):
-            writer._scan_rows("metadata", 0, "", [])
+            writer.scan_rows("metadata", 0, "", [])
 
 
 # ──────────────────────────────────────────────────────────── pages.csv ──
@@ -344,8 +412,8 @@ class TestPages:
         assert (row["annotation_findings"], row["findings_total"]) == ("2", "2")
 
     def test_a_page_with_the_image_scan_off(self, writer):
-        row = ledgers._page_row(0, IDENTITY, 1, width_pt=612.0, height_pt=792.0, rotate=0,
-                                image_status="not_run", text_status="ran", text=text_counts())
+        row = ledgers.page_row(0, IDENTITY, 1, width_pt=612.0, height_pt=792.0, rotate=0,
+                               image_status="not_run", text_status="ran", text=text_counts())
         writer.page(row)
         writer.close()
         got = read(writer.paths["pages"])[0]
@@ -392,13 +460,13 @@ class TestPages:
     def test_an_image_column_pages_csv_has_no_place_for_is_refused(self):
         image = dict(image_page(1), new_measure=3)
         with pytest.raises(ValueError, match="new_measure"):
-            ledgers._page_row(0, IDENTITY, 1, width_pt=1.0, height_pt=1.0, rotate=0,
-                              image_status="ran", image=image, text_status="not_run")
+            ledgers.page_row(0, IDENTITY, 1, width_pt=1.0, height_pt=1.0, rotate=0,
+                             image_status="ran", image=image, text_status="not_run")
 
     def test_the_image_row_must_be_this_page(self):
         with pytest.raises(ValueError):
-            ledgers._page_row(0, IDENTITY, 2, width_pt=1.0, height_pt=1.0, rotate=0,
-                              image_status="ran", image=image_page(1), text_status="not_run")
+            ledgers.page_row(0, IDENTITY, 2, width_pt=1.0, height_pt=1.0, rotate=0,
+                             image_status="ran", image=image_page(1), text_status="not_run")
 
 
 # ──────────────────────────────────────────────────────── documents.csv ──
@@ -483,7 +551,7 @@ class TestDocuments:
     def test_clean_with_findings_is_refused(self, writer):
         writer.page(page_row(1, text_findings=1))
         writer.page(page_row(2))
-        writer._scan_rows("text_layer", 0, IDENTITY, [text_row()])
+        writer.scan_rows("text_layer", 0, IDENTITY, [text_row()])
         with pytest.raises(ValueError, match="clean"):
             writer.document(doc_row(text_findings=1, findings_total=1, pages_with_findings=1))
         writer.close()
@@ -498,7 +566,7 @@ class TestDocuments:
     def test_a_document_with_findings(self, writer):
         writer.page(page_row(1, text_findings=1))
         writer.page(page_row(2))
-        writer._scan_rows("text_layer", 0, IDENTITY, [text_row()])
+        writer.scan_rows("text_layer", 0, IDENTITY, [text_row()])
         writer.document(doc_row(text_findings=1, findings_total=1, pages_with_findings=1,
                                 clean=False))
         writer.close()
@@ -542,7 +610,7 @@ class TestDocuments:
     def test_findings_must_match_the_scan_rows_written(self, writer):
         for number in (1, 2):
             writer.page(page_row(number))
-        writer._scan_rows("metadata", 0, IDENTITY, [
+        writer.scan_rows("metadata", 0, IDENTITY, [
             dict(dict.fromkeys(METADATA_COLUMNS), label="PERSON", place="info", key="Author")])
         with pytest.raises(ValueError, match="metadata"):
             writer.document(doc_row())
@@ -552,13 +620,13 @@ class TestDocuments:
         """Scan 4 writes a row for every attachment name, found or not."""
         for number in (1, 2):
             writer.page(page_row(number))
-        writer._scan_rows("annotations", 0, IDENTITY, [dict.fromkeys(ANNOTATION_COLUMNS)])
+        writer.scan_rows("annotations", 0, IDENTITY, [dict.fromkeys(ANNOTATION_COLUMNS)])
         writer.document(doc_row())
 
     def test_a_wrong_total_is_refused(self, writer):
         for number in (1, 2):
             writer.page(page_row(number))
-        writer._scan_rows("text_layer", 0, IDENTITY, [text_row()])
+        writer.scan_rows("text_layer", 0, IDENTITY, [text_row()])
         with pytest.raises(ValueError, match="findings_total"):
             writer.document(doc_row(text_findings=1, findings_total=0, clean=False,
                                     pages_with_findings=0))
@@ -570,7 +638,7 @@ class TestDocuments:
         row = doc_row(page_count=2, page_limit=1, pages_in_scope=1, pages_image_scanned=1,
                       pages_text_scanned=1, image_status="partial", text_status="partial",
                       complete=False, clean=False, incomplete_reasons=("page_limit",))
-        assert {c: row[c] for c in writer._page_tallies(0)} == writer._page_tallies(0)
+        assert {c: row[c] for c in writer.page_tallies(0)} == writer.page_tallies(0)
         with pytest.raises(ValueError, match="every page"):
             writer.document(row)
         writer.page(skipped_row(2))
@@ -603,7 +671,7 @@ class TestDocuments:
         writer.page(page_row(1, image=image_page(1, state="ink_no_text")))
         writer.page(skipped_row(2))
         writer.page(skipped_row(3))
-        tallies = writer._page_tallies(0)
+        tallies = writer.page_tallies(0)
         assert tallies == {"pages_in_scope": 1, "pages_image_scanned": 1,
                            "pages_text_scanned": 1, "pages_skipped_by_limit": 2,
                            "page_errors": 0, "pages_with_findings": 0, "pages_flagged": 0,
@@ -637,7 +705,7 @@ class TestDocuments:
         with pytest.raises(ValueError):
             writer.page(page_row(3))
         with pytest.raises(ValueError):
-            writer._scan_rows("text_layer", 0, IDENTITY, [text_row()])
+            writer.scan_rows("text_layer", 0, IDENTITY, [text_row()])
 
     def test_row_check_is_the_writers(self, writer):
         clean_document(writer)
@@ -645,16 +713,16 @@ class TestDocuments:
             writer.document(doc_row(doc_index=1, row_check="00000000"))
 
     def test_the_cells_of_a_document(self):
-        assert ledgers._scan_errors_cell({
+        assert ledgers.scan_errors_cell({
             "text_layer": [ScanError(2, "gliner_failed", "x")],
             "image": [ScanError(1, "ocr_failed", "a"), ScanError(3, "ocr_failed", "b"),
                       ScanError(1, PdfErrorKind.RENDER_FAILED, "c")]}) == (
             "image:ocr_failed;image:render_failed;text_layer:gliner_failed")
-        assert ledgers._scan_errors_cell({}) == ""
+        assert ledgers.scan_errors_cell({}) == ""
         with pytest.raises(ValueError):
-            ledgers._scan_errors_cell({"ocr": ["x"]})
-        assert ledgers._not_scanned_cell((NotScanned("earlier_revisions", 2),
-                                          NotScanned("javascript", 1))) == (
+            ledgers.scan_errors_cell({"ocr": ["x"]})
+        assert ledgers.not_scanned_cell((NotScanned("earlier_revisions", 2),
+                                         NotScanned("javascript", 1))) == (
             "earlier_revisions:2;javascript:1")
 
 
@@ -664,11 +732,11 @@ class TestTwoRunsAreIdentical:
         with LedgerWriter(review, RUN) as w:
             w.page(page_row(1, text_findings=1, seconds=seconds))
             w.page(skipped_row(2))
-            w._scan_rows("text_layer", 0, IDENTITY, [text_row()])
+            w.scan_rows("text_layer", 0, IDENTITY, [text_row()])
             w.document(doc_row(page_count=2, page_limit=1, image_status="partial",
                                text_status="partial", text_findings=1, findings_total=1,
                                complete=False, clean=False, incomplete_reasons=("page_limit",),
-                               **w._page_tallies(0)))
+                               **w.page_tallies(0)))
         return {name: path.read_bytes() for name, path in w.paths.items()}
 
     def test_byte_identical_whatever_the_timings(self, tmp_path):
@@ -697,7 +765,7 @@ class TestEveryColumnAScanEmitsIsWritten:
 
     def _check(self, writer, scan, result):
         assert result.rows, f"the {scan} scan found nothing to test with"
-        writer._scan_rows(scan, 0, IDENTITY, result.rows)
+        writer.scan_rows(scan, 0, IDENTITY, result.rows)
         writer.close()
         header = LEDGER_COLUMNS[SCAN_FILES[scan]]
         for row in result.rows:
@@ -728,14 +796,14 @@ class TestEveryColumnAScanEmitsIsWritten:
         for image in result.pages:
             timings |= {c for c, v in image.items() if c.endswith("_seconds")}
             if image["image_state"] == "not_scanned":
-                row = ledgers._skipped_page_row(0, IDENTITY, image["page_number"],
-                                                width_pt=612.0, height_pt=792.0, rotate=0)
+                row = ledgers.skipped_page_row(0, IDENTITY, image["page_number"],
+                                               width_pt=612.0, height_pt=792.0, rotate=0)
             else:
-                row = ledgers._page_row(0, IDENTITY, image["page_number"], width_pt=612.0,
-                                        height_pt=792.0, rotate=0, image_status="ran",
-                                        image=image, text_status="not_run")
+                row = ledgers.page_row(0, IDENTITY, image["page_number"], width_pt=612.0,
+                                       height_pt=792.0, rotate=0, image_status="ran",
+                                       image=image, text_status="not_run")
             writer.page(row)
-        writer._scan_rows("image", 0, IDENTITY, result.rows)
+        writer.scan_rows("image", 0, IDENTITY, result.rows)
         assert set(TIMINGS) <= timings, "the scan's timings were not exercised"
         writer.close()
         pages = read(writer.paths["pages"])

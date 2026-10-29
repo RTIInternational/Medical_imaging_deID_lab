@@ -72,6 +72,18 @@ def cli_options() -> set[str]:
     return found
 
 
+def pdf_review_options() -> set[str]:
+    """Every long option of ``tools/pdf_review.py`` -- the PDF review's command
+    line, which the README shows beside deid-lab's -- read from its parser."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "pdf_review_tool_for_docs", PKG_ROOT / "tools" / "pdf_review.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {o for o in module._parser()._option_string_actions if o.startswith("--")}
+
+
 def readme_flags() -> set[str]:
     return set(re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]+)", readme()))
 
@@ -116,10 +128,23 @@ class TestEveryOptionIsDocumented:
 
     def test_the_readme_invents_no_options(self):
         """Docs → code, for typos and for options that were removed."""
-        invented = sorted(readme_flags() - cli_options() - FOREIGN_FLAGS)
+        invented = sorted(readme_flags() - cli_options() - FOREIGN_FLAGS
+                          - pdf_review_options())
         assert not invented, (
             "the README documents options that do not exist: " + ", ".join(invented)
         )
+
+    def test_the_pdf_review_section_shows_real_options(self):
+        """The PDF review's own command line: what the README shows of it
+        exists, and its run and dry-run flags are shown."""
+        options = pdf_review_options()
+        assert {"--run", "--review-dir", "--write-page-images"} <= options
+        text = readme()
+        start = text.index("### PDF review")
+        section = text[start:text.index("\n## ", start)]
+        shown = set(re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]+)", section))
+        assert {"--run", "--review-dir"} <= shown
+        assert not shown - options, f"not options of tools/pdf_review.py: {shown - options}"
 
     def test_every_command_is_documented(self):
         commands = cli_commands()

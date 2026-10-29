@@ -31,12 +31,22 @@ byte-identical ledgers.
 
 Values
 ------
-UTF-8, rows ended by ``\\n`` alone (the file is opened with ``newline=""``;
-read it back the same way), columns in a fixed order. One spelling per
-value (:func:`_cell`): None is blank; booleans ``True`` / ``False``; whole
-numbers as digits; other numbers to six decimal places, trailing zeros
-dropped (``612.0`` is ``612``, ``-0.0`` is ``0``); a tuple or list
-``;``-joined; an enum its value. Anything else is refused.
+UTF-8 **with a byte-order mark** (:data:`ENCODING`, ``utf-8-sig``: Excel
+reads a CSV without one in the machine's code page; decided 2026-10-27 --
+read it back with ``utf-8-sig`` too), rows ended by ``\\n`` alone (the file is
+opened with ``newline=""``; read it back the same way), columns in a fixed
+order. One spelling per value (:func:`_cell`): None is blank; booleans
+``True`` / ``False``; whole numbers as digits; other numbers to six decimal
+places, trailing zeros dropped (``612.0`` is ``612``, ``-0.0`` is ``0``); a
+tuple or list ``;``-joined; an enum its value. Anything else is refused.
+
+**The formula guard** (decided 2026-10-27). A spreadsheet reads a cell that
+starts with ``=``, ``+``, ``-``, ``@``, a tab or a carriage return
+(:data:`FORMULA_STARTS`) as a formula, and text read from a document must
+never run. So a **text** cell that starts with one gets a leading ``'``:
+``=HYPERLINK(...)`` is written ``'=HYPERLINK(...)``. Numbers (``-3.5`` is a
+coordinate), booleans and the run's own codes are never prefixed. The
+``row_check`` is over the cells as written, guard included.
 
 **Blank means "not read"** -- never ``0`` or ``False``. A scan that did not
 run on a page leaves every one of its facts blank there; a scan that did not
@@ -66,8 +76,8 @@ that opened, its error kind for one that did not, blank when it never
 reached the opener; ``container`` is blank for a listed file, ``archive``
 or ``attachment`` for one inside another, whose ``doc_index`` is
 ``parent_index`` (attachments); ``depth`` counts the layers around it.
-``scan_errors`` is ``scan:kind`` per distinct kind (:func:`_scan_errors_cell`),
-``not_scanned`` ``place:count`` (:func:`_not_scanned_cell`),
+``scan_errors`` is ``scan:kind`` per distinct kind (:func:`scan_errors_cell`),
+``not_scanned`` ``place:count`` (:func:`not_scanned_cell`),
 ``incomplete_reasons`` ``;``-joined in the outcome's order. ``row_check``
 is the first 8 hex digits of the SHA-256 of the row's other cells, as
 written, in column order (a JSON list) -- :func:`verify_row` tells a row a
@@ -85,14 +95,12 @@ The writer refuses a document row when:
   page counts (``pages_in_scope`` ... ``pages_ink_no_text``) are not the
   ones those page rows add up to.
 
-Rows are flushed after every page and every document row; a document's
-scan rows and page rows come before its document row.
-
-⚠️ Until the runner (5-6) calls them, the page-row builders
-(:func:`_page_row`, :func:`_skipped_page_row`), the cell helpers
-(:func:`_scan_errors_cell`, :func:`_not_scanned_cell`) and
-:meth:`LedgerWriter._scan_rows` / :meth:`LedgerWriter._page_tallies` are
-private -- the dead-exports rule.
+Rows are flushed **and fsynced** after every page and every document row
+(decided 2026-10-27); a document's scan rows and page rows come before its
+document row. The runner (:mod:`deid_lab.pdf.runner`) builds the page rows
+with :func:`page_row` / :func:`skipped_page_row`, the cells with
+:func:`scan_errors_cell` / :func:`not_scanned_cell`, and fills a document's
+page counts from :meth:`LedgerWriter.page_tallies`.
 """
 from __future__ import annotations
 
@@ -102,6 +110,7 @@ import io
 import json
 import math
 import numbers
+import os
 from collections import Counter
 from enum import Enum
 from pathlib import Path
@@ -118,8 +127,13 @@ from deid_lab.pdf.text_layer import TEXT_LAYER_COLUMNS
 from deid_lab.utils.output_guard import refuse_if_in_git_repo
 from deid_lab.utils.run_stamp import RUN_ID_RE, stamped
 
-__all__ = ["DOCUMENT_COLUMNS", "LEDGER_COLUMNS", "LedgerWriter", "PAGE_COLUMNS", "SCAN_FILES",
-           "verify_row"]
+__all__ = ["DOCUMENT_COLUMNS", "ENCODING", "FORMULA_STARTS", "LEDGER_COLUMNS", "LedgerWriter",
+           "PAGE_COLUMNS", "SCAN_FILES", "not_scanned_cell", "page_row", "scan_errors_cell",
+           "skipped_page_row", "verify_row"]
+
+#: The ledgers' encoding: UTF-8 with a byte-order mark, for Excel. Read them
+#: back with it too.
+ENCODING = "utf-8-sig"
 
 # ───────────────────────────────────────────────────────────── columns ──
 #: One row per document: identity and source; opening and facts; scan
@@ -223,16 +237,22 @@ _check_layout()
 _FLOAT_PLACES = 6
 
 
+#: A text cell starting with one of these is a formula to a spreadsheet.
+FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
+
+
 def _cell(value) -> str:
     """*value* as written in a ledger; see the module docstring."""
     if value is None:
         return ""
     if isinstance(value, Enum):
         value = value.value
+        if isinstance(value, str):
+            return value                  # one of the run's own codes: never a formula
     if isinstance(value, bool):
         return "True" if value else "False"
     if isinstance(value, str):
-        return value
+        return "'" + value if value.startswith(FORMULA_STARTS) else value
     if isinstance(value, numbers.Integral):
         return str(int(value))
     if isinstance(value, numbers.Real):
@@ -281,7 +301,7 @@ def _kinds_cell(errors: Iterable) -> str:
     return ";".join(sorted({_kind(e) for e in errors} - {""}))
 
 
-def _scan_errors_cell(errors: Mapping[str, Iterable]) -> str:
+def scan_errors_cell(errors: Mapping[str, Iterable]) -> str:
     """``{scan: errors}`` as documents.csv's ``scan_errors``: ``scan:kind``
     for each distinct kind, scans in :data:`~deid_lab.pdf.config.SCANS`
     order, kinds sorted."""
@@ -292,7 +312,7 @@ def _scan_errors_cell(errors: Mapping[str, Iterable]) -> str:
                     for kind in sorted({_kind(e) for e in errors.get(which, ())} - {""}))
 
 
-def _not_scanned_cell(places: Iterable) -> str:
+def not_scanned_cell(places: Iterable) -> str:
     """:func:`~deid_lab.pdf.coverage.not_scanned`'s places as ``place:count``."""
     return ";".join(f"{p.place}:{p.count}" for p in places)
 
@@ -324,12 +344,12 @@ def _read_back(cells: Sequence[str]) -> Dict[str, object]:
 
 
 # ──────────────────────────────────────────────────────────── page rows ──
-def _page_row(doc_index: int, identity: str, page_number: int, *, width_pt, height_pt,
-              rotate, image_status: str, text_status: str,
-              image: Optional[Mapping[str, object]] = None, image_errors: Iterable = (),
-              text: Optional[Mapping[str, int]] = None, text_errors: Iterable = (),
-              annotation_findings: Optional[int] = None, in_scope: bool = True,
-              skip_reason: Optional[str] = None) -> Dict[str, object]:
+def page_row(doc_index: int, identity: str, page_number: int, *, width_pt, height_pt,
+             rotate, image_status: str, text_status: str,
+             image: Optional[Mapping[str, object]] = None, image_errors: Iterable = (),
+             text: Optional[Mapping[str, int]] = None, text_errors: Iterable = (),
+             annotation_findings: Optional[int] = None, in_scope: bool = True,
+             skip_reason: Optional[str] = None) -> Dict[str, object]:
     """One pages.csv row (5-6 calls this).
 
     *image* is the image scan's page row (``IMAGE_PAGE_COLUMNS``), or None
@@ -367,16 +387,16 @@ def _page_row(doc_index: int, identity: str, page_number: int, *, width_pt, heig
     return row
 
 
-def _skipped_page_row(doc_index: int, identity: str, page_number: int, *, width_pt,
-                      height_pt, rotate,
-                      annotation_findings: Optional[int] = None) -> Dict[str, object]:
+def skipped_page_row(doc_index: int, identity: str, page_number: int, *, width_pt,
+                     height_pt, rotate,
+                     annotation_findings: Optional[int] = None) -> Dict[str, object]:
     """The pages.csv row of a page past the page limit: neither page scan
     ran, so their facts are blank. The annotation scan covers every page,
     so its count is a fact (blank when it did not run)."""
-    return _page_row(doc_index, identity, page_number, width_pt=width_pt,
-                     height_pt=height_pt, rotate=rotate, image_status=NOT_RUN,
-                     text_status=NOT_RUN, annotation_findings=annotation_findings,
-                     in_scope=False, skip_reason=PAGE_LIMIT)
+    return page_row(doc_index, identity, page_number, width_pt=width_pt,
+                    height_pt=height_pt, rotate=rotate, image_status=NOT_RUN,
+                    text_status=NOT_RUN, annotation_findings=annotation_findings,
+                    in_scope=False, skip_reason=PAGE_LIMIT)
 
 
 # ─────────────────────────────────────────────────────────── the checks ──
@@ -520,7 +540,7 @@ class LedgerWriter:
         review.mkdir(parents=True, exist_ok=True)
         try:
             for name, columns in LEDGER_COLUMNS.items():
-                handle = open(self.paths[name], "x", encoding="utf-8", newline="")
+                handle = open(self.paths[name], "x", encoding=ENCODING, newline="")
                 self._files[name] = handle
                 self._writers[name] = csv.writer(handle, lineterminator="\n")
                 self._writers[name].writerow(columns)
@@ -539,8 +559,8 @@ class LedgerWriter:
         self.close()
 
     # ── writing ──
-    def _scan_rows(self, which: str, doc_index: int, identity: str,
-                   rows: Iterable[Mapping[str, object]]) -> int:
+    def scan_rows(self, which: str, doc_index: int, identity: str,
+                  rows: Iterable[Mapping[str, object]]) -> int:
         """Write one scan's *rows* for a document -- each with exactly that
         scan's columns -- and return how many. All are checked before any is
         written. Not flushed until the next page or document row."""
@@ -575,7 +595,7 @@ class LedgerWriter:
             raise ValueError(f"page {number} of document {doc} is already in pages.csv")
         _check_page(row)
         self._writers["pages"].writerow([_cell(row[c]) for c in PAGE_COLUMNS])
-        self._flush()
+        self._flush(sync=True)
         self._written(doc, row["identity"])
         pages.add(number)
         tally = self._tallies.setdefault(doc, Counter())
@@ -597,17 +617,17 @@ class LedgerWriter:
         doc = row["doc_index"]
         self._own(doc, row["identity"])
         _check_document(row, findings=self._findings.get(doc, Counter()),
-                        pages=self._pages.get(doc, set()), tallies=self._page_tallies(doc))
+                        pages=self._pages.get(doc, set()), tallies=self.page_tallies(doc))
         cells = [_cell(row[c]) for c in DOCUMENT_COLUMNS[:-1]]
         cells.append(_check_of(cells))
         if not verify_row(_read_back(cells)):
             raise ValueError("the row does not read back as written")
         self._writers["documents"].writerow(cells)
-        self._flush()
+        self._flush(sync=True)
         self._written(doc, row["identity"])
         self._documents.add(doc)
 
-    def _page_tallies(self, doc_index: int) -> Dict[str, int]:
+    def page_tallies(self, doc_index: int) -> Dict[str, int]:
         """documents.csv's page counts, from the pages.csv rows written for
         *doc_index* (5-6 fills the document row with these)."""
         tally = self._tallies.get(doc_index, Counter())
@@ -639,6 +659,11 @@ class LedgerWriter:
     def _written(self, doc_index: int, identity: str) -> None:
         self._identity[doc_index] = identity
 
-    def _flush(self) -> None:
+    def _flush(self, sync: bool = False) -> None:
+        """Flush every ledger; with *sync*, also ``os.fsync`` each -- after
+        every page's rows and every document row (decided 2026-10-27), so a
+        crash or a power cut keeps every row written before it."""
         for handle in self._files.values():
             handle.flush()
+            if sync:
+                os.fsync(handle.fileno())

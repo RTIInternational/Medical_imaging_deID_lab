@@ -35,7 +35,7 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from dataclasses import replace
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 from deid_lab.pdf.containers import ArchiveBudget, ArchiveLimits, read_head, walk
 from deid_lab.pdf.discover import (
@@ -72,6 +72,7 @@ def iter_documents(
     work: WorkDir,
     s3_client=None,
     limits: ArchiveLimits = ArchiveLimits(),
+    budget_for: Optional[Callable[[str], ArchiveBudget]] = None,
 ) -> Iterator[SourceItem]:
     """Yield a :class:`SourceItem` for every unit of *discovery* and every
     member and refusal inside it, in unit order, an archive's summary after
@@ -81,11 +82,20 @@ def iter_documents(
     discovery (``ValueError`` otherwise, like the Phase 1 listing). *limits*
     are the archive limits, and ``spill_bytes`` also decides when an S3
     object goes to disk.
+
+    *budget_for* (5-6) gives the byte budget of a listed key, by its key,
+    for the archive walk to charge: the runner holds one per key and charges
+    the same one for the attachments it reads afterwards (one budget across
+    the walk and the attachments). By default each walk gets a fresh
+    ``ArchiveBudget(limits)``.
     """
     if discovery.bucket is not None and s3_client is None:
         raise ValueError("reading S3 objects needs s3_client")
+    if budget_for is None:
+        def budget_for(_key: str) -> ArchiveBudget:
+            return ArchiveBudget(limits)
     counts: Counter = Counter()
-    items = _all_items(discovery, work, s3_client, limits)
+    items = _all_items(discovery, work, s3_client, limits, budget_for)
     current: Optional[Payload] = None
     try:
         for item in items:
@@ -105,9 +115,9 @@ def iter_documents(
 
 
 def _all_items(discovery: PdfDiscovery, work: WorkDir, s3_client,
-               limits: ArchiveLimits) -> Iterator[SourceItem]:
+               limits: ArchiveLimits, budget_for) -> Iterator[SourceItem]:
     for unit in discovery.units:
-        yield from _unit_items(unit, discovery.bucket, work, s3_client, limits)
+        yield from _unit_items(unit, discovery.bucket, work, s3_client, limits, budget_for)
 
 
 def _record(key: str, kind: str, status: str, **fields) -> SourceItem:
@@ -138,7 +148,7 @@ def _fetch(key: str, bucket: Optional[str], work: WorkDir, s3_client,
 
 
 def _unit_items(unit: PdfUnit, bucket: Optional[str], work: WorkDir,
-                s3_client, limits: ArchiveLimits) -> Iterator[SourceItem]:
+                s3_client, limits: ArchiveLimits, budget_for) -> Iterator[SourceItem]:
     key, nominated = unit
     if nominated == NOMINATED_UNREADABLE:
         yield _record(key, KIND_ENTRY, UNREADABLE,
@@ -166,7 +176,7 @@ def _unit_items(unit: PdfUnit, bucket: Optional[str], work: WorkDir,
             source = None               # the item owns it now
             yield item
         elif content in ("zip", "tar", "compressed"):
-            for item in walk(source, [key], [0], ArchiveBudget(limits), work):
+            for item in walk(source, [key], [0], budget_for(key), work):
                 if named == PDF and item.record.chain == (key,):
                     note = "named .pdf; content is an archive"
                     detail = f"{note}; {item.record.detail}" if item.record.detail else note

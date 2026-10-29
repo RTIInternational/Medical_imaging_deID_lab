@@ -526,6 +526,35 @@ id_conflict                    header and folder named different patients
 errors
 ```
 
+### PDF review
+
+A separate pipeline (`deid_lab/pdf/`) reviews PDFs -- loose, in ZIP and tar
+archives, and attached inside other PDFs -- with four scans (the page image
+by OCR, the text layer, metadata, annotations). It redacts nothing; it
+writes what a reviewer reads. Its command line is `tools/pdf_review.py`:
+
+```bash
+# a dry run: the preflight and counts -- nothing scanned, no model loaded
+python tools/pdf_review.py /path/to/pdfs --review-dir /secure/review
+# the review: the models load, the ledgers and the audit are written
+python tools/pdf_review.py /path/to/pdfs --review-dir /secure/review --run --write-page-images
+```
+
+`--review-dir` must be a local folder outside every git checkout (it is
+refused inside one) and outside cloud-synced folders: everything written
+there is PHI. Every file a run writes is named with its run ID:
+`<run_id>_documents.csv`, `<run_id>_pages.csv`, one CSV per scan,
+`<run_id>_audit.jsonl` and, with `--write-page-images`, `<run_id>_page_images/`.
+The command prints counts and those file names only.
+
+The ledgers are UTF-8 **with a byte-order mark**, so Excel opens them in the
+right encoding. ⚠️ **Formula guard:** a text cell that starts with `=`, `+`,
+`-`, `@`, a tab or a carriage return is written with a leading `'` --
+`=HYPERLINK(...)` read from a document is written `'=HYPERLINK(...)` -- so a
+spreadsheet shows it as text and never runs it. Numbers (`-3.5` is a
+coordinate), booleans and the run's own codes are never prefixed. Strip the
+`'` before matching a cell against the document's own text.
+
 ## Architecture
 
 ### Core Modules
@@ -595,6 +624,8 @@ deid_lab/pdf/attachments.py          files attached inside a PDF, as documents o
 deid_lab/pdf/review_audit.py         the run audit: settings, versions, counts, timings
 deid_lab/pdf/ledgers.py              the run's ledgers: documents, pages, one CSV per scan
 deid_lab/pdf/page_images.py          a review image of each flagged page, named by number
+deid_lab/pdf/runner.py               PdfReviewRunner -- discover, select, census, run
+deid_lab/pdf/progress.py             a PDF review's progress events: counts, never names
 deid_lab/pdf/image_scan.py           scan 1: each page image read by OCR, upright
 
 deid_lab/pipeline/batch.py           job orchestration

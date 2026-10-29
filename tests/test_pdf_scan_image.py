@@ -292,6 +292,43 @@ class TestTheEngine:
         assert cache.limits == (MemoryPolicy().engine_limit,)
 
 
+class TestThePageHook:
+    """5-6, additive: ``on_page(page_image, page_row, rows)`` after each page
+    is read, so the runner can draw a page image from the pixels the scan
+    already rendered instead of rendering the page again."""
+
+    def test_called_once_per_rendered_page_with_its_own_rows(self):
+        seen = []
+        result, _c, _b = scan(pdf([THREE, []]), TABLE,
+                              on_page=lambda image, row, rows: seen.append((image, row, rows)))
+        assert [image.page_number for image, _row, _rows in seen] == [1, 2]
+        assert [row for _image, row, _rows in seen] == list(result.pages)
+        assert seen[0][1] is result.pages[0], "the page row itself, not a copy"
+        assert list(seen[0][2]) == list(result.rows) and list(seen[1][2]) == []
+        assert seen[0][0].pixels.shape[:2] == (792, 612)
+
+    def test_called_for_a_page_whose_ocr_failed(self):
+        seen = []
+        scan(pdf([THREE, THREE]), TABLE, engine={"fail_on_call": 1},
+             on_page=lambda image, row, rows: seen.append((row["image_state"], len(rows))))
+        assert seen == [("error", 0), ("text", 2)]
+
+    def test_not_called_for_a_page_that_did_not_render(self, monkeypatch):
+        monkeypatch.setattr(image_scan, "iter_page_images", lambda handle, **kw: iter(
+            [PageError(1, PdfErrorKind.PAGE_TOO_LARGE, "too large")]))
+        seen = []
+        scan(pdf([THREE]), TABLE, on_page=lambda *args: seen.append(args))
+        assert seen == []
+
+    def test_without_it_the_result_is_the_same(self):
+        hooked, _c, _b = scan(pdf([THREE, []]), TABLE, on_page=lambda *args: None)
+        plain, _c, _b = scan(pdf([THREE, []]), TABLE)
+        strip = [{k: v for k, v in r.items() if not k.endswith("_seconds")} for r in plain.pages]
+        assert [{k: v for k, v in r.items() if not k.endswith("_seconds")}
+                for r in hooked.pages] == strip
+        assert hooked.rows == plain.rows and hooked.errors == plain.errors
+
+
 class TestNothingLeaks:
     def test_logs_carry_counts_only(self, caplog):
         detector = _detector(StubGliner(names=["Maria Gonzalez"]))
