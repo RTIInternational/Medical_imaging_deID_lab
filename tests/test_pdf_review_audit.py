@@ -28,7 +28,7 @@ from deid_lab.pdf.review_audit import (  # noqa: E402
     page_record,
     ReviewAudit,
     run_end_record,
-    _run_resumed_record,
+    run_resumed_record,
     environment,
     run_start_record,
 )
@@ -38,7 +38,8 @@ from deid_lab.utils.run_stamp import new_run_id, run_id_of  # noqa: E402
 
 PKG_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-RUN_START_KEYS = {"record", "config", "fingerprint", "plan_digest", "plan_units", "versions",
+RUN_START_KEYS = {"record", "config", "fingerprint", "fingerprint_items", "plan_digest",
+                  "plan_units", "versions",
                   "threads", "memory_policy", "memory_estimate_bytes",
                   "memory_available_bytes", "page_limit", "dpi", "gliner_model", "census"}
 COMMON = {"record", "run_id", "time"}
@@ -199,9 +200,22 @@ class TestRecords:
                                  details=["pypdf could not read the document"],
                                  torch_threads_seen=6, seconds=12.5)
         assert set(record) == {"record", "doc_index", "source_status", "statuses",
-                               "error_kinds", "details", "torch_threads_seen", "seconds"}
+                               "error_kinds", "details", "torch_threads_seen", "seconds",
+                               "attachment_bytes"}
+        assert record["attachment_bytes"] == 0
         assert record["record"] == "document" and record["doc_index"] == 3
         assert record["torch_threads_seen"] == 6 and record["seconds"] == 12.5
+
+    def test_the_fingerprint_items_are_digests_not_values(self, tmp_path):
+        """5-8: what resume compares, per item -- and the audit holds no path."""
+        cfg = _cfg(tmp_path)
+        items = run_start_record(cfg, unit_keys=["batch/Jane_Doe.pdf"])["fingerprint_items"]
+        assert {"dpi", "max_pages_per_document", "custom_pii_patterns", "plan",
+                "versions.numpy"} <= set(items)
+        assert all(len(v) == 16 for v in items.values())
+        text = json.dumps(items)
+        assert "Jane_Doe" not in text and str(tmp_path) not in text
+        assert not {"io_workers", "review_dir", "aws_region", "strict"} & set(items)
 
     def test_document_error_kinds_are_values(self):
         from deid_lab.pdf.document import PdfErrorKind
@@ -218,8 +232,8 @@ class TestRecords:
                           "timings": {"ocr_seconds": 11.25, "render_seconds": 0.5}}
 
     def test_run_resumed(self):
-        assert _run_resumed_record("20261016_120000_abcdef12", documents_done=4,
-                                   documents_redone=1) == {
+        assert run_resumed_record("20261016_120000_abcdef12", documents_done=4,
+                                  documents_redone=1) == {
             "record": "run_resumed", "resumed_from": "20261016_120000_abcdef12",
             "documents_done": 4, "documents_redone": 1}
 
@@ -293,7 +307,7 @@ class TestTheFile:
         with ReviewAudit(tmp_path, run_id) as audit:
             audit.write(run_end_record("interrupted", counts={}, elapsed_seconds=1.0))
         with ReviewAudit(tmp_path, run_id) as audit:
-            audit.write(_run_resumed_record(run_id, documents_done=1, documents_redone=0))
+            audit.write(run_resumed_record(run_id, documents_done=1, documents_redone=0))
         assert [json.loads(line)["record"] for line in _lines(audit.path)] == \
             ["run_end", "run_resumed"]
 
@@ -342,7 +356,7 @@ class TestNothingIdentifying:
                                         details=details, torch_threads_seen=6, seconds=3.5,
                                         names=chain))
             audit.write(page_record(0, 1, {"render_seconds": 0.5}))
-            audit.write(_run_resumed_record(run_id, documents_done=1, documents_redone=0))
+            audit.write(run_resumed_record(run_id, documents_done=1, documents_redone=0))
             audit.write(run_end_record("failed", counts={"documents": 1}, elapsed_seconds=4.0,
                                        error_type="OSError"))
         text = audit.path.read_text(encoding="utf-8")

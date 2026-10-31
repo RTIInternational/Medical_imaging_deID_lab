@@ -194,14 +194,14 @@ class TestTheFingerprint:
         assert make(folders).fingerprint() != base
 
     def test_the_pdf_libraries_and_the_model_are_named(self, folders):
-        versions = make(folders)._fingerprint_items()["versions"]
+        versions = make(folders).fingerprint_items()["versions"]
         for name in ("deid_lab", "python", "pypdfium2", "pdfium", "pypdf", "paddleocr",
                      "gliner", "torch", "gliner_model"):
             assert name in versions, name
         assert versions["gliner_model"]
 
     def test_no_secret_reaches_the_items(self, folders):
-        items = make(folders, aws_secret_access_key="other-secret")._fingerprint_items()
+        items = make(folders, aws_secret_access_key="other-secret").fingerprint_items()
         assert "other-secret" not in json.dumps(items, default=str)
 
 

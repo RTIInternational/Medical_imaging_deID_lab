@@ -62,6 +62,7 @@ from deid_lab.pdf.document import PdfDocumentHandle, PdfOpenError
 from deid_lab.pdf.ledgers import ENCODING, LEDGER_COLUMNS, LedgerWriter
 from deid_lab.pdf.outcome import document_outcome, is_cut, scan_status
 from deid_lab.pdf.records import KIND_PDF, OK
+from deid_lab.pdf.resume import ResumeRefused
 from deid_lab.pdf.review_audit import environment, run_start_record
 from deid_lab.pdf.runner import PdfReviewRunner
 from deid_lab.pdf.source import iter_documents
@@ -151,7 +152,11 @@ def review(cfg: PdfReviewConfig, *, s3_client=None, observer=None) -> dict:
         out["census"] = census.counts(limit if valid else None)
     if out["report"].errors and cfg.strict:
         return out
-    result = runner.run(chosen, census=census)
+    try:
+        result = runner.run(chosen, census=census)
+    except ResumeRefused as refused:              # names settings, never values
+        out["refused"] = str(refused)
+        return out
     out["run"] = result.counts()
     out["run_id"] = result.run_id
     out["artifacts"] = dict(result.artifacts)
@@ -292,6 +297,8 @@ def format_counts(counts: dict) -> str:
         lines.append(f"  {key:<28}{value if value is not None else '-'}")
     if "audit_run_start" in counts:
         lines.append(f"audit run_start keys: {', '.join(counts['audit_run_start'])}")
+    if "refused" in counts:
+        lines.append(f"resume refused: {counts['refused']}")
     if "run_id" in counts:
         lines.append(f"run ID: {counts['run_id']}")
         lines.append("written in the review folder:")
@@ -374,7 +381,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         counts = dry_run(cfg, attachments=options["count_attachments"],
                          ledgers=options["ledgers_dry_run"])
     print(format_counts(counts))
-    return 1 if counts["report"].errors else 0
+    return 1 if counts["report"].errors or "refused" in counts else 0
 
 
 if __name__ == "__main__":

@@ -547,6 +547,14 @@ there is PHI. Every file a run writes is named with its run ID:
 `<run_id>_audit.jsonl` and, with `--write-page-images`, `<run_id>_page_images/`.
 The command prints counts and those file names only.
 
+A run that stopped is finished with `--resume <run_id>` and the same
+settings and input: the documents whose `documents.csv` row is whole are
+kept, everything else is thrown away and read again, and the ledgers end up
+byte-identical to those of a run that never stopped. A change to anything
+that affects what is found -- a setting, the pattern file, a library
+version, the file list -- is refused and named; a larger page limit is a new
+run.
+
 The ledgers are UTF-8 **with a byte-order mark**, so Excel opens them in the
 right encoding. ⚠️ **Formula guard:** a text cell that starts with `=`, `+`,
 `-`, `@`, a tab or a carriage return is written with a leading `'` --
@@ -626,6 +634,7 @@ deid_lab/pdf/ledgers.py              the run's ledgers: documents, pages, one CS
 deid_lab/pdf/page_images.py          a review image of each flagged page, named by number
 deid_lab/pdf/runner.py               PdfReviewRunner -- discover, select, census, run
 deid_lab/pdf/progress.py             a PDF review's progress events: counts, never names
+deid_lab/pdf/resume.py               resume a stopped run by its ID; changes refused, named
 deid_lab/pdf/image_scan.py           scan 1: each page image read by OCR, upright
 
 deid_lab/pipeline/batch.py           job orchestration

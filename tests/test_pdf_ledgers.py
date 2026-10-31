@@ -230,6 +230,32 @@ class TestTheFiles:
         writer.document(doc_row())
         assert len(synced) == 3 * len(NAMES)
 
+    def test_reopening_appends_after_what_is_done(self, tmp_path):
+        """5-8: a resumed run appends to the stopped run's ledgers; the
+        documents already written take nothing more; no second BOM."""
+        review = tmp_path / "review"
+        with LedgerWriter(review, RUN) as first:
+            clean_document(first, doc=1)
+        with LedgerWriter(review, RUN, done=[1]) as again:
+            with pytest.raises(ValueError, match="written"):
+                again.page(page_row(1, doc=1))
+            clean_document(again, doc=2, identity="batch/other.pdf")
+        data = again.paths["documents"].read_bytes()
+        assert data.count(BOM) == 1
+        assert [r["doc_index"] for r in read(again.paths["documents"])] == ["1", "2"]
+        assert len(read(again.paths["pages"])) == 4
+
+    def test_reopening_needs_every_ledger_with_its_header(self, tmp_path):
+        review = tmp_path / "review"
+        LedgerWriter(review, RUN).close()
+        (review / f"{RUN}_metadata.csv").unlink()
+        with pytest.raises(FileNotFoundError):
+            LedgerWriter(review, RUN, done=[])
+        LedgerWriter(review, "20261026_120000_0123abce").close()
+        (review / "20261026_120000_0123abce_pages.csv").write_bytes(BOM + b"a,b\n")
+        with pytest.raises(ValueError, match="header"):
+            LedgerWriter(review, "20261026_120000_0123abce", done=[])
+
     def test_close_is_idempotent_and_final(self, writer):
         writer.close()
         writer.close()

@@ -376,6 +376,19 @@ class TestTheRun:
             if inside.exists():
                 shutil.rmtree(inside)
 
+    def test_resume_finishes_the_run_or_names_what_changed(self, tool, batch, capsys):
+        """5-8: ``--resume <run_id>`` with the same settings is the same run;
+        a changed setting is refused by name, exit 1, no traceback."""
+        source, review, _ = batch
+        argv = [str(source), "--review-dir", str(review), "--run", "--path-filter", "s1_",
+                *self.ARGS]
+        first = tool.review(tool.config_from_args(argv))
+        code, out, _err = _run(tool, capsys, *argv, "--resume", first["run_id"])
+        assert code == 0, out
+        assert f"run ID: {first['run_id']}" in out
+        code, out, _err = _run(tool, capsys, *argv[:-1], "100", "--resume", first["run_id"])
+        assert code == 1 and "resume refused:" in out and "dpi" in out
+
     def test_strict_refuses_on_a_preflight_error(self, tool, batch, capsys):
         source, review, _ = batch
         code, out, _err = _run(tool, capsys, source, "--review-dir", review, "--run",

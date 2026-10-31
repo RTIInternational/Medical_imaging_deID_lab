@@ -87,8 +87,10 @@ from deid_lab.pdf.outcome import ERROR, NOT_RUN, RAN, document_outcome, is_cut, 
 from deid_lab.pdf.page_images import PAGE_IMAGES_DIR, write_page_image
 from deid_lab.pdf.progress import HEARTBEAT_SECONDS, PdfReviewObserver, resolve_pdf_observer
 from deid_lab.pdf.records import KIND_ARCHIVE, KIND_PDF, OK, SourceItem, SourceRecord
+from deid_lab.pdf.resume import (ResumeRefused, ResumeState, done_subtree,
+                                 fingerprint_digests, load_resume)
 from deid_lab.pdf.review_audit import (ReviewAudit, document_record, page_record,
-                                       run_end_record, run_start_record)
+                                       run_end_record, run_resumed_record, run_start_record)
 from deid_lab.pdf.scan import GLINER_FAILED, ScanError, ScanResult
 from deid_lab.pdf.source import iter_documents
 from deid_lab.pdf.text_layer import scan_text_layer
@@ -205,6 +207,10 @@ class PdfReviewRunner:
                  detector=None, engines: Optional[OcrEngineCache] = None, s3_client=None,
                  run_id: Optional[str] = None,
                  image_scanner: Callable[..., ScanResult] = scan_image):
+        if cfg.resume:
+            if run_id is not None and run_id != cfg.resume:
+                raise ValueError("run_id must be the run resume names")
+            run_id = cfg.resume
         run_id = run_id if run_id is not None else new_run_id()
         match = RUN_ID_RE.match(run_id) if isinstance(run_id, str) else None
         if match is None or match.group(1) != run_id:
@@ -289,19 +295,30 @@ class PdfReviewRunner:
         """Read every document of *plan*; see the module docstring. *census*
         is :meth:`census`'s result, for the audit and the progress total."""
         cfg = self.cfg
-        if cfg.resume:
-            raise ValueError("resume is not supported by this version of the runner")
         started = time.perf_counter()
         review = refuse_if_in_git_repo(cfg.review_dir, what="the PDF review")
-        state = _Pass(self, review, started)
+        resumed = None
+        if cfg.resume:
+            # Refused -- nothing written -- when anything that affects results changed.
+            resumed = load_resume(review, self.run_id,
+                                  fingerprint_digests(cfg, plan.keys))
+        state = _Pass(self, review, started, resumed)
         with ReviewAudit(review, self.run_id) as audit:
             state.audit = audit
-            audit.write(run_start_record(cfg, unit_keys=plan.keys, census=census))
+            if resumed is None:
+                audit.write(run_start_record(cfg, unit_keys=plan.keys, census=census))
+            else:
+                audit.write(run_resumed_record(self.run_id,
+                                               documents_done=len(resumed.done),
+                                               documents_redone=resumed.redone))
             try:
                 detector, engines, policy = self._models()
                 state.models(detector, engines, policy)
+                if resumed is not None:
+                    resumed.discard_unfinished()
                 with WorkDir(review, self.run_id) as work, \
-                        LedgerWriter(review, self.run_id) as writer:
+                        LedgerWriter(review, self.run_id,
+                                     done=None if resumed is None else resumed.done) as writer:
                     state.work, state.ledgers = work, writer
                     pages = None
                     if census is not None and census.counted:
@@ -364,8 +381,10 @@ def _file_sha256(payload) -> str:
 class _Pass:
     """The state of one run: the open files, the next index, the totals."""
 
-    def __init__(self, runner: PdfReviewRunner, review: Path, started: float):
+    def __init__(self, runner: PdfReviewRunner, review: Path, started: float,
+                 resumed: Optional[ResumeState] = None):
         self.runner = runner
+        self.resumed = resumed
         self.cfg = runner.cfg
         self.observer = runner.observer
         self.review = review
@@ -422,10 +441,56 @@ class _Pass:
     # ── one record ──
     def item(self, item: SourceItem, parent: Optional[_Parent] = None) -> None:
         record = item.record
+        if self._skip_done(record):
+            return
         if record.kind == KIND_PDF and record.status == OK and item.payload is not None:
             self.document(item, parent)
         else:
             self.refusal(record, parent)
+
+    def _skip_done(self, record: SourceRecord) -> bool:
+        """Resuming: when the record about to get the next index is a done
+        document, skip its whole subtree -- indexes kept, the byte budget its
+        attachments spent charged again, its rows counted -- and say so."""
+        index = self.next_index
+        subtree = done_subtree(self.resumed, index)
+        if not subtree:
+            return False
+        rows = self.resumed.rows
+        if rows[index]["identity"] not in (record.identity, "'" + record.identity):
+            raise ResumeRefused("the documents of the run to resume are not this listing's: "
+                                "resume with the same input")
+        budget = self.budget_for(record.chain[0])
+        budget.charge(self.resumed.attachment_bytes.get(index, 0))
+        if self.resumed.budget_exhausted.get(index):
+            budget.exhausted = True
+        for done in subtree:
+            self._count_done_row(done, rows[done])
+        self.next_index = self.resumed.subtree_end[index] + 1
+        return True
+
+    def _count_done_row(self, index: int, row: Mapping[str, str]) -> None:
+        reasons = row["incomplete_reasons"].split(";") if row["incomplete_reasons"] else []
+        statuses = [row[f"{c}_status"] for c in ("image", "text", "metadata", "annotations")]
+        error = (row["source_status"] != OK or row["open_status"] not in ("", OK)
+                 or "too_large" in reasons or ERROR in statuses)
+        if row["kind"] == KIND_ARCHIVE and row["source_status"] == OK:
+            error = False
+        self.totals["documents"] += 1
+        self.totals["complete"] += row["complete"] == "True"
+        self.totals["incomplete"] += row["complete"] != "True"
+        self.totals["clean"] += row["clean"] == "True"
+        self.totals["errors"] += error
+        self.totals["pages_scanned"] += int(row["pages_in_scope"] or 0) \
+            if row["open_status"] == OK else 0
+        self.totals["pages_skipped"] += int(row["pages_skipped_by_limit"] or 0)
+        for which, column in (("image", "image_findings"), ("text_layer", "text_findings"),
+                              ("metadata", "metadata_findings"),
+                              ("annotations", "annotation_findings")):
+            self.findings[which] += int(row[column] or 0)
+        folder = self.review / stamped(self.runner.run_id, PAGE_IMAGES_DIR)
+        if folder.is_dir():
+            self.totals["page_images"] += len(list(folder.glob(f"{index}_p*.png")))
 
     def _new_index(self) -> int:
         index = self.next_index
@@ -450,9 +515,12 @@ class _Pass:
     def _finish_row(self, row: Dict[str, object], *, index: int, statuses: Mapping[str, str],
                     findings: Mapping[str, int], outcome, error: bool,
                     seconds: float, error_kinds: Mapping[str, list], details: List[str],
-                    record: SourceRecord, threads=None) -> None:
-        """Statuses, findings, the outcome -- then write the row, audit it,
-        count it and tell the observer."""
+                    record: SourceRecord, threads=None, spent: int = 0,
+                    exhausted: bool = False) -> None:
+        """Statuses, findings, the outcome -- then audit the row, write it,
+        count it and tell the observer. The audit record comes first, so a
+        row on disk always has the budget its attachments spent in the audit
+        (what resume charges again)."""
         for which in SCANS:
             column = {"image": "image", "text_layer": "text", "metadata": "metadata",
                       "annotations": "annotations"}[which]
@@ -466,11 +534,13 @@ class _Pass:
         row["findings_total"] = sum(known) if known else None
         row.update(complete=outcome.complete, incomplete_reasons=outcome.incomplete_reasons,
                    clean=outcome.clean)
-        self.ledgers.document(row)
-        self.audit.write(document_record(
+        audited = document_record(
             index, statuses=statuses, error_kinds=error_kinds, details=details,
             torch_threads_seen=threads, seconds=round(seconds, 3),
-            source_status=record.status, names=record.chain))
+            source_status=record.status, names=record.chain, attachment_bytes=spent)
+        audited["budget_exhausted"] = bool(exhausted)
+        self.audit.write(audited)
+        self.ledgers.document(row)
         total = int(row["findings_total"] or 0)
         if error:
             verdict = ERROR
@@ -645,10 +715,13 @@ class _Pass:
         places = not_scanned(handle, attachments_scanned=True)
         nested = 0
         here = _Parent(index, record.chain)
+        budget = self.budget_for(record.chain[0])
+        before = budget.used
         for child in iter_attachments(handle, chain=record.chain, positions=record.positions,
-                                      work=self.work, budget=self.budget_for(record.chain[0])):
+                                      work=self.work, budget=budget):
             self.item(child, here)
             nested += 1
+        spent = budget.used - before
 
         statuses = {which: scan_status(on[which], True, page_errors[which], errors[which],
                                        cut and which in _LIMITED) for which in SCANS}
@@ -671,7 +744,8 @@ class _Pass:
                          seconds=time.perf_counter() - started,
                          error_kinds={which: errors[which] for which in SCANS if errors[which]},
                          details=details, record=record,
-                         threads=max(threads) if threads else None)
+                         threads=max(threads) if threads else None, spent=spent,
+                         exhausted=budget.exhausted)
 
     def _page_image_hook(self, index: int):
         """The image scan's per-page hook: a page image when one is asked for."""

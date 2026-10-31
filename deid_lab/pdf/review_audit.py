@@ -9,12 +9,15 @@ only here**, so two runs of the same input write byte-identical ledgers.
 record             what it holds
 =================  ============================================================
 ``run_start``      the settings (secrets removed, paths redacted), the
-                   fingerprint, a digest of the plan (the sorted unit keys,
+                   fingerprint and a short digest per item of it
+                   (``fingerprint_items``, what resume compares, 5-8), a
+                   digest of the plan (the sorted unit keys,
                    hashed), library versions, thread settings, the memory
                    policy with its estimate and the memory free, the page
                    limit, DPI, the GLiNER model, the census's counts
 ``document``       each scan's status, error kinds and details (paths and
-                   names removed), the torch thread count actually seen, seconds
+                   names removed), the torch thread count actually seen, seconds,
+                   the bytes its attachments charged to the byte budget
 ``page``           the page's stage timings
 ``run_resumed``    which run, how many documents were kept and redone
 ``run_end``        counts, elapsed seconds, and ``completed``,
@@ -43,8 +46,8 @@ reading them imports neither torch, paddle, PaddleOCR nor GLiNER. The torch
 thread count is read only from a torch already imported.
 
 The runner (:mod:`deid_lab.pdf.runner`) writes them through
-:class:`ReviewAudit`. ⚠️ ``_run_resumed_record`` stays private until resume
-(5-8) calls it -- the dead-exports rule.
+:class:`ReviewAudit`; a resumed run (5-8) appends ``run_resumed`` to the
+stopped run's own audit.
 """
 from __future__ import annotations
 
@@ -63,16 +66,18 @@ from deid_lab.audit.logger import AUDIT_NAME
 from deid_lab.pdf import memory
 from deid_lab.pdf.config import _GLINER_MODEL, PdfReviewConfig
 from deid_lab.pdf.facts import library_versions
+from deid_lab.pdf.resume import fingerprint_digests
 from deid_lab.utils.output_guard import refuse_if_in_git_repo
 from deid_lab.utils.run_stamp import RUN_ID_RE, stamped
 
 __all__ = ["ReviewAudit", "document_record", "environment", "page_record", "run_end_record",
-           "run_start_record"]
+           "run_resumed_record", "run_start_record"]
 
 #: The record kinds, and the keys each must carry (beyond ``run_id`` and
 #: ``time``, which the writer adds).
 _REQUIRED: Dict[str, tuple] = {
-    "run_start": ("config", "fingerprint", "plan_digest", "plan_units", "versions",
+    "run_start": ("config", "fingerprint", "fingerprint_items", "plan_digest", "plan_units",
+                  "versions",
                   "threads", "memory_policy", "memory_estimate_bytes",
                   "memory_available_bytes", "page_limit", "dpi", "gliner_model", "census"),
     "document": ("doc_index", "source_status", "statuses", "error_kinds", "details",
@@ -228,6 +233,7 @@ def run_start_record(cfg: PdfReviewConfig, *, unit_keys: Iterable[str],
         "record": "run_start",
         "config": _config(cfg),
         "fingerprint": cfg.fingerprint(),
+        "fingerprint_items": fingerprint_digests(cfg, keys),
         "plan_digest": hashlib.sha256("\n".join(keys).encode("utf-8")).hexdigest(),
         "plan_units": len(keys),
         "versions": env["versions"],
@@ -274,9 +280,12 @@ def _clean(text: str, names: Sequence[str]) -> str:
 def document_record(doc_index: int, *, statuses: Mapping[str, str],
                     error_kinds: Mapping[str, Sequence], details: Sequence[str] = (),
                     torch_threads_seen: Optional[int] = None, seconds: float,
-                    source_status: str = "ok", names: Sequence[str] = ()) -> Dict[str, Any]:
+                    source_status: str = "ok", names: Sequence[str] = (),
+                    attachment_bytes: int = 0) -> Dict[str, Any]:
     """One document: *doc_index* is its place in the run, never its name.
-    *names* (its chain) are used only to clean *details*, never written."""
+    *names* (its chain) are used only to clean *details*, never written.
+    *attachment_bytes* is what its attachments charged to the listed key's
+    byte budget -- charged again when a resumed run skips it (5-8)."""
     scrub = _names_in(names)
     return {
         "record": "document",
@@ -288,6 +297,7 @@ def document_record(doc_index: int, *, statuses: Mapping[str, str],
         "details": [_clean(d, scrub) for d in details],
         "torch_threads_seen": torch_threads_seen,
         "seconds": seconds,
+        "attachment_bytes": int(attachment_bytes),
     }
 
 
@@ -297,8 +307,8 @@ def page_record(doc_index: int, page_number: int,
             "timings": dict(timings)}
 
 
-def _run_resumed_record(resumed_from: str, *, documents_done: int,
-                        documents_redone: int) -> Dict[str, Any]:
+def run_resumed_record(resumed_from: str, *, documents_done: int,
+                       documents_redone: int) -> Dict[str, Any]:
     return {"record": "run_resumed", "resumed_from": resumed_from,
             "documents_done": documents_done, "documents_redone": documents_redone}
 

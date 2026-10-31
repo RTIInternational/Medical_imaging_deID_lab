@@ -520,9 +520,15 @@ class LedgerWriter:
     headers (never over an existing one). ``paths`` maps each ledger's name
     (``documents``, ``pages``, then :data:`SCAN_FILES`' values) to its file.
     A context manager; :meth:`close` is idempotent and final.
+
+    *done* (5-8) reopens a stopped run's ledgers instead: every file must
+    exist and start with its header, and is appended to; *done* holds the
+    ``doc_index`` of the documents already written, which take nothing more.
+    Whatever was written for a document not done must have been thrown away
+    first (:meth:`deid_lab.pdf.resume.ResumeState.discard_unfinished`).
     """
 
-    def __init__(self, review_dir, run_id: str):
+    def __init__(self, review_dir, run_id: str, *, done: Optional[Iterable[int]] = None):
         match = RUN_ID_RE.match(run_id) if isinstance(run_id, str) else None
         if match is None or match.group(1) != run_id:
             raise ValueError("run_id must be one minted by new_run_id()")
@@ -537,6 +543,9 @@ class LedgerWriter:
         self._tallies: Dict[int, Counter] = {}
         self._findings: Dict[int, Counter] = {}
         self._documents: Set[int] = set()
+        if done is not None:
+            self._reopen(done)
+            return
         review.mkdir(parents=True, exist_ok=True)
         try:
             for name, columns in LEDGER_COLUMNS.items():
@@ -551,6 +560,25 @@ class LedgerWriter:
             for name in created:              # only the files this writer made
                 self.paths[name].unlink(missing_ok=True)
             raise
+
+    def _reopen(self, done: Iterable[int]) -> None:
+        for name, columns in LEDGER_COLUMNS.items():
+            path = self.paths[name]
+            if not path.is_file():
+                raise FileNotFoundError(f"the {name} ledger of the run to resume is missing")
+            with open(path, encoding=ENCODING, newline="") as fh:
+                header = next(csv.reader(fh), None)
+            if header is None or tuple(header) != columns:
+                raise ValueError(f"the {name} ledger does not start with its header")
+        try:
+            for name in LEDGER_COLUMNS:
+                handle = open(self.paths[name], "a", encoding=ENCODING, newline="")
+                self._files[name] = handle
+                self._writers[name] = csv.writer(handle, lineterminator="\n")
+        except BaseException:
+            self.close()
+            raise
+        self._documents = {int(index) for index in done}
 
     def __enter__(self) -> "LedgerWriter":
         return self

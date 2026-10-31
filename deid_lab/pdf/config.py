@@ -208,7 +208,7 @@ class PdfReviewConfig:
         }
 
     # ── the fingerprint ───────────────────────────────────────────────────
-    def _fingerprint_items(self) -> Dict[str, Any]:
+    def fingerprint_items(self) -> Dict[str, Any]:
         """What :meth:`fingerprint` hashes, by name -- so resume (5-8) can say
         which setting changed."""
         items: Dict[str, Any] = {name: getattr(self, name) for name in _FINGERPRINT_FIELDS}
@@ -233,7 +233,7 @@ class PdfReviewConfig:
         where, never what is found. A test holds every field to one list or
         the other, so a new field has to be placed.
         """
-        text = json.dumps(self._fingerprint_items(), sort_keys=True, default=str)
+        text = json.dumps(self.fingerprint_items(), sort_keys=True, default=str)
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     # ── validation ────────────────────────────────────────────────────────
