@@ -190,6 +190,41 @@ released yet.
     secret;
   - `tools/pdf_review.py`, a dry run that prints the preflight report and
     counts without loading a model.
+- **PDF review pipeline: one run, end to end.** `tools/pdf_review.py --run`
+  reviews a folder, S3 prefix or archive of PDFs with all four scans.
+  - The runner (`pdf/runner.py`, `PdfReviewRunner`): discover, select,
+    census, run. The models load once, in `run()`. Pages past
+    `max_pages_per_document` get `not_run` rows with the reason
+    `page_limit`. Attached PDFs, and PDFs in attached archives, are
+    reviewed as documents of their own within one byte budget per listed
+    file. Progress is reported as events (`pdf/progress.py`) carrying
+    counts only; an observer that raises cannot fail the run.
+  - The ledgers (`pdf/ledgers.py`): six CSVs under one run ID, one row per
+    document, one per page and one per scan finding. A row that
+    contradicts itself is refused rather than written. Each page and
+    document row is flushed to disk as it is written. Files are UTF-8 with
+    a byte-order mark, and a text cell starting with `=`, `+`, `-`, `@`,
+    a tab or a carriage return gets a leading `'`, so a spreadsheet does
+    not run it as a formula.
+  - Page images (`pdf/page_images.py`) for the pages worth a look: labels
+    only, never the detected text. Findings are drawn solid red, the
+    other rotation's boxes dashed blue, and text with no finding amber
+    under `detect_all_text`; `ink_no_text` pages get an image too.
+    `annotate_frame` gains an optional header text, and DICOM's output is
+    unchanged byte for byte.
+  - Resume (`pdf/resume.py`): a stopped run continues under its own run
+    ID, and is refused if a setting, the pattern file or a library version
+    has changed. Finished documents are skipped; a cut-off document's rows
+    and page images are discarded and the document is done again.
+  - The run's peak memory (`peak_commit_bytes()`) is recorded next to the
+    preflight's estimate.
+  - Acceptance with the real models: every planted test item found, and
+    two runs over the synthetic set and two over the 76-page public corpus
+    wrote byte-identical ledgers and page images. The corpus took 36 s a
+    page.
+  - Known issue: on the corpus, peak memory was 13.4 GB against an
+    estimate of 9.4 GB. The excess comes from GLiNER in the text-layer,
+    metadata and annotation scans.
 
 ### Fixed
 
