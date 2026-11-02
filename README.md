@@ -563,6 +563,137 @@ spreadsheet shows it as text and never runs it. Numbers (`-3.5` is a
 coordinate), booleans and the run's own codes are never prefixed. Strip the
 `'` before matching a cell against the document's own text.
 
+Every option of the command line is a field of `PdfReviewConfig`
+(`deid_lab/pdf/config.py`); the same run from Python:
+
+```python
+from deid_lab.pdf.config import PdfReviewConfig
+from deid_lab.pdf.runner import PdfReviewRunner
+
+cfg = PdfReviewConfig(review_dir="/secure/review", input_path="/path/to/pdfs",
+                      write_page_images=True)
+runner = PdfReviewRunner(cfg)
+plan = runner.select(runner.discover())
+census = runner.census(plan)                 # pages counted, no model loaded
+print(cfg.validate(census=census).summary())
+result = runner.run(plan, census=census)     # the models load here
+print(result.counts())
+```
+
+#### documents.csv
+
+One row per document -- every PDF, every archive's own row, every file
+refused or attached -- written after its pages and its attachments' rows.
+**Clean means complete with zero findings, and nothing else**; a blank
+finding count means that scan did not run.
+
+```documents-columns
+doc_index                 the document's number in the run (page images use it)
+identity                  where it is: path!/member!/attachment -- PHI
+kind                      pdf, archive or entry
+container                 blank when listed; archive or attachment when inside one
+parent_index              the PDF it is attached to (attachments, and what is in them)
+depth                     layers around it
+source_status             ok, or why it was refused (not_pdf, encrypted_member, ...)
+size                      bytes read
+sha256                    of the PDF's bytes
+open_status               ok, or why it would not open (encrypted, corrupt, ...)
+pdf_version
+encrypted
+form_type                 none, acroform, xfa_full, xfa_foreground
+page_count
+page_limit                max_pages_per_document, blank for none
+pages_in_scope            pages the image and text scans read
+pages_image_scanned
+pages_text_scanned
+pages_skipped_by_limit
+page_errors               pages a scan could not read
+image_status              ran, partial (page limit), not_run or error
+text_status
+metadata_status
+annotations_status
+image_findings            finding rows written to each scan's CSV
+text_findings
+metadata_findings
+annotation_findings
+findings_total
+pages_with_findings
+pages_flagged             pages whose orientation was unsure
+pages_ink_no_text         pages with ink and no text read: look at them
+gliner_failed             the patterns alone were applied somewhere
+scan_errors               scan:kind for each kind of error recorded
+xfa_form                  XFA datasets are not read (not blocking)
+not_scanned               place:count of what no scan reads
+nested_documents          rows that came from its attachments
+complete                  every scan read all of it
+incomplete_reasons        why not, in a fixed order
+clean                     complete and zero findings
+row_check                 8 hex digits over the other cells: a cut-short row fails
+```
+
+#### pages.csv
+
+One row for every page of every document that opened, pages past the page
+limit included (`in_scope` False). The image-scan columns are those of
+`IMAGE_PAGE_COLUMNS` (`deid_lab/pdf/image_scan.py`) without its timings --
+timings live only in the audit, so two runs of the same input write
+byte-identical ledgers.
+
+```pages-columns
+doc_index
+identity
+page_number
+in_scope                  False past the page limit
+skip_reason               page_limit
+width_pt                  the page as displayed, in points
+height_pt
+rotate                    /Rotate as pdfium applies it
+image_status              ran, not_run or error
+image_state               text, ink_no_text, no_text, error or not_scanned
+image_clean               read in full with no finding
+dpi_requested
+dpi_used                  lower when the page was over the pixel cap
+det_mode                  whole or tiled
+det_side_used
+det_reduced
+tiles
+det_est_mb
+rotations_scanned         the rotations read
+readings
+boxes
+empty_readings            ink OCR read as no letter or digit
+low_confidence_boxes
+merged                    readings merged across rotations
+ink_fraction
+image_findings
+gliner_skipped
+gliner_failed
+torch_threads
+rotation                  the orientation found
+orientation_state
+margin
+flagged                   orientation was unsure
+reason
+vertical_fraction
+text_regions
+boxes_recognised
+candidates_scored
+orientation_scores
+early_exit
+first_candidate_confidence
+scan_rotations
+image_error_kind
+text_status               ran, not_run or error
+text_error_kind
+text_lines
+text_chars
+text_findings
+hidden_layer_lines        lines in a layer the page does not show
+hidden_layer_unknown_lines
+annotation_findings
+findings_total
+```
+
 ## Architecture
 
 ### Core Modules

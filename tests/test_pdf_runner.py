@@ -653,6 +653,19 @@ class TestTheAuditAndTheResult:
         assert all(isinstance(v, int) for v in counts.values())
         assert not (review / ".deid_pdf_work").exists(), "the work folder is removed"
 
+    def test_the_memory_estimate_and_the_peak_are_reported(self, batch):
+        """5-10: the preflight's estimate, and the process's peak commit at
+        the end, in the result and the audit's run_end."""
+        source, review, _ = batch
+        _runner, result = run(config(source, review, path_filter=("s1_",)))
+        assert result.memory_estimate_bytes == memory.MemoryPolicy().estimate_peak_bytes(
+            gliner=True)
+        assert result.peak_commit_bytes is not None and result.peak_commit_bytes > 10 ** 7
+        end = audit(review, result)[-1]
+        assert (end["memory_estimate_bytes"], end["peak_commit_bytes"]) == (
+            result.memory_estimate_bytes, result.peak_commit_bytes)
+        assert "memory_estimate_bytes" not in result.counts(), "counts are counts"
+
     def test_a_failed_run_is_recorded_failed(self, batch):
         source, review, _ = batch
         runner = PdfReviewRunner(config(source, review), detector=PATTERNS,

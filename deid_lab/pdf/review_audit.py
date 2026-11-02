@@ -213,7 +213,7 @@ def _config(cfg: PdfReviewConfig) -> Dict[str, Any]:
     return out
 
 
-def _memory_estimate(cfg: PdfReviewConfig) -> int:
+def memory_estimate(cfg: PdfReviewConfig) -> int:
     """The preflight's estimate (check 14), for this config."""
     if cfg.image_scan:
         return memory.MemoryPolicy().estimate_peak_bytes(gliner=bool(cfg.use_gliner))
@@ -239,7 +239,7 @@ def run_start_record(cfg: PdfReviewConfig, *, unit_keys: Iterable[str],
         "versions": env["versions"],
         "threads": {"torch_threads_configured": cfg.torch_threads, **env["threads"]},
         "memory_policy": dataclasses.asdict(memory.MemoryPolicy()),
-        "memory_estimate_bytes": _memory_estimate(cfg),
+        "memory_estimate_bytes": memory_estimate(cfg),
         "memory_available_bytes": env["memory_available_bytes"],
         "page_limit": limit,
         "dpi": cfg.dpi,

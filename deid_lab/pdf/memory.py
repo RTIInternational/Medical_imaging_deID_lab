@@ -477,3 +477,45 @@ def available_memory() -> Optional[int]:
     except (OSError, ValueError, AttributeError):
         return None
     return None
+
+
+def peak_commit_bytes() -> Optional[int]:
+    """This process's peak memory so far, or None where it cannot be read.
+
+    Windows: the peak **commit charge** (``PeakPagefileUsage`` of
+    ``GetProcessMemoryInfo``) -- what the estimate is measured against
+    (4b-M: RSS under-counts detection memory). Linux: the peak resident set
+    (``VmHWM``), the nearest it offers. The run's audit records it at the
+    end, beside the preflight's estimate (5-10).
+    """
+    try:
+        if sys.platform == "win32":
+            from ctypes import wintypes
+
+            class _Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t),
+                            ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t),
+                            ("PeakPagefileUsage", ctypes.c_size_t)]
+
+            counters = _Counters()
+            counters.cb = ctypes.sizeof(_Counters)
+            process = ctypes.windll.kernel32.GetCurrentProcess()
+            psapi = ctypes.WinDLL("psapi")
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p,
+                                                   wintypes.DWORD]
+            if not psapi.GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb):
+                return None
+            return int(counters.PeakPagefileUsage)
+        with open("/proc/self/status", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None

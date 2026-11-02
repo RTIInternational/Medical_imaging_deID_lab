@@ -179,6 +179,38 @@ class TestTheReportSchemaIsDocumented:
         assert self.documented() == list(REPORT_COLUMNS)
 
 
+class TestThePdfLedgersAreDocumented:
+    """PDF pipeline 5-10: the README's documents.csv and pages.csv blocks are
+    the ledgers' columns, in order -- what a reviewer reads, positionally or
+    by name."""
+
+    @staticmethod
+    def documented(tag: str) -> list[str]:
+        match = re.search(rf"```{tag}\n(.*?)```", readme(), re.S)
+        assert match, f"no ```{tag} block in README.md"
+        return [line.split()[0] for line in match.group(1).splitlines()
+                if line.strip() and not line.lstrip().startswith("#")]
+
+    def test_documents_csv(self):
+        from deid_lab.pdf.ledgers import DOCUMENT_COLUMNS
+
+        assert self.documented("documents-columns") == list(DOCUMENT_COLUMNS)
+
+    def test_pages_csv(self):
+        from deid_lab.pdf.ledgers import PAGE_COLUMNS
+
+        assert self.documented("pages-columns") == list(PAGE_COLUMNS)
+
+    def test_the_formula_guard_is_documented(self):
+        from deid_lab.pdf.ledgers import FORMULA_STARTS
+
+        section = readme()[readme().index("### PDF review"):]
+        assert "Formula guard" in section
+        for start in ("=", "+", "-", "@"):
+            assert f"`{start}`" in section
+        assert set(FORMULA_STARTS) == {"=", "+", "-", "@", "\t", "\r"}
+
+
 class TestTheDetectionSchemaIsDocumented:
     """The other CSV, and the one that carries the burned-in text itself.
 

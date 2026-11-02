@@ -80,7 +80,7 @@ from deid_lab.pdf.facts import document_facts
 from deid_lab.pdf.image_scan import ERROR as IMAGE_ERROR, INK_NO_TEXT, NOT_SCANNED, scan_image
 from deid_lab.pdf.ledgers import (LEDGER_COLUMNS, LedgerWriter, not_scanned_cell, page_row,
                                   scan_errors_cell, skipped_page_row)
-from deid_lab.pdf.memory import MemoryPolicy
+from deid_lab.pdf.memory import MemoryPolicy, peak_commit_bytes
 from deid_lab.pdf.metadata import scan_metadata
 from deid_lab.pdf.ocr_engines import OcrEngineCache
 from deid_lab.pdf.outcome import ERROR, NOT_RUN, RAN, document_outcome, is_cut, scan_status
@@ -89,8 +89,9 @@ from deid_lab.pdf.progress import HEARTBEAT_SECONDS, PdfReviewObserver, resolve_
 from deid_lab.pdf.records import KIND_ARCHIVE, KIND_PDF, OK, SourceItem, SourceRecord
 from deid_lab.pdf.resume import (ResumeRefused, ResumeState, done_subtree,
                                  fingerprint_digests, load_resume)
-from deid_lab.pdf.review_audit import (ReviewAudit, document_record, page_record,
-                                       run_end_record, run_resumed_record, run_start_record)
+from deid_lab.pdf.review_audit import (ReviewAudit, document_record, memory_estimate,
+                                       page_record, run_end_record, run_resumed_record,
+                                       run_start_record)
 from deid_lab.pdf.scan import GLINER_FAILED, ScanError, ScanResult
 from deid_lab.pdf.source import iter_documents
 from deid_lab.pdf.text_layer import scan_text_layer
@@ -179,6 +180,10 @@ class PdfReviewResult:
     pages_skipped: int
     page_images: int = 0
     artifacts: Mapping[str, str] = field(default_factory=dict)
+    #: The preflight's memory estimate for this config (check 14), and the
+    #: process's peak commit at the end of the run -- measurements, not counts.
+    memory_estimate_bytes: Optional[int] = None
+    peak_commit_bytes: Optional[int] = None
 
     def counts(self) -> Dict[str, int]:
         """Every count, flat -- for the audit's ``run_end`` and a tool's output."""
@@ -338,11 +343,15 @@ class PdfReviewRunner:
                 logger.error("PDF review %s after %d document(s) (%s)", ended,
                              state.totals["documents"], type(exc).__name__)
                 raise
-            result = state.result()
+            result = dataclasses.replace(state.result(),
+                                         memory_estimate_bytes=memory_estimate(cfg),
+                                         peak_commit_bytes=peak_commit_bytes())
             end = run_end_record("completed", counts=result.counts(),
                                  elapsed_seconds=time.perf_counter() - started)
             end["engine_start_seconds"] = round(engines.start_seconds, 3) \
                 if hasattr(engines, "start_seconds") else None
+            end["memory_estimate_bytes"] = result.memory_estimate_bytes
+            end["peak_commit_bytes"] = result.peak_commit_bytes
             audit.write(end)
         elapsed = time.perf_counter() - started
         self.observer.on_finish(documents=result.documents, complete=result.complete,

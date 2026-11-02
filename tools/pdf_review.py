@@ -158,6 +158,7 @@ def review(cfg: PdfReviewConfig, *, s3_client=None, observer=None) -> dict:
         out["refused"] = str(refused)
         return out
     out["run"] = result.counts()
+    out["memory"] = (result.memory_estimate_bytes, result.peak_commit_bytes)
     out["run_id"] = result.run_id
     out["artifacts"] = dict(result.artifacts)
     return out
@@ -299,6 +300,13 @@ def format_counts(counts: dict) -> str:
         lines.append(f"audit run_start keys: {', '.join(counts['audit_run_start'])}")
     if "refused" in counts:
         lines.append(f"resume refused: {counts['refused']}")
+    if "memory" in counts:
+        estimate, peak = counts["memory"]
+
+        def gb(value):
+            return "-" if value is None else f"{value / 1e9:.1f}"
+
+        lines.append(f"memory: estimate {gb(estimate)} GB, peak {gb(peak)} GB")
     if "run_id" in counts:
         lines.append(f"run ID: {counts['run_id']}")
         lines.append("written in the review folder:")

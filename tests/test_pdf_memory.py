@@ -555,3 +555,21 @@ class TestPreflight:
         monkeypatch.setattr(memory.sys, "platform", "linux")
         monkeypatch.setattr("builtins.open", refuse)
         assert available_memory() is None
+
+    def test_the_peak_commit_is_this_processes_and_only_grows(self):
+        """5-10: what the run reports beside the estimate."""
+        first = memory.peak_commit_bytes()
+        assert isinstance(first, int) and first > 10 ** 7
+        block = bytearray(64 * 1024 * 1024)
+        second = memory.peak_commit_bytes()
+        del block
+        assert second >= first and memory.peak_commit_bytes() >= second
+
+    def test_the_peak_on_linux(self, monkeypatch, tmp_path):
+        status = tmp_path / "status"
+        status.write_text("Name: python\nVmHWM:\t  4096 kB\nVmRSS: 100 kB\n", encoding="ascii")
+        real_open = open
+        monkeypatch.setattr(memory.sys, "platform", "linux")
+        monkeypatch.setattr("builtins.open", lambda path, *a, **k: real_open(
+            status if path == "/proc/self/status" else path, *a, **k))
+        assert memory.peak_commit_bytes() == 4096 * 1024

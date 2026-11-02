@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import pathlib
+import re
 import shutil
 
 import pytest
@@ -346,6 +347,7 @@ class TestTheRun:
                               *self.ARGS)
         assert code == 0, out
         assert "run:" in out and "run ID:" in out and "written in the review folder:" in out
+        assert re.search(r"^memory: estimate [\d.]+ GB, peak [\d.]+ GB$", out, re.MULTILINE)
         [documents] = review.glob("*_documents.csv")
         assert documents.name.split("_documents.csv")[0] in out
         for name in ("pages", "image_scan", "text_layer", "metadata", "annotations"):
