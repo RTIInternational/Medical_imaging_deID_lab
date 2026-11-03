@@ -50,6 +50,17 @@ PKG_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 # ──────────────────────────────────────────────────────────── the fakes ──
+#: What a failing scan's exception says: a path and an identity, which must
+#: never reach a ledger, the audit or a log (5-12: the type name only).
+SECRET = "Zelda Quimby"
+SECRET_MESSAGE = f"made to fail reading {SECRET}'s chart, C:\\Secret\\chart_2261.pdf"
+
+
+class Crash(BaseException):
+    """What a crash looks like to the run: not an ``Exception``, so it ends
+    the run (as KeyboardInterrupt or a dying process would)."""
+
+
 def fake_page_row(number, *, state="text", flagged=False, findings=0, rotations="0"):
     """An IMAGE_PAGE_COLUMNS row as scan_image writes one, with timings."""
     row = dict.fromkeys(IMAGE_PAGE_COLUMNS, "")
@@ -75,13 +86,18 @@ class FakeScanner:
     """scan_image's shape: a page row for every page, the asked ones read.
 
     *findings* maps a page count (the document's) and page number to
-    findings; *states* likewise to an image_state; *fail_on* raises on the
-    n-th page read (for resume)."""
+    findings; *states* likewise to an image_state; *fail_on* raises *error*
+    on the n-th page read -- a ``RuntimeError`` by default, which the run
+    records as an unexpected error in that document and goes on past (5-12);
+    a :class:`Crash` ends the run, as a power cut would (for resume)."""
 
-    def __init__(self, *, findings=None, states=None, fail_on=None):
+    def __init__(self, *, findings=None, states=None, fail_on=None, error=RuntimeError,
+                 fail_after_drawing=False):
         self.findings = findings or {}
         self.states = states or {}
         self.fail_on = fail_on
+        self.error = error
+        self.fail_after_drawing = fail_after_drawing
         self.calls = []
 
     def __call__(self, handle, detector, engines, *, pages=None, dpi=200,
@@ -91,8 +107,9 @@ class FakeScanner:
                            "detect_all_text": detect_all_text, "lean": lean,
                            "batch_size": batch_size, "policy": memory_policy,
                            "detector": detector, "engines": engines})
-        if self.fail_on is not None and len(self.calls) == self.fail_on:
-            raise RuntimeError("a scan made to fail")
+        failing = self.fail_on is not None and len(self.calls) == self.fail_on
+        if failing and not self.fail_after_drawing:
+            raise self.error(SECRET_MESSAGE)
         count = handle.page_count
         rows, page_rows = [], []
         for number in pages:
@@ -105,6 +122,8 @@ class FakeScanner:
             if on_page is not None:
                 pixels = np.full((40, 30, 3), 250, dtype=np.uint8)
                 on_page(PageImage(number, pixels, 72, 72, 72, None), row, tuple(mine))
+        if failing:
+            raise self.error(SECRET_MESSAGE)            # after the page image was drawn
         for number in range(1, count + 1):
             if number not in pages:
                 page_rows.append(dict(fake_page_row(number, state="not_scanned"),
@@ -167,6 +186,9 @@ def run_accepted(cfg, **kwargs):
         return run(cfg, **kwargs)
     except ValueError as exc:
         assert False, f"the ledgers refused a row the runner built: {exc}"
+    except Exception as exc:  # noqa: BLE001 -- 5-12: one document's error is recorded
+        assert False, (f"the run stopped on {type(exc).__name__}, which it should have "
+                       "recorded in that document and gone past")
 
 
 def read(path):
@@ -666,17 +688,228 @@ class TestTheAuditAndTheResult:
             result.memory_estimate_bytes, result.peak_commit_bytes)
         assert "memory_estimate_bytes" not in result.counts(), "counts are counts"
 
-    def test_a_failed_run_is_recorded_failed(self, batch):
+    def test_a_crashed_run_is_recorded_failed(self, batch):
         source, review, _ = batch
         runner = PdfReviewRunner(config(source, review), detector=PATTERNS,
-                                 image_scanner=FakeScanner(fail_on=3))
+                                 image_scanner=FakeScanner(fail_on=3, error=Crash))
         plan = runner.select(runner.discover())
-        with pytest.raises(RuntimeError, match="made to fail"):
+        with pytest.raises(Crash):
             runner.run(plan)
-        path = pathlib.Path(review) / f"{runner.run_id}_audit.jsonl"
-        last = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+        last = last_audit_record(review, runner.run_id)
         assert (last["record"], last["state"], last["error_type"]) == (
-            "run_end", "failed", "RuntimeError")
+            "run_end", "failed", "Crash")
+
+
+def last_audit_record(review, run_id):
+    path = pathlib.Path(review) / f"{run_id}_audit.jsonl"
+    return json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+
+
+def pages_before(documents, suffix):
+    """Pages read before the document named *suffix*'s first page."""
+    target = int(by_identity(documents, suffix)["doc_index"])
+    return sum(int(r["page_count"] or 0) for r in documents if int(r["doc_index"]) < target)
+
+
+def everything_written(review, result_or_id):
+    run_id = getattr(result_or_id, "run_id", result_or_id)
+    return "\n".join(p.read_text(encoding="utf-8-sig") for p in pathlib.Path(review).glob(
+        f"{run_id}_*") if p.is_file())
+
+
+# ────────────────────────────────────────────── 5-12: an unexpected error ──
+class TestAnUnexpectedErrorInOneDocument:
+    """Decided 2026-11-02: an exception no scan turns into a recorded error
+    makes that document an error row -- ``unexpected:<type name>``, never
+    its message -- and the run goes on. What it had written stays, and the
+    pages it did not reach get rows saying so, so every ledger check holds."""
+
+    def _whole(self, batch, tmp_path):
+        source, _review, _ = batch
+        whole_dir = tmp_path / "whole"
+        _r, whole = run(config(source, whole_dir))
+        return whole_dir, whole, ledgers(whole_dir, whole)
+
+    def test_a_document_that_fails_mid_page_is_an_error_and_the_run_goes_on(
+            self, batch, tmp_path, caplog):
+        source, review, _ = batch
+        whole_dir, whole, whole_rows = self._whole(batch, tmp_path)
+        before = pages_before(whole_rows["documents"], "s2_mixed_rotation.pdf")
+        observer = Recording()
+        caplog.set_level(logging.DEBUG)
+        _r, result = run_accepted(config(source, review), observer=observer,
+                                  scanner=FakeScanner(fail_on=before + 3))
+        rows = ledgers(review, result)
+        documents = rows["documents"]
+        assert all(verify_row(r) for r in documents)
+        s2 = by_identity(documents, "s2_mixed_rotation.pdf")
+        assert s2["incomplete_reasons"] == "unexpected:RuntimeError"
+        assert (s2["complete"], s2["clean"], s2["open_status"]) == ("False", "False", "ok")
+        assert {s2[f"{s}_status"] for s in ("image", "text", "metadata", "annotations")} \
+            == {"error"}
+        pages = sorted((p for p in rows["pages"] if p["doc_index"] == s2["doc_index"]),
+                       key=lambda p: int(p["page_number"]))
+        assert [p["page_number"] for p in pages] == [str(n) for n in range(1, 7)]
+        assert [(p["in_scope"], p["skip_reason"]) for p in pages] == \
+            [("True", "")] * 2 + [("False", "unexpected")] * 4
+        assert {(p["image_status"], p["text_status"]) for p in pages[2:]} == {
+            ("not_run", "not_run")}
+        assert (s2["pages_in_scope"], s2["pages_skipped_by_limit"]) == ("2", "0")
+        # the run went on: every other document reads as in a run that never failed
+        others = [r for r in documents if r["doc_index"] != s2["doc_index"]]
+        assert others == [r for r in whole_rows["documents"]
+                          if r["doc_index"] != s2["doc_index"]]
+        assert (result.documents, result.errors) == (whole.documents, whole.errors + 1)
+        assert result.pages_scanned == whole.pages_scanned - 4
+        records = audit(review, result)
+        assert records[-1]["state"] == "completed"
+        [record] = [r for r in records if r["record"] == "document"
+                    and r["doc_index"] == int(s2["doc_index"])]
+        assert record["unexpected"] == "RuntimeError"
+        done = [kw for e, kw in observer.events if e == "on_document_done"
+                and kw["index"] == int(s2["doc_index"])]
+        assert [kw["status"] for kw in done] == ["error"]
+        # the type name only: the message never reaches a ledger, the audit or a log
+        assert SECRET not in everything_written(review, result)
+        assert SECRET not in "\n".join(r.getMessage() for r in caplog.records)
+        assert "RuntimeError" in "\n".join(r.getMessage() for r in caplog.records)
+
+    def test_one_that_fails_before_it_opens(self, batch, tmp_path, monkeypatch):
+        real = runner_module._file_sha256
+
+        def failing(payload):
+            if payload.path is not None and str(payload.path).endswith("s1_baseline.pdf"):
+                raise OSError(SECRET_MESSAGE)
+            return real(payload)
+
+        monkeypatch.setattr(runner_module, "_file_sha256", failing)
+        source, review, _ = batch
+        _r, result = run_accepted(config(source, review, path_filter=("s1_", "s5_"),
+                                         require_all_filters=False))
+        documents = ledgers(review, result)["documents"]
+        s1 = by_identity(documents, "s1_baseline.pdf")
+        assert s1["incomplete_reasons"] == "unexpected:OSError"
+        assert (s1["open_status"], s1["page_count"], s1["clean"]) == ("", "", "False")
+        assert {s1[f"{s}_status"] for s in ("image", "text", "metadata", "annotations")} \
+            == {"not_run"}
+        assert result.errors == 1 and result.documents == len(documents) > 1
+        assert SECRET not in everything_written(review, result)
+
+    def test_one_that_fails_in_a_whole_document_scan(self, batch, tmp_path, monkeypatch):
+        real = runner_module.scan_metadata
+
+        def failing(handle, detector, **kwargs):
+            if handle.page_count == 6:
+                raise KeyError(SECRET_MESSAGE)
+            return real(handle, detector, **kwargs)
+
+        monkeypatch.setattr(runner_module, "scan_metadata", failing)
+        source, review, _ = batch
+        _r, result = run_accepted(config(source, review, path_filter=("s2_", "s1_"),
+                                         require_all_filters=False))
+        rows = ledgers(review, result)
+        s2 = by_identity(rows["documents"], "s2_mixed_rotation.pdf")
+        assert s2["incomplete_reasons"] == "unexpected:KeyError"
+        assert s2["page_count"] == "6" and s2["metadata_findings"] == "0"
+        pages = [p for p in rows["pages"] if p["doc_index"] == s2["doc_index"]]
+        assert {(p["in_scope"], p["skip_reason"]) for p in pages} == {("False", "unexpected")}
+        assert len(pages) == 6
+        assert by_identity(rows["documents"], "s1_baseline.pdf")["complete"] == "True"
+
+    def test_an_attachment_that_fails_leaves_its_parent_read(self, tmp_path):
+        source = _parent(tmp_path)
+        review = tmp_path / "review"
+        # the parent's page is read first, then its first attachment's: that one fails
+        _r, result = run_accepted(config(source, review), scanner=FakeScanner(fail_on=2))
+        documents = ledgers(review, result)["documents"]
+        parent = by_identity(documents, "parent.pdf")
+        [failed] = [r for r in documents if r["incomplete_reasons"].startswith("unexpected")]
+        assert failed["incomplete_reasons"] == "unexpected:RuntimeError"
+        assert failed["parent_index"] == parent["doc_index"]
+        assert parent["complete"] == "True" and parent["nested_documents"] == "3"
+        others = [r for r in documents if r["kind"] == "pdf" and r is not failed]
+        assert len(others) == 2 and all(r["complete"] == "True" for r in others)
+        assert result.errors == 1
+
+    def test_the_page_image_of_a_page_without_its_row_is_removed(self, tmp_path):
+        """The image scan drew the page, then failed: the page has no row of
+        its own (it reads not reached), so it keeps no image either."""
+        source = one_folder(tmp_path, {"a.pdf": tiny_pdf("A"), "b.pdf": tiny_pdf("B")})
+        review = tmp_path / "review"
+        scanner = FakeScanner(findings={(1, 1): 1}, fail_on=2, fail_after_drawing=True)
+        _r, result = run_accepted(config(source, review, write_page_images=True),
+                                  scanner=scanner)
+        documents = ledgers(review, result)["documents"]
+        failed = by_identity(documents, "b.pdf")
+        assert failed["incomplete_reasons"] == "unexpected:RuntimeError"
+        folder = review / result.artifacts["page_images"]
+        index = by_identity(documents, "a.pdf")["doc_index"]
+        assert sorted(p.name for p in folder.iterdir()) == [f"{index}_p1.png"]
+        assert result.page_images == 1
+
+    # ── what still ends the run: the ledgers or the audit failing ──
+    def test_a_ledger_refusing_a_row_still_ends_the_run(self, batch, monkeypatch):
+        real = runner_module.page_row
+        calls = []
+
+        def inconsistent(*args, **kwargs):
+            row = real(*args, **kwargs)
+            calls.append(1)
+            if len(calls) == 3:
+                row["findings_total"] = 99            # the page's findings add to less
+            return row
+
+        monkeypatch.setattr(runner_module, "page_row", inconsistent)
+        source, review, _ = batch
+        runner = PdfReviewRunner(config(source, review), detector=PATTERNS,
+                                 image_scanner=FakeScanner())
+        with pytest.raises(Exception) as caught:
+            runner.run(runner.select(runner.discover()))
+        assert type(caught.value) is ValueError and "findings_total" in str(caught.value)
+        last = last_audit_record(review, runner.run_id)
+        assert (last["state"], last["error_type"]) == ("failed", "ValueError")
+        assert len(read(pathlib.Path(review) / f"{runner.run_id}_documents.csv")) == 2
+
+    def test_a_ledger_that_cannot_be_written_ends_the_run(self, batch, monkeypatch):
+        real = runner_module.LedgerWriter.document
+        calls = []
+
+        def full_disk(self, row):
+            calls.append(1)
+            if len(calls) == 3:
+                raise OSError(28, "No space left on device")
+            return real(self, row)
+
+        monkeypatch.setattr(runner_module.LedgerWriter, "document", full_disk)
+        source, review, _ = batch
+        runner = PdfReviewRunner(config(source, review), detector=PATTERNS,
+                                 image_scanner=FakeScanner())
+        with pytest.raises(Exception) as caught:
+            runner.run(runner.select(runner.discover()))
+        assert type(caught.value) is OSError
+        last = last_audit_record(review, runner.run_id)
+        assert (last["state"], last["error_type"]) == ("failed", "OSError")
+
+    def test_an_audit_that_cannot_be_written_ends_the_run(self, batch, monkeypatch):
+        real = runner_module.ReviewAudit.write
+        pages = []
+
+        def failing(self, record):
+            if record.get("record") == "page":
+                pages.append(1)
+                if len(pages) == 2:
+                    raise OSError(28, "No space left on device")
+            return real(self, record)
+
+        monkeypatch.setattr(runner_module.ReviewAudit, "write", failing)
+        source, review, _ = batch
+        runner = PdfReviewRunner(config(source, review), detector=PATTERNS,
+                                 image_scanner=FakeScanner())
+        with pytest.raises(Exception) as caught:
+            runner.run(runner.select(runner.discover()))
+        assert type(caught.value) is OSError
+        last = last_audit_record(review, runner.run_id)
+        assert (last["state"], last["error_type"]) == ("failed", "OSError")
 
 
 # ─────────────────────────────────────────────────── progress, no names ──

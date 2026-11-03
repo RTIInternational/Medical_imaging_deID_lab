@@ -141,7 +141,25 @@ OUTCOME_TABLE = [
      ("not_run:annotations",)),
     ("an unknown status", dict(statuses={**ALL_RAN, "metadata": "done"}),
      ("unknown_status:metadata",)),
+    # 5-12: an exception no scan turned into a recorded error
+    ("an unexpected error while scanning", dict(statuses=dict.fromkeys(SCANS, ERROR),
+                                                unexpected="RuntimeError"),
+     ("unexpected:RuntimeError",)),
+    ("an unexpected error before opening", dict(statuses=NONE_RAN, unexpected="OSError"),
+     ("unexpected:OSError",)),
+    ("an unexpected error and a scan off",
+     dict(statuses={**dict.fromkeys(SCANS, ERROR), "image": NOT_RUN}, scans_off=["image"],
+          unexpected="KeyError"),
+     ("unexpected:KeyError", "scan_off:image")),
 ]
+
+
+@pytest.mark.parametrize("name", ["", "Runtime Error", "C:\\x.pdf", "a:b", "SSN 123", 3])
+def test_unexpected_is_a_type_name_and_nothing_else(name):
+    """The reason carries the exception's type name only -- never its
+    message, which can carry a path or text read from a document."""
+    with pytest.raises(ValueError, match="type name"):
+        outcome(statuses=dict.fromkeys(SCANS, ERROR), unexpected=name)
 
 
 @pytest.mark.parametrize("kwargs, reasons", [(k, r) for _n, k, r in OUTCOME_TABLE],
@@ -170,8 +188,9 @@ class TestClean:
         dict(statuses={**ALL_RAN, "image": PARTIAL}),
         dict(statuses={**ALL_RAN, "image": NOT_RUN}, scans_off=["image"]),
         dict(problems=["metadata_unreadable"]),
+        dict(statuses=dict.fromkeys(SCANS, ERROR), unexpected="RuntimeError"),
     ], ids=["encrypted", "corrupt", "mismatch", "too_large", "page_limit", "scan_off",
-            "pypdf_alone"])
+            "pypdf_alone", "unexpected"])
     def test_zero_findings_on_an_incomplete_document_is_not_clean(self, kwargs):
         result = outcome(findings=0, **kwargs)
         assert not result.complete

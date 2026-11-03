@@ -470,6 +470,15 @@ class TestPages:
         with pytest.raises(ValueError):
             writer.page(row)
 
+    def test_the_skip_reasons(self, writer):
+        """5-12: a page an unexpected error kept the document from reaching
+        is out of scope with skip_reason ``unexpected``; nothing else is a
+        reason, so a misspelt one cannot pass for either."""
+        writer.page(dict(skipped_row(1, annotation_findings=None), skip_reason="unexpected"))
+        for reason in ("later", "Unexpected", "page_limit "):
+            with pytest.raises(ValueError, match="skip_reason"):
+                writer.page(dict(skipped_row(2, annotation_findings=None), skip_reason=reason))
+
     def test_a_page_in_scope_with_a_skip_reason_is_refused(self, writer):
         with pytest.raises(ValueError):
             writer.page(dict(page_row(1), skip_reason="page_limit"))

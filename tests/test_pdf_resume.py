@@ -24,7 +24,7 @@ pytest.importorskip("reportlab")
 import pdf_corpus  # noqa: E402
 from pdf_containers_fixtures import tiny_pdf  # noqa: E402
 from test_pdf_attachments import attach  # noqa: E402
-from test_pdf_runner import PATTERNS, FakeScanner, config  # noqa: E402
+from test_pdf_runner import PATTERNS, Crash, FakeScanner, config  # noqa: E402
 
 from deid_lab.pdf import config as config_module  # noqa: E402
 from deid_lab.pdf import memory  # noqa: E402
@@ -78,8 +78,8 @@ def complete_run(cfg):
 
 
 def crashed_run(cfg, fail_on):
-    runner, plan = start(cfg, FakeScanner(findings=FINDINGS, fail_on=fail_on))
-    with pytest.raises(RuntimeError, match="made to fail"):
+    runner, plan = start(cfg, FakeScanner(findings=FINDINGS, fail_on=fail_on, error=Crash))
+    with pytest.raises(Crash):
         runner.run(plan)
     return runner.run_id
 
@@ -201,6 +201,56 @@ class TestResumeIsTheSameRun:
         run_id = crashed_run(cfg, 3)            # m1, its a.pdf, then m2's page
         resumed_run(cfg, run_id)
         assert same_ledgers(tmp_path / "whole", whole.run_id, tmp_path / "cut", run_id)
+
+    def test_after_a_ledger_that_could_not_be_written(self, batch, tmp_path, monkeypatch):
+        """5-12: a ledger write failing ends the run (the ledgers cannot be
+        trusted past it); resume finishes it, byte-identical."""
+        from deid_lab.pdf import runner as runner_module
+
+        whole = complete_run(config(batch, tmp_path / "whole"))
+        real = runner_module.LedgerWriter.document
+        calls = []
+
+        def full_disk(self, row):
+            calls.append(1)
+            if len(calls) == 5:
+                raise OSError(28, "No space left on device")
+            return real(self, row)
+
+        cfg = config(batch, tmp_path / "cut")
+        with monkeypatch.context() as patch:
+            patch.setattr(runner_module.LedgerWriter, "document", full_disk)
+            runner, plan = start(cfg, FakeScanner(findings=FINDINGS))
+            with pytest.raises(OSError):
+                runner.run(plan)
+        resumed_run(cfg, runner.run_id)
+        assert same_ledgers(tmp_path / "whole", whole.run_id, tmp_path / "cut", runner.run_id)
+
+    def test_a_document_with_an_unexpected_error_is_done(self, batch, tmp_path, monkeypatch):
+        """5-12: a document an unexpected error stopped has a whole row -- an
+        error row -- so it is done, and its counts are carried over: one
+        stopped mid-scan, one stopped before it opened."""
+        from deid_lab.pdf import runner as runner_module
+
+        real = runner_module._file_sha256
+
+        def failing(payload):
+            if payload.path is not None and str(payload.path).endswith("s1_baseline.pdf"):
+                raise OSError("made to fail")
+            return real(payload)
+
+        cfg = config(batch, tmp_path / "review")
+        with monkeypatch.context() as patch:
+            patch.setattr(runner_module, "_file_sha256", failing)
+            runner, plan = start(cfg, FakeScanner(findings=FINDINGS, fail_on=2))
+            first = runner.run(plan)
+        written = _read(tmp_path / "review", first.run_id, "documents")
+        assert sorted(r["incomplete_reasons"] for r in written
+                      if r["incomplete_reasons"].startswith("unexpected")) == [
+            "unexpected:OSError", "unexpected:RuntimeError"]
+        result, scanner = resumed_run(cfg, first.run_id)
+        assert scanner.calls == []
+        assert result.counts() == first.counts()
 
     def test_the_crashed_runs_work_folder_is_cleared(self, batch, tmp_path):
         cfg = config(batch, tmp_path / "review")

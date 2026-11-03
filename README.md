@@ -555,6 +555,13 @@ that affects what is found -- a setting, the pattern file, a library
 version, the file list -- is refused and named; a larger page limit is a new
 run.
 
+An unexpected error in one document -- a bug, a library failing on one
+file -- does not stop the run: that document is an error row with the
+reason `unexpected:<exception type>` (the type only, never the message),
+what it had written stays, and the pages it did not reach are listed with
+`skip_reason` `unexpected`. A ledger refusing a row, or a ledger or the
+audit that cannot be written, still stops the run; resume finishes it.
+
 The ledgers are UTF-8 **with a byte-order mark**, so Excel opens them in the
 right encoding. ⚠️ **Formula guard:** a text cell that starts with `=`, `+`,
 `-`, `@`, a tab or a carriage return is written with a leading `'` --
@@ -643,8 +650,8 @@ byte-identical ledgers.
 doc_index
 identity
 page_number
-in_scope                  False past the page limit
-skip_reason               page_limit
+in_scope                  False past the page limit, or not reached
+skip_reason               page_limit, or unexpected (an error stopped the document)
 width_pt                  the page as displayed, in points
 height_pt
 rotate                    /Rotate as pdfium applies it

@@ -51,10 +51,28 @@ the audit (:mod:`deid_lab.pdf.review_audit`), so two runs of the same input
 write byte-identical ledgers. Everything is written into ``review_dir``,
 which is refused inside a git checkout before anything is created.
 
-⚠️ An exception the scans do not turn into a recorded error -- a bug, a
-ledger refusing a row -- ends the run: the audit records ``failed`` and the
-exception's type, and the documents not yet written are not in the
-ledgers. That is what resume (5-8) is for.
+An unexpected error in one document (5-12)
+------------------------------------------
+An exception the scans do not turn into a recorded error -- a bug, a
+library failing on one file -- makes **that document an error row** and
+the run goes on (decided 2026-11-02): ``incomplete_reasons`` is
+``unexpected:<type name>`` -- the exception's type name only, never its
+message, which can carry a path or text read from the document -- every
+scan that was on is ``error`` (``not_run`` if it never opened), and the
+audit's document record carries ``unexpected``. What it had written
+stays -- the findings found on its pages are kept -- and every page it did
+not reach gets a pages.csv row with ``in_scope`` False and ``skip_reason``
+``unexpected``, so the document's row passes every ledger check. (Throwing
+its rows away, as resume does for a cut-off document, would mean
+rewriting the ledgers mid-run and losing findings already made.) Its
+attachments already read keep their rows.
+
+⚠️ **What still ends the run**: a ledger refusing a row (its own
+consistency check), or a ledger or the audit failing to be written -- past
+that the ledgers cannot be trusted. So does anything that is not an
+``Exception`` (an interrupt, a crash). The audit records ``failed`` (or
+``interrupted``) and the exception's type, the documents not yet written
+are not in the ledgers, and resume (5-8) finishes the run.
 """
 from __future__ import annotations
 
@@ -83,7 +101,8 @@ from deid_lab.pdf.ledgers import (LEDGER_COLUMNS, LedgerWriter, not_scanned_cell
 from deid_lab.pdf.memory import MemoryPolicy, peak_commit_bytes
 from deid_lab.pdf.metadata import scan_metadata
 from deid_lab.pdf.ocr_engines import OcrEngineCache
-from deid_lab.pdf.outcome import ERROR, NOT_RUN, RAN, document_outcome, is_cut, scan_status
+from deid_lab.pdf.outcome import (ERROR, NOT_RUN, RAN, UNEXPECTED, document_outcome, is_cut,
+                                  scan_status)
 from deid_lab.pdf.page_images import PAGE_IMAGES_DIR, write_page_image
 from deid_lab.pdf.progress import HEARTBEAT_SECONDS, PdfReviewObserver, resolve_pdf_observer
 from deid_lab.pdf.records import KIND_ARCHIVE, KIND_PDF, OK, SourceItem, SourceRecord
@@ -309,13 +328,13 @@ class PdfReviewRunner:
                                   fingerprint_digests(cfg, plan.keys))
         state = _Pass(self, review, started, resumed)
         with ReviewAudit(review, self.run_id) as audit:
-            state.audit = audit
             if resumed is None:
                 audit.write(run_start_record(cfg, unit_keys=plan.keys, census=census))
             else:
                 audit.write(run_resumed_record(self.run_id,
                                                documents_done=len(resumed.done),
                                                documents_redone=resumed.redone))
+            state.audit = _Guarded(audit)
             try:
                 detector, engines, policy = self._models()
                 state.models(detector, engines, policy)
@@ -324,7 +343,7 @@ class PdfReviewRunner:
                 with WorkDir(review, self.run_id) as work, \
                         LedgerWriter(review, self.run_id,
                                      done=None if resumed is None else resumed.done) as writer:
-                    state.work, state.ledgers = work, writer
+                    state.work, state.ledgers = work, _Guarded(writer)
                     pages = None
                     if census is not None and census.counted:
                         pages = census.pages(cfg.max_pages_per_document)
@@ -336,13 +355,16 @@ class PdfReviewRunner:
                                                budget_for=state.budget_for):
                         state.item(item)
             except BaseException as exc:
-                ended = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+                cause = exc.cause if isinstance(exc, _StopsTheRun) else exc
+                ended = "interrupted" if isinstance(cause, KeyboardInterrupt) else "failed"
                 audit.write(run_end_record(ended, counts=state.counts(),
                                            elapsed_seconds=time.perf_counter() - started,
-                                           error_type=type(exc).__name__))
+                                           error_type=type(cause).__name__))
                 logger.error("PDF review %s after %d document(s) (%s)", ended,
-                             state.totals["documents"], type(exc).__name__)
-                raise
+                             state.totals["documents"], type(cause).__name__)
+                if cause is exc:
+                    raise
+                raise cause from None
             result = dataclasses.replace(state.result(),
                                          memory_estimate_bytes=memory_estimate(cfg),
                                          peak_commit_bytes=peak_commit_bytes())
@@ -370,6 +392,55 @@ class _Parent:
 
     index: int
     chain: Tuple[str, ...]
+
+
+class _StopsTheRun(Exception):
+    """A ledger or the audit failed -- refused a row, or could not be
+    written: the run cannot go on. Carries the exception (``cause``), which
+    :meth:`PdfReviewRunner.run` records and raises again."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__(type(cause).__name__)
+        self.cause = cause
+
+
+class _Guarded:
+    """The ledger writer or the audit, with whatever its methods raise
+    turned into :class:`_StopsTheRun` -- so that one document's handler
+    never takes a failing ledger for that document's own error."""
+
+    def __init__(self, target):
+        self._target = target
+
+    def __getattr__(self, name):
+        attribute = getattr(self._target, name)
+        if not callable(attribute):
+            return attribute
+
+        def guarded(*args, **kwargs):
+            try:
+                return attribute(*args, **kwargs)
+            except Exception as exc:  # noqa: BLE001 -- every failure stops the run
+                raise _StopsTheRun(exc) from exc
+
+        return guarded
+
+
+@dataclass
+class _Progress:
+    """How far one document got -- what an unexpected error leaves to record."""
+
+    index: int
+    started: float
+    announced: bool = False                 # on_document_start sent
+    sha256: Optional[str] = None
+    opened: bool = False
+    facts: object = None
+    page_count: Optional[int] = None
+    pages_written: set = field(default_factory=set)
+    nested: int = 0
+    budget_before: Optional[int] = None
+    threads: set = field(default_factory=set)
 
 
 def _labelled(rows) -> int:
@@ -449,13 +520,27 @@ class _Pass:
 
     # ── one record ──
     def item(self, item: SourceItem, parent: Optional[_Parent] = None) -> None:
+        """One record's row -- and, for a PDF, its scans and attachments. An
+        exception in it that is not the ledgers' or the audit's makes it an
+        error row (:meth:`_unexpected`); the run goes on."""
         record = item.record
         if self._skip_done(record):
             return
-        if record.kind == KIND_PDF and record.status == OK and item.payload is not None:
-            self.document(item, parent)
-        else:
-            self.refusal(record, parent)
+        progress = _Progress(self._new_index(), time.perf_counter())
+        try:
+            if record.kind == KIND_PDF and record.status == OK and item.payload is not None:
+                self.document(item, parent, progress)
+            else:
+                self._announce(progress, 0)
+                self.refusal(record, parent, index=progress.index, started=progress.started)
+        except _StopsTheRun:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- recorded by type name; the run goes on
+            self._unexpected(record, parent, progress, exc)
+
+    def _announce(self, progress: _Progress, pages_to_scan: int) -> None:
+        progress.announced = True
+        self.observer.on_document_start(index=progress.index, pages_to_scan=pages_to_scan)
 
     def _skip_done(self, record: SourceRecord) -> bool:
         """Resuming: when the record about to get the next index is a done
@@ -482,7 +567,8 @@ class _Pass:
         reasons = row["incomplete_reasons"].split(";") if row["incomplete_reasons"] else []
         statuses = [row[f"{c}_status"] for c in ("image", "text", "metadata", "annotations")]
         error = (row["source_status"] != OK or row["open_status"] not in ("", OK)
-                 or "too_large" in reasons or ERROR in statuses)
+                 or "too_large" in reasons or ERROR in statuses
+                 or any(r.startswith(f"{UNEXPECTED}:") for r in reasons))
         if row["kind"] == KIND_ARCHIVE and row["source_status"] == OK:
             error = False
         self.totals["documents"] += 1
@@ -525,11 +611,12 @@ class _Pass:
                     findings: Mapping[str, int], outcome, error: bool,
                     seconds: float, error_kinds: Mapping[str, list], details: List[str],
                     record: SourceRecord, threads=None, spent: int = 0,
-                    exhausted: bool = False) -> None:
+                    exhausted: bool = False, unexpected: Optional[str] = None) -> None:
         """Statuses, findings, the outcome -- then audit the row, write it,
         count it and tell the observer. The audit record comes first, so a
         row on disk always has the budget its attachments spent in the audit
-        (what resume charges again)."""
+        (what resume charges again). *unexpected* is the type name of the
+        exception that stopped the document (5-12), for the audit."""
         for which in SCANS:
             column = {"image": "image", "text_layer": "text", "metadata": "metadata",
                       "annotations": "annotations"}[which]
@@ -548,6 +635,7 @@ class _Pass:
             torch_threads_seen=threads, seconds=round(seconds, 3),
             source_status=record.status, names=record.chain, attachment_bytes=spent)
         audited["budget_exhausted"] = bool(exhausted)
+        audited["unexpected"] = unexpected
         self.audit.write(audited)
         self.ledgers.document(row)
         total = int(row["findings_total"] or 0)
@@ -570,16 +658,12 @@ class _Pass:
         self.observer.on_document_done(index=index, status=verdict,
                                        complete=outcome.complete, findings=total)
 
-    def refusal(self, record: SourceRecord, parent: Optional[_Parent], *,
-                too_large: bool = False, index: Optional[int] = None,
-                open_error=None, sha256: Optional[str] = None, started=None) -> None:
+    def refusal(self, record: SourceRecord, parent: Optional[_Parent], *, index: int,
+                started: float, too_large: bool = False, open_error=None,
+                sha256: Optional[str] = None) -> None:
         """A row for a record that was never scanned: a source refusal, an
         archive's own summary, a file over the size limit, one that would
         not open."""
-        started = time.perf_counter() if started is None else started
-        if index is None:
-            index = self._new_index()
-            self.observer.on_document_start(index=index, pages_to_scan=0)
         row = self._base_row(index, record, parent)
         row["sha256"] = sha256
         if open_error is not None:
@@ -596,42 +680,45 @@ class _Pass:
                          error=error, seconds=time.perf_counter() - started,
                          error_kinds={}, details=details, record=record)
 
-    def document(self, item: SourceItem, parent: Optional[_Parent]) -> None:
+    def document(self, item: SourceItem, parent: Optional[_Parent],
+                 progress: _Progress) -> None:
         """A PDF: open it, scan it, read its attachments, write its row."""
         record, payload = item.record, item.payload
-        started = time.perf_counter()
+        index, started = progress.index, progress.started
         if len(record.chain) == 1 and record.size is not None \
                 and record.size > self.limits.max_member_bytes:
-            self.refusal(record, parent, too_large=True, started=started)
+            self._announce(progress, 0)
+            self.refusal(record, parent, index=index, too_large=True, started=started)
             return
-        index = self._new_index()
-        sha256 = _file_sha256(payload)
+        progress.sha256 = sha256 = _file_sha256(payload)
         source = payload.data if payload.data is not None else payload.path
         try:
             handle = PdfDocumentHandle.open(source)
         except PdfOpenError as exc:
-            self.observer.on_document_start(index=index, pages_to_scan=0)
+            self._announce(progress, 0)
             self.refusal(record, parent, index=index, open_error=exc, sha256=sha256,
                          started=started)
             return
         with handle:
-            self._scan(handle, index, record, parent, sha256, started)
+            progress.opened = True
+            self._scan(handle, record, parent, progress)
 
-    def _scan(self, handle: PdfDocumentHandle, index: int, record: SourceRecord,
-              parent: Optional[_Parent], sha256: str, started: float) -> None:
+    def _scan(self, handle: PdfDocumentHandle, record: SourceRecord,
+              parent: Optional[_Parent], progress: _Progress) -> None:
         cfg, on, writer = self.cfg, self.on, self.ledgers
+        index, sha256, started = progress.index, progress.sha256, progress.started
         identity = record.identity
-        facts = document_facts(handle)
-        count = handle.page_count
+        progress.page_count = count = handle.page_count
+        progress.facts = facts = document_facts(handle)
         limit = cfg.max_pages_per_document
         in_scope = count if limit is None else min(count, limit)
         cut = is_cut(count, limit)
-        self.observer.on_document_start(index=index, pages_to_scan=in_scope)
+        self._announce(progress, in_scope)
 
         errors: Dict[str, List[ScanError]] = {which: [] for which in SCANS}
         findings: Counter = Counter()
         page_errors: Counter = Counter()
-        threads = set()
+        threads = progress.threads
         annotations_by_page: Counter = Counter()
 
         if on["metadata"]:
@@ -656,6 +743,7 @@ class _Pass:
                 writer.page(skipped_page_row(index, identity, number,
                                              annotation_findings=annotation_findings,
                                              **geometry))
+                progress.pages_written.add(number)
                 self.totals["pages_skipped"] += 1
                 continue
             timings: Dict[str, float] = {}
@@ -699,6 +787,12 @@ class _Pass:
                 if image.get("torch_threads") not in (None, ""):
                     threads.add(image["torch_threads"])
 
+            # The page's row is built before anything of the page is written,
+            # so its scan rows are never on disk without it (5-12).
+            row = page_row(index, identity, number, image_status=image_status,
+                           text_status=text_status, image=image, image_errors=image_errors,
+                           text=text, text_errors=text_errors,
+                           annotation_findings=annotation_findings, **geometry)
             writer.scan_rows("image", index, identity, image_rows)
             writer.scan_rows("text_layer", index, identity, text_rows)
             findings["image"] += _labelled(image_rows)
@@ -708,11 +802,8 @@ class _Pass:
             page_errors["image"] += image_status == ERROR
             page_errors["text_layer"] += text_status == ERROR
 
-            writer.page(page_row(index, identity, number, image_status=image_status,
-                                 text_status=text_status, image=image,
-                                 image_errors=image_errors, text=text,
-                                 text_errors=text_errors,
-                                 annotation_findings=annotation_findings, **geometry))
+            writer.page(row)
+            progress.pages_written.add(number)
             timings["page_seconds"] = round(time.perf_counter() - page_started, 3)
             self.audit.write(page_record(index, number, timings))
             self.totals["pages_scanned"] += 1
@@ -722,14 +813,14 @@ class _Pass:
             self._heartbeat()
 
         places = not_scanned(handle, attachments_scanned=True)
-        nested = 0
         here = _Parent(index, record.chain)
         budget = self.budget_for(record.chain[0])
-        before = budget.used
+        progress.budget_before = before = budget.used
         for child in iter_attachments(handle, chain=record.chain, positions=record.positions,
                                       work=self.work, budget=budget):
             self.item(child, here)
-            nested += 1
+            progress.nested += 1
+        nested = progress.nested
         spent = budget.used - before
 
         statuses = {which: scan_status(on[which], True, page_errors[which], errors[which],
@@ -755,6 +846,73 @@ class _Pass:
                          details=details, record=record,
                          threads=max(threads) if threads else None, spent=spent,
                          exhausted=budget.exhausted)
+
+    def _unexpected(self, record: SourceRecord, parent: Optional[_Parent],
+                    progress: _Progress, exc: Exception) -> None:
+        """The error row of a document an unexpected exception stopped (5-12):
+        what it wrote stays; each page it did not reach gets a row
+        (``skip_reason`` ``unexpected``, or ``page_limit`` past the limit);
+        each scan that was on is ``error`` if it opened. The exception's type
+        name is recorded -- never its message."""
+        name = type(exc).__name__
+        index, writer = progress.index, self.ledgers
+        logger.error("PDF review: document %d stopped by an unexpected %s; it is recorded "
+                     "as an error and the run goes on", index, name)
+        if not progress.announced:
+            self._announce(progress, 0)
+        identity = record.identity
+        limit = self.cfg.max_pages_per_document
+        pages = getattr(progress.facts, "pages", None)
+        for number in range(1, (progress.page_count or 0) + 1):
+            if number in progress.pages_written:
+                continue
+            self._drop_page_image(index, number)
+            page = pages[number - 1] if pages is not None and number <= len(pages) else None
+            size = page.size_pt if page is not None and page.size_pt else (None, None)
+            geometry = dict(width_pt=size[0], height_pt=size[1],
+                            rotate=page.rotate if page is not None else None)
+            if limit is not None and number > limit:
+                writer.page(skipped_page_row(index, identity, number, **geometry))
+                self.totals["pages_skipped"] += 1
+            else:
+                writer.page(page_row(index, identity, number, image_status=NOT_RUN,
+                                     text_status=NOT_RUN, in_scope=False,
+                                     skip_reason=UNEXPECTED, **geometry))
+        statuses = {which: ERROR if progress.opened and self.on[which] else NOT_RUN
+                    for which in SCANS}
+        findings = writer.scan_findings(index)
+        outcome = document_outcome(statuses=statuses, findings=sum(findings.values()),
+                                   scans_off=self.off, source_status=record.status,
+                                   unexpected=name)
+        row = self._base_row(index, record, parent)
+        row["sha256"] = progress.sha256
+        if progress.opened:
+            facts = progress.facts
+            row.update(open_status=OK, page_count=progress.page_count,
+                       page_limit=limit if progress.page_count is not None else None,
+                       nested_documents=progress.nested)
+            if progress.page_count is not None:
+                row.update(writer.page_tallies(index))
+            if facts is not None:
+                row.update(pdf_version=facts.pdf_version, encrypted=facts.encrypted,
+                           form_type=facts.form_type)
+        budget = self.budget_for(record.chain[0])
+        spent = 0 if progress.budget_before is None else budget.used - progress.budget_before
+        self._finish_row(row, index=index, statuses=statuses, findings=findings,
+                         outcome=outcome, error=True,
+                         seconds=time.perf_counter() - progress.started, error_kinds={},
+                         details=[f"{UNEXPECTED}: {name}"], record=record,
+                         threads=max(progress.threads) if progress.threads else None,
+                         spent=spent, exhausted=budget.exhausted, unexpected=name)
+
+    def _drop_page_image(self, index: int, number: int) -> None:
+        """The page image of a page that has no row of its own -- the image
+        scan drew it before the document was stopped -- is removed."""
+        image = self.review / stamped(self.runner.run_id, PAGE_IMAGES_DIR) / \
+            f"{index}_p{number}.png"
+        if image.is_file():
+            image.unlink()
+            self.totals["page_images"] -= 1
 
     def _page_image_hook(self, index: int):
         """The image scan's per-page hook: a page image when one is asked for."""

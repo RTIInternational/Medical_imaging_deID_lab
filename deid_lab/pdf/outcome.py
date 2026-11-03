@@ -28,7 +28,9 @@ A document's outcome (:func:`document_outcome`)
 ``complete`` is True only when there is no reason against it. The reasons,
 in this order: a source refusal (``not_pdf``, ``encrypted_member``,
 ``member_too_large``...); ``too_large``; an open error (``encrypted``,
-``corrupt``, ``page_count_mismatch``...); ``scan_off:<scan>`` for each scan
+``corrupt``, ``page_count_mismatch``...); ``unexpected:<type name>`` when
+an exception no scan recorded stopped the document being read (5-12: the
+document is an error row and the run goes on); ``scan_off:<scan>`` for each scan
 turned off (2026-10-14: a scan off makes every document incomplete);
 ``page_limit``; ``page_errors``; ``gliner_failed``; ``metadata_unreadable``;
 any other blocking error kind; and, so that no status can slip through
@@ -38,6 +40,7 @@ for. ``clean`` is ``complete`` and zero findings -- nothing else.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -49,7 +52,7 @@ from deid_lab.pdf.records import OK
 from deid_lab.pdf.scan import GLINER_FAILED
 
 __all__ = ["ERROR", "NON_BLOCKING_KINDS", "NOT_RUN", "Outcome", "PARTIAL", "RAN",
-           "document_outcome", "is_cut", "scan_status"]
+           "UNEXPECTED", "document_outcome", "is_cut", "scan_status"]
 
 RAN = "ran"
 PARTIAL = "partial"
@@ -66,6 +69,12 @@ PAGE_ERROR_KINDS = frozenset(kind.value for kind in (
 
 #: Reasons named for the error kinds behind them, after ``page_errors``.
 _NAMED_KINDS = (GLINER_FAILED, PdfErrorKind.METADATA_UNREADABLE.value)
+
+#: The reason, and pages.csv's ``skip_reason``, when an exception no scan
+#: turned into a recorded error stopped a document being read (5-12):
+#: ``unexpected:<type name>`` in ``incomplete_reasons``.
+UNEXPECTED = "unexpected"
+_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _kind(error) -> str:
@@ -125,7 +134,7 @@ def document_outcome(*, statuses: Mapping[str, str], findings: int,
                      page_errors: Optional[Mapping[str, int]] = None,
                      scans_off: Iterable[str] = (), problems: Sequence = (),
                      open_error=None, too_large: bool = False,
-                     source_status: str = OK) -> Outcome:
+                     source_status: str = OK, unexpected: Optional[str] = None) -> Outcome:
     """A document's outcome from its scans' *statuses* (``{scan: status}``,
     one per :data:`~deid_lab.pdf.config.SCANS`; a missing scan is not run)
     and what lay behind them.
@@ -135,7 +144,10 @@ def document_outcome(*, statuses: Mapping[str, str], findings: int,
     (``metadata_unreadable`` when pypdf could not read it, whatever scans
     ran); *open_error* the fatal kind when it would not open; *too_large* a
     file over the size limit; *source_status* the source record's status.
-    *findings* counts every scan's finding rows.
+    *findings* counts every scan's finding rows. *unexpected* (5-12) is the
+    type name of an exception no scan turned into a recorded error, which
+    stopped the document being read: the reason ``unexpected:<type name>``,
+    which explains every status (the type name only -- never the message).
     """
     scan_errors = scan_errors or {}
     page_errors = page_errors or {}
@@ -148,6 +160,10 @@ def document_outcome(*, statuses: Mapping[str, str], findings: int,
         reasons.append("too_large")
     if open_error is not None:
         reasons.append(_kind(open_error))
+    if unexpected is not None:
+        if not isinstance(unexpected, str) or not _TYPE_NAME.fullmatch(unexpected):
+            raise ValueError("unexpected is an exception's type name, nothing else")
+        reasons.append(f"{UNEXPECTED}:{unexpected}")
     reasons.extend(f"scan_off:{name}" for name in SCANS if name in off)
 
     status = {name: statuses.get(name, NOT_RUN) for name in SCANS}
@@ -161,8 +177,8 @@ def document_outcome(*, statuses: Mapping[str, str], findings: int,
     named = PAGE_ERROR_KINDS | set(_NAMED_KINDS)
     reasons.extend(sorted({k for k in kinds if k not in named}))
 
-    # No status may go unexplained.
-    for name in SCANS:
+    # No status may go unexplained -- an unexpected error explains them all.
+    for name in SCANS if unexpected is None else ():
         if status[name] == ERROR and not blocking[name] and not page_errors.get(name, 0):
             reasons.append(f"scan_error:{name}")
         elif status[name] == NOT_RUN and name not in off and opened:

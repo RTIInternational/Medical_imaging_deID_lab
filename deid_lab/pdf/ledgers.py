@@ -56,7 +56,9 @@ pages.csv
 ---------
 One row for **every page** of every opened document, pages past the page
 limit included (``in_scope`` False, ``skip_reason`` ``page_limit``, both
-statuses ``not_run``). The keys and the page's geometry; then the image
+statuses ``not_run``) -- and so are the pages an unexpected error kept a
+document from reaching (5-12: ``skip_reason`` ``unexpected``; no other
+skip_reason is taken, :data:`SKIP_REASONS`). The keys and the page's geometry; then the image
 scan: ``image_status`` and its page row (``IMAGE_PAGE_COLUMNS`` without
 ``page_number`` and the timings; orientation's ``state`` already
 ``orientation_state``; its ``clean`` and ``findings`` named ``image_clean``
@@ -121,7 +123,7 @@ from deid_lab.pdf.config import SCANS
 from deid_lab.pdf.image_scan import (IMAGE_PAGE_COLUMNS, IMAGE_SCAN_COLUMNS, INK_NO_TEXT,
                                      NOT_SCANNED)
 from deid_lab.pdf.metadata import METADATA_COLUMNS
-from deid_lab.pdf.outcome import ERROR, NOT_RUN, PARTIAL, RAN
+from deid_lab.pdf.outcome import ERROR, NOT_RUN, PARTIAL, RAN, UNEXPECTED
 from deid_lab.pdf.records import OK
 from deid_lab.pdf.text_layer import TEXT_LAYER_COLUMNS
 from deid_lab.utils.output_guard import refuse_if_in_git_repo
@@ -171,6 +173,9 @@ _PAGE_TALLIES = ("pages_in_scope", "pages_image_scanned", "pages_text_scanned",
 
 #: pages.csv's skip_reason for a page past the page limit.
 PAGE_LIMIT = "page_limit"
+#: Every skip_reason: past the page limit, or not reached because an
+#: unexpected error stopped the document (5-12).
+SKIP_REASONS = (PAGE_LIMIT, UNEXPECTED)
 
 
 def _is_timing(column: str) -> bool:
@@ -423,8 +428,8 @@ def _check_page(row: Mapping[str, object]) -> None:
     if in_scope and not _blank(row["skip_reason"]):
         raise ValueError("a page in scope has no skip_reason")
     if not in_scope:
-        if _blank(row["skip_reason"]):
-            raise ValueError("a page out of scope needs its skip_reason")
+        if row["skip_reason"] not in SKIP_REASONS:
+            raise ValueError(f"a page out of scope needs its skip_reason, one of {SKIP_REASONS}")
         if (row["image_status"], row["text_status"]) != (NOT_RUN, NOT_RUN):
             raise ValueError("a page out of scope was not scanned: both statuses not_run")
     if row["image_status"] == NOT_RUN:
@@ -660,6 +665,13 @@ class LedgerWriter:
         *doc_index* (5-6 fills the document row with these)."""
         tally = self._tallies.get(doc_index, Counter())
         return {column: int(tally[column]) for column in _PAGE_TALLIES}
+
+    def scan_findings(self, doc_index: int) -> Dict[str, int]:
+        """``{scan: finding rows}`` written to each scan's CSV for
+        *doc_index* -- what a document an unexpected error stopped (5-12)
+        reports as its findings."""
+        found = self._findings.get(doc_index, Counter())
+        return {which: int(found[which]) for which in SCANS}
 
     def close(self) -> None:
         """Flush and close every file. Idempotent; nothing is written after."""
