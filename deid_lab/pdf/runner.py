@@ -20,7 +20,9 @@ the default :class:`~deid_lab.pdf.memory.MemoryPolicy`.
 What a run does with each document
 ----------------------------------
 Every record :func:`~deid_lab.pdf.source.iter_documents` yields -- a PDF,
-an archive's own summary, a refusal -- becomes one documents.csv row. A PDF
+an archive's own summary, a refusal -- becomes one documents.csv row. An
+archive's own row reads ``container`` (5-14) and is counted apart
+(``containers``), never as incomplete: its members have rows of their own. A PDF
 is opened (a fatal open error is an error row); its facts are read; the
 metadata and annotation scans read the whole document; then **page by
 page**, the first ``max_pages_per_document`` pages, the text layer
@@ -101,11 +103,11 @@ from deid_lab.pdf.ledgers import (LEDGER_COLUMNS, LedgerWriter, not_scanned_cell
 from deid_lab.pdf.memory import MemoryPolicy, peak_commit_bytes
 from deid_lab.pdf.metadata import scan_metadata
 from deid_lab.pdf.ocr_engines import OcrEngineCache
-from deid_lab.pdf.outcome import (ERROR, NOT_RUN, RAN, UNEXPECTED, document_outcome, is_cut,
-                                  scan_status)
+from deid_lab.pdf.outcome import (CONTAINER, ERROR, NOT_RUN, RAN, UNEXPECTED, document_outcome,
+                                  is_cut, scan_status)
 from deid_lab.pdf.page_images import PAGE_IMAGES_DIR, write_page_image
 from deid_lab.pdf.progress import HEARTBEAT_SECONDS, PdfReviewObserver, resolve_pdf_observer
-from deid_lab.pdf.records import KIND_ARCHIVE, KIND_PDF, OK, SourceItem, SourceRecord
+from deid_lab.pdf.records import KIND_PDF, OK, SourceItem, SourceRecord
 from deid_lab.pdf.resume import (ResumeRefused, ResumeState, done_subtree,
                                  fingerprint_digests, load_resume)
 from deid_lab.pdf.review_audit import (ReviewAudit, document_record, memory_estimate,
@@ -132,7 +134,8 @@ RUN_LABEL = "PDF review"
 #: The scans the page limit covers (Plan Rev. 10).
 _LIMITED = ("image", "text_layer")
 
-#: A document's verdict, for ``on_document_done``.
+#: A document's verdict, for ``on_document_done`` -- or ERROR, or CONTAINER
+#: for a walked archive's own row (5-14).
 CLEAN, FINDINGS, INCOMPLETE = "clean", "findings", "incomplete"
 
 
@@ -181,8 +184,12 @@ class PdfReviewPlan:
 @dataclass(frozen=True)
 class PdfReviewResult:
     """What a run came to, in counts. ``documents`` counts documents.csv
-    rows -- PDFs, archives' own rows and refusals; ``errors`` the rows that
-    were refused, would not open or had a scan in error; ``findings`` the
+    rows -- PDFs, archives' own rows and refusals: ``complete`` +
+    ``incomplete`` + ``containers`` of them. ``containers`` are walked
+    archives' own rows (5-14), counted apart, so ``incomplete`` means
+    documents that were not fully scanned; ``clean`` is among ``complete``;
+    ``errors`` (among ``incomplete``) the rows that were refused, would not
+    open, had a scan in error or an unexpected error; ``findings`` the
     finding rows per scan; ``pages_scanned`` the pages in scope of the
     documents that opened, ``pages_skipped`` those past the page limit.
     ``artifacts`` maps each ledger, the audit and the page-image folder to
@@ -198,6 +205,7 @@ class PdfReviewResult:
     pages_scanned: int
     pages_skipped: int
     page_images: int = 0
+    containers: int = 0
     artifacts: Mapping[str, str] = field(default_factory=dict)
     #: The preflight's memory estimate for this config (check 14), and the
     #: process's peak commit at the end of the run -- measurements, not counts.
@@ -208,6 +216,7 @@ class PdfReviewResult:
         """Every count, flat -- for the audit's ``run_end`` and a tool's output."""
         out = {"documents": self.documents, "complete": self.complete,
                "incomplete": self.incomplete, "clean": self.clean, "errors": self.errors,
+               "containers": self.containers,
                "pages_scanned": self.pages_scanned, "pages_skipped": self.pages_skipped,
                "page_images": self.page_images}
         out.update({f"findings_{which}": int(n) for which, n in self.findings.items()})
@@ -379,9 +388,10 @@ class PdfReviewRunner:
         self.observer.on_finish(documents=result.documents, complete=result.complete,
                                 incomplete=result.incomplete, errors=result.errors,
                                 elapsed=elapsed)
-        logger.info("PDF review: %d document(s), %d complete, %d clean, %d error(s), "
-                    "%d page(s) in %.1f s", result.documents, result.complete, result.clean,
-                    result.errors, result.pages_scanned, elapsed)
+        logger.info("PDF review: %d document(s), %d complete, %d clean, %d incomplete, "
+                    "%d error(s), %d archive row(s), %d page(s) in %.1f s", result.documents,
+                    result.complete, result.clean, result.incomplete, result.errors,
+                    result.containers, result.pages_scanned, elapsed)
         return result
 
 
@@ -498,8 +508,8 @@ class _Pass:
     # ── counts ──
     def counts(self) -> Dict[str, int]:
         out = {key: int(self.totals[key]) for key in (
-            "documents", "complete", "incomplete", "clean", "errors", "pages_scanned",
-            "pages_skipped", "page_images")}
+            "documents", "complete", "incomplete", "clean", "errors", "containers",
+            "pages_scanned", "pages_skipped", "page_images")}
         out.update({f"findings_{which}": int(self.findings[which]) for which in SCANS})
         return out
 
@@ -516,7 +526,7 @@ class _Pass:
             incomplete=t["incomplete"], clean=t["clean"], errors=t["errors"],
             findings=dict(self.findings), pages_scanned=t["pages_scanned"],
             pages_skipped=t["pages_skipped"], page_images=t["page_images"],
-            artifacts=artifacts)
+            containers=t["containers"], artifacts=artifacts)
 
     # ── one record ──
     def item(self, item: SourceItem, parent: Optional[_Parent] = None) -> None:
@@ -563,19 +573,32 @@ class _Pass:
         self.next_index = self.resumed.subtree_end[index] + 1
         return True
 
+    def _count_row(self, *, complete: bool, clean: bool, error: bool, reasons) -> str:
+        """Count one documents.csv row and return its verdict for the
+        observer. A row whose one reason is ``container`` (5-14) is counted
+        apart: not complete, not incomplete, not clean, not an error."""
+        self.totals["documents"] += 1
+        if tuple(reasons) == (CONTAINER,):
+            self.totals["containers"] += 1
+            return CONTAINER
+        self.totals["complete"] += complete
+        self.totals["incomplete"] += not complete
+        self.totals["clean"] += clean
+        self.totals["errors"] += error
+        if error:
+            return ERROR
+        if clean:
+            return CLEAN
+        return FINDINGS if complete else INCOMPLETE
+
     def _count_done_row(self, index: int, row: Mapping[str, str]) -> None:
         reasons = row["incomplete_reasons"].split(";") if row["incomplete_reasons"] else []
         statuses = [row[f"{c}_status"] for c in ("image", "text", "metadata", "annotations")]
         error = (row["source_status"] != OK or row["open_status"] not in ("", OK)
                  or "too_large" in reasons or ERROR in statuses
                  or any(r.startswith(f"{UNEXPECTED}:") for r in reasons))
-        if row["kind"] == KIND_ARCHIVE and row["source_status"] == OK:
-            error = False
-        self.totals["documents"] += 1
-        self.totals["complete"] += row["complete"] == "True"
-        self.totals["incomplete"] += row["complete"] != "True"
-        self.totals["clean"] += row["clean"] == "True"
-        self.totals["errors"] += error
+        self._count_row(complete=row["complete"] == "True", clean=row["clean"] == "True",
+                        error=error, reasons=reasons)
         self.totals["pages_scanned"] += int(row["pages_in_scope"] or 0) \
             if row["open_status"] == OK else 0
         self.totals["pages_skipped"] += int(row["pages_skipped_by_limit"] or 0)
@@ -639,19 +662,8 @@ class _Pass:
         self.audit.write(audited)
         self.ledgers.document(row)
         total = int(row["findings_total"] or 0)
-        if error:
-            verdict = ERROR
-        elif outcome.clean:
-            verdict = CLEAN
-        elif outcome.complete:
-            verdict = FINDINGS
-        else:
-            verdict = INCOMPLETE
-        self.totals["documents"] += 1
-        self.totals["complete"] += outcome.complete
-        self.totals["incomplete"] += not outcome.complete
-        self.totals["clean"] += outcome.clean
-        self.totals["errors"] += verdict == ERROR
+        verdict = self._count_row(complete=outcome.complete, clean=outcome.clean, error=error,
+                                  reasons=outcome.incomplete_reasons)
         for which in SCANS:
             if statuses[which] != NOT_RUN:
                 self.findings[which] += int(findings.get(which, 0))
@@ -671,10 +683,9 @@ class _Pass:
         statuses = {which: scan_status(self.on[which], False, 0, (), False) for which in SCANS}
         outcome = document_outcome(statuses=statuses, findings=0, scans_off=self.off,
                                    open_error=open_error.kind if open_error else None,
-                                   too_large=too_large, source_status=record.status)
+                                   too_large=too_large, source_status=record.status,
+                                   kind=record.kind)
         error = (record.status != OK or too_large or open_error is not None)
-        if record.kind == KIND_ARCHIVE and record.status == OK:
-            error = False                        # a walked archive's own row
         details = [open_error.detail] if open_error is not None else []
         self._finish_row(row, index=index, statuses=statuses, findings={}, outcome=outcome,
                          error=error, seconds=time.perf_counter() - started,

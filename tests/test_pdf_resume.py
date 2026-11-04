@@ -136,6 +136,7 @@ class TestResumeIsTheSameRun:
         assert images(whole_dir, whole.run_id) == images(cut_dir, run_id)
         assert (result.documents, result.clean, result.errors, dict(result.findings)) == (
             whole.documents, whole.clean, whole.errors, dict(whole.findings))
+        assert result.counts() == whole.counts()           # containers too (5-14)
         assert result.pages_scanned == whole.pages_scanned
         # only what was not done is read again: from the failed document on
         assert whole.pages_scanned - fail_on + 1 <= len(scanner.calls)

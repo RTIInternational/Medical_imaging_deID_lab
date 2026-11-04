@@ -37,6 +37,10 @@ any other blocking error kind; and, so that no status can slip through
 unexplained, ``scan_error:<scan>`` / ``not_run:<scan>`` /
 ``unknown_status:<scan>`` for a status the inputs do not otherwise account
 for. ``clean`` is ``complete`` and zero findings -- nothing else.
+
+A walked archive's own row is not a document to scan: its outcome is the
+one reason ``container`` (5-14), never complete, never clean, and a run
+counts it apart from complete and incomplete.
 """
 from __future__ import annotations
 
@@ -48,10 +52,10 @@ from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 from deid_lab.pdf.annotations import XFA_FORM
 from deid_lab.pdf.config import SCANS
 from deid_lab.pdf.document import PdfErrorKind
-from deid_lab.pdf.records import OK
+from deid_lab.pdf.records import KIND_ARCHIVE, KIND_PDF, OK
 from deid_lab.pdf.scan import GLINER_FAILED
 
-__all__ = ["ERROR", "NON_BLOCKING_KINDS", "NOT_RUN", "Outcome", "PARTIAL", "RAN",
+__all__ = ["CONTAINER", "ERROR", "NON_BLOCKING_KINDS", "NOT_RUN", "Outcome", "PARTIAL", "RAN",
            "UNEXPECTED", "document_outcome", "is_cut", "scan_status"]
 
 RAN = "ran"
@@ -75,6 +79,12 @@ _NAMED_KINDS = (GLINER_FAILED, PdfErrorKind.METADATA_UNREADABLE.value)
 #: ``unexpected:<type name>`` in ``incomplete_reasons``.
 UNEXPECTED = "unexpected"
 _TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+#: The one reason of a walked archive's own row (5-14): it lists what the
+#: archive held -- each member has a row of its own -- and is not a document
+#: to scan, so it is counted apart (``containers``), never as incomplete.
+#: Never complete, never clean.
+CONTAINER = "container"
 
 
 def _kind(error) -> str:
@@ -134,7 +144,8 @@ def document_outcome(*, statuses: Mapping[str, str], findings: int,
                      page_errors: Optional[Mapping[str, int]] = None,
                      scans_off: Iterable[str] = (), problems: Sequence = (),
                      open_error=None, too_large: bool = False,
-                     source_status: str = OK, unexpected: Optional[str] = None) -> Outcome:
+                     source_status: str = OK, unexpected: Optional[str] = None,
+                     kind: str = KIND_PDF) -> Outcome:
     """A document's outcome from its scans' *statuses* (``{scan: status}``,
     one per :data:`~deid_lab.pdf.config.SCANS`; a missing scan is not run)
     and what lay behind them.
@@ -148,7 +159,11 @@ def document_outcome(*, statuses: Mapping[str, str], findings: int,
     type name of an exception no scan turned into a recorded error, which
     stopped the document being read: the reason ``unexpected:<type name>``,
     which explains every status (the type name only -- never the message).
+    *kind* is the source record's (5-14): a walked archive's own row
+    (``archive``, ``ok``) is :data:`CONTAINER` and nothing else.
     """
+    if kind == KIND_ARCHIVE and source_status == OK:
+        return Outcome(complete=False, incomplete_reasons=(CONTAINER,), clean=False)
     scan_errors = scan_errors or {}
     page_errors = page_errors or {}
     off = set(scans_off)

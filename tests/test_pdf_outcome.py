@@ -141,6 +141,13 @@ OUTCOME_TABLE = [
      ("not_run:annotations",)),
     ("an unknown status", dict(statuses={**ALL_RAN, "metadata": "done"}),
      ("unknown_status:metadata",)),
+    # 5-14: a walked archive's own row is a container, not an unread document
+    ("a walked archive's own row", dict(statuses=NONE_RAN, kind="archive"), ("container",)),
+    ("a walked archive, scans off", dict(statuses=NONE_RAN, kind="archive",
+                                         scans_off=["image"]), ("container",)),
+    ("a corrupt archive is still a refusal",
+     dict(statuses=NONE_RAN, kind="archive", source_status="corrupt_archive"),
+     ("corrupt_archive",)),
     # 5-12: an exception no scan turned into a recorded error
     ("an unexpected error while scanning", dict(statuses=dict.fromkeys(SCANS, ERROR),
                                                 unexpected="RuntimeError"),
@@ -189,8 +196,9 @@ class TestClean:
         dict(statuses={**ALL_RAN, "image": NOT_RUN}, scans_off=["image"]),
         dict(problems=["metadata_unreadable"]),
         dict(statuses=dict.fromkeys(SCANS, ERROR), unexpected="RuntimeError"),
+        dict(statuses=NONE_RAN, kind="archive"),
     ], ids=["encrypted", "corrupt", "mismatch", "too_large", "page_limit", "scan_off",
-            "pypdf_alone", "unexpected"])
+            "pypdf_alone", "unexpected", "container"])
     def test_zero_findings_on_an_incomplete_document_is_not_clean(self, kwargs):
         result = outcome(findings=0, **kwargs)
         assert not result.complete

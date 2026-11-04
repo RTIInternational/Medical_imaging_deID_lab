@@ -627,6 +627,49 @@ class TestDocuments:
         with pytest.raises(ValueError):
             writer.document(doc_row(**over))
 
+    # ── 5-14: an archive's own row ──
+    @staticmethod
+    def archive_row(**over):
+        row = doc_row(kind="archive", sha256=None, open_status=None, pdf_version=None,
+                      encrypted=None, form_type=None, page_count=None,
+                      **dict.fromkeys(("pages_in_scope", "pages_image_scanned",
+                                       "pages_text_scanned", "pages_skipped_by_limit",
+                                       "page_errors", "pages_with_findings", "pages_flagged",
+                                       "pages_ink_no_text", "image_findings", "text_findings",
+                                       "metadata_findings", "annotation_findings",
+                                       "findings_total", "gliner_failed", "xfa_form")),
+                      image_status="not_run", text_status="not_run",
+                      metadata_status="not_run", annotations_status="not_run",
+                      complete=False, clean=False, incomplete_reasons=("container",))
+        row.update(over)
+        return row
+
+    def test_an_archives_own_row_reads_container(self, writer):
+        writer.document(self.archive_row())
+        writer.close()
+        row = read(writer.paths["documents"])[0]
+        assert (row["incomplete_reasons"], row["complete"], row["clean"]) == (
+            "container", "False", "False")
+
+    @pytest.mark.parametrize("over", [
+        dict(incomplete_reasons=("not_run:image", "not_run:text_layer", "not_run:metadata",
+                                 "not_run:annotations")),
+        dict(incomplete_reasons=("container", "scan_off:image")),
+        dict(incomplete_reasons=()),
+        dict(source_status="corrupt_archive"),
+        dict(kind="pdf"),
+        dict(kind="entry"),
+        dict(metadata_status="ran", metadata_findings=0, findings_total=0),
+        dict(complete=True, incomplete_reasons=()),
+        dict(complete=True, clean=True, incomplete_reasons=()),
+    ], ids=["not_run reasons", "another reason too", "no reason", "a refused archive",
+            "a pdf", "an entry", "a scan ran", "complete", "clean"])
+    def test_container_is_a_walked_archives_one_reason(self, writer, over):
+        """A walked archive's own row has exactly the reason ``container``,
+        nothing scanned, never complete or clean; no other row has it."""
+        with pytest.raises(ValueError):
+            writer.document(self.archive_row(**over))
+
     def test_a_scan_that_did_not_run_has_blank_findings(self, writer):
         for number in (1, 2):
             writer.page(page_row(number))

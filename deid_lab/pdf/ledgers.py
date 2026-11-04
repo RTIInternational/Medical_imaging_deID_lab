@@ -91,6 +91,9 @@ The writer refuses a document row when:
 * ``complete`` is True with a reason against it, or with a scan not
   ``ran``, GLiNER failed, a page error, a page past the limit, a source or
   open status other than ``ok`` -- or False with no reason;
+* a walked archive's own row (``archive``, ``ok``) does not have exactly
+  the one reason ``container`` with every scan ``not_run``, or another row
+  has that reason (5-14);
 * a scan's findings are not the finding rows written to its CSV for the
   document (blank when it did not run), or ``findings_total`` not their sum;
 * pages.csv does not hold exactly pages 1..``page_count`` for it, or its
@@ -123,8 +126,8 @@ from deid_lab.pdf.config import SCANS
 from deid_lab.pdf.image_scan import (IMAGE_PAGE_COLUMNS, IMAGE_SCAN_COLUMNS, INK_NO_TEXT,
                                      NOT_SCANNED)
 from deid_lab.pdf.metadata import METADATA_COLUMNS
-from deid_lab.pdf.outcome import ERROR, NOT_RUN, PARTIAL, RAN, UNEXPECTED
-from deid_lab.pdf.records import OK
+from deid_lab.pdf.outcome import CONTAINER, ERROR, NOT_RUN, PARTIAL, RAN, UNEXPECTED
+from deid_lab.pdf.records import KIND_ARCHIVE, OK
 from deid_lab.pdf.text_layer import TEXT_LAYER_COLUMNS
 from deid_lab.utils.output_guard import refuse_if_in_git_repo
 from deid_lab.utils.run_stamp import RUN_ID_RE, stamped
@@ -479,6 +482,17 @@ def _check_document(row: Mapping[str, object], *, findings: Mapping[str, int],
         if not isinstance(value, bool):
             raise ValueError(f"{column} is True or False, not {value!r}")
     reasons = _reasons(row["incomplete_reasons"])
+    walked = row["kind"] == KIND_ARCHIVE and row["source_status"] == OK
+    if walked or CONTAINER in reasons:
+        if not walked:
+            raise ValueError(f"{CONTAINER!r} is the reason of a walked archive's own row only")
+        if reasons != [CONTAINER]:
+            raise ValueError(f"a walked archive's own row has one reason, {CONTAINER!r}, "
+                             f"not {reasons}")
+        scanned = [which for which, status in statuses.items() if status != NOT_RUN]
+        if scanned:
+            raise ValueError(f"nothing in an archive's own row is scanned: {scanned} "
+                             "must be not_run")
     if complete:
         against = list(reasons)
         against += [f"{which} {status}" for which, status in statuses.items() if status != RAN]

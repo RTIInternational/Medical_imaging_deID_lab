@@ -600,7 +600,10 @@ print(result.counts())
 One row per document -- every PDF, every archive's own row, every file
 refused or attached -- written after its pages and its attachments' rows.
 **Clean means complete with zero findings, and nothing else**; a blank
-finding count means that scan did not run.
+finding count means that scan did not run. An archive's own row has the
+one reason `container`: its members have rows of their own, so the run
+counts it under `containers`, not as incomplete -- `incomplete` counts only
+documents that were not fully scanned. It is never clean.
 
 ```documents-columns
 doc_index                 the document's number in the run (page images use it)
@@ -641,7 +644,7 @@ xfa_form                  XFA datasets are not read (not blocking)
 not_scanned               place:count of what no scan reads
 nested_documents          rows that came from its attachments
 complete                  every scan read all of it
-incomplete_reasons        why not, in a fixed order
+incomplete_reasons        why not, in a fixed order; container for an archive's own row
 clean                     complete and zero findings
 row_check                 8 hex digits over the other cells: a cut-short row fails
 ```

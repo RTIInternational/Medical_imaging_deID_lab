@@ -345,6 +345,28 @@ class TestEveryDocumentAndPage:
         summary = by_identity(documents, "s8_nested.zip")
         assert summary["kind"] == "archive" and summary["clean"] == "False"
 
+    def test_an_archives_own_row_is_a_container_counted_apart(self, batch):
+        """5-14 (decided 2026-11-02): a walked archive's own row reads
+        ``container`` -- never clean -- and is counted in ``containers``,
+        not in complete, incomplete, clean or errors, so "incomplete" only
+        means documents that were not fully scanned."""
+        source, review, _ = batch
+        observer = Recording()
+        _runner, result = run_accepted(config(source, review), observer=observer)
+        documents = ledgers(review, result)["documents"]
+        archives = [r for r in documents if r["kind"] == "archive"]
+        assert len(archives) == 4                    # s8_in.zip, s8_nested.zip, inner.zip, .tar.gz
+        assert {(r["incomplete_reasons"], r["complete"], r["clean"]) for r in archives} == {
+            ("container", "False", "False")}
+        assert result.containers == 4 and result.counts().get("containers") == 4
+        assert result.complete + result.incomplete + result.containers == result.documents
+        assert result.incomplete == sum(r["complete"] == "False" and r["kind"] != "archive"
+                                        for r in documents)
+        assert not any("not_run:" in r["incomplete_reasons"] for r in documents)
+        statuses = {kw["index"]: kw["status"] for e, kw in observer.events
+                    if e == "on_document_done"}
+        assert sorted(statuses[int(r["doc_index"])] for r in archives) == ["container"] * 4
+
     def test_clean_means_complete_with_no_finding(self, batch):
         source, review, _ = batch
         _runner, result = run(config(source, review))
@@ -358,7 +380,7 @@ class TestEveryDocumentAndPage:
         assert int(planted["metadata_findings"]) > 0 and planted["clean"] == "False"
         assert result.clean == sum(r["clean"] == "True" for r in documents)
         assert result.complete == sum(r["complete"] == "True" for r in documents)
-        assert result.incomplete == result.documents - result.complete
+        assert result.incomplete == result.documents - result.complete - result.containers
 
     def test_a_documents_scan_rows_and_pages_come_before_its_row(self, batch):
         source, review, _ = batch
@@ -383,6 +405,9 @@ class TestScansAndTheLimit:
         assert result.complete == 0 and result.clean == 0
         for row in rows["documents"]:
             assert row["complete"] == "False"
+            if row["kind"] == "archive":
+                assert row["incomplete_reasons"] == "container"    # 5-14: not a document
+                continue
             assert "scan_off:annotations" in row["incomplete_reasons"].split(";")
             assert row["annotations_status"] == "not_run"
             assert row["annotation_findings"] == ""
@@ -952,7 +977,7 @@ class TestProgressNamesNothing:
             observer=observer)
         done = {kw["index"]: kw for e, kw in observer.events if e == "on_document_done"}
         assert {kw["status"] for kw in done.values()} <= {"clean", "findings", "incomplete",
-                                                          "error"}
+                                                          "error", "container"}
         assert sorted(kw["status"] for kw in done.values()).count("error") == 2
 
     def test_a_broken_observer_cannot_fail_the_run(self, batch):
