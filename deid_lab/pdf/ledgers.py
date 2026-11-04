@@ -93,7 +93,9 @@ The writer refuses a document row when:
   open status other than ``ok`` -- or False with no reason;
 * a walked archive's own row (``archive``, ``ok``) does not have exactly
   the one reason ``container`` with every scan ``not_run``, or another row
-  has that reason (5-14);
+  has that reason (5-14); likewise an attached file that is not a PDF
+  (``entry``, ``not_pdf``, container ``attachment``) and
+  ``attached_not_pdf`` (5-15);
 * a scan's findings are not the finding rows written to its CSV for the
   document (blank when it did not run), or ``findings_total`` not their sum;
 * pages.csv does not hold exactly pages 1..``page_count`` for it, or its
@@ -126,8 +128,9 @@ from deid_lab.pdf.config import SCANS
 from deid_lab.pdf.image_scan import (IMAGE_PAGE_COLUMNS, IMAGE_SCAN_COLUMNS, INK_NO_TEXT,
                                      NOT_SCANNED)
 from deid_lab.pdf.metadata import METADATA_COLUMNS
-from deid_lab.pdf.outcome import CONTAINER, ERROR, NOT_RUN, PARTIAL, RAN, UNEXPECTED
-from deid_lab.pdf.records import KIND_ARCHIVE, OK
+from deid_lab.pdf.outcome import (ATTACHED_NOT_PDF, CONTAINER, ERROR, NOT_RUN, PARTIAL, RAN,
+                                  UNEXPECTED)
+from deid_lab.pdf.records import KIND_ARCHIVE, KIND_ENTRY, NOT_PDF, OK
 from deid_lab.pdf.text_layer import TEXT_LAYER_COLUMNS
 from deid_lab.utils.output_guard import refuse_if_in_git_repo
 from deid_lab.utils.run_stamp import RUN_ID_RE, stamped
@@ -483,16 +486,20 @@ def _check_document(row: Mapping[str, object], *, findings: Mapping[str, int],
             raise ValueError(f"{column} is True or False, not {value!r}")
     reasons = _reasons(row["incomplete_reasons"])
     walked = row["kind"] == KIND_ARCHIVE and row["source_status"] == OK
-    if walked or CONTAINER in reasons:
-        if not walked:
-            raise ValueError(f"{CONTAINER!r} is the reason of a walked archive's own row only")
-        if reasons != [CONTAINER]:
-            raise ValueError(f"a walked archive's own row has one reason, {CONTAINER!r}, "
-                             f"not {reasons}")
+    attached = row["kind"] == KIND_ENTRY and row["source_status"] == NOT_PDF
+    for own, reason, what in ((walked, CONTAINER, "a walked archive's own row"),
+                              (attached, ATTACHED_NOT_PDF, "an attached file not a PDF")):
+        if not own and reason not in reasons:
+            continue
+        if not own:
+            raise ValueError(f"{reason!r} is the reason of {what} only")
+        if reasons != [reason]:
+            raise ValueError(f"{what} has one reason, {reason!r}, not {reasons}")
         scanned = [which for which, status in statuses.items() if status != NOT_RUN]
         if scanned:
-            raise ValueError(f"nothing in an archive's own row is scanned: {scanned} "
-                             "must be not_run")
+            raise ValueError(f"nothing in {what} is scanned: {scanned} must be not_run")
+    if attached and row["container"] != "attachment":
+        raise ValueError("an entry refused not_pdf is a file attached to a PDF")
     if complete:
         against = list(reasons)
         against += [f"{which} {status}" for which, status in statuses.items() if status != RAN]

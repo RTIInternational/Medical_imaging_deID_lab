@@ -359,8 +359,9 @@ class TestEveryDocumentAndPage:
         assert {(r["incomplete_reasons"], r["complete"], r["clean"]) for r in archives} == {
             ("container", "False", "False")}
         assert result.containers == 4 and result.counts().get("containers") == 4
-        assert result.complete + result.incomplete + result.containers == result.documents
-        assert result.incomplete == sum(r["complete"] == "False" and r["kind"] != "archive"
+        assert (result.complete + result.incomplete + result.containers
+                + result.not_pdf_attachments) == result.documents
+        assert result.incomplete == sum(r["complete"] == "False" and r["kind"] == "pdf"
                                         for r in documents)
         assert not any("not_run:" in r["incomplete_reasons"] for r in documents)
         statuses = {kw["index"]: kw["status"] for e, kw in observer.events
@@ -380,7 +381,8 @@ class TestEveryDocumentAndPage:
         assert int(planted["metadata_findings"]) > 0 and planted["clean"] == "False"
         assert result.clean == sum(r["clean"] == "True" for r in documents)
         assert result.complete == sum(r["complete"] == "True" for r in documents)
-        assert result.incomplete == result.documents - result.complete - result.containers
+        assert result.incomplete == (result.documents - result.complete - result.containers
+                                     - result.not_pdf_attachments)
 
     def test_a_documents_scan_rows_and_pages_come_before_its_row(self, batch):
         source, review, _ = batch
@@ -407,6 +409,9 @@ class TestScansAndTheLimit:
             assert row["complete"] == "False"
             if row["kind"] == "archive":
                 assert row["incomplete_reasons"] == "container"    # 5-14: not a document
+                continue
+            if row["kind"] == "entry":
+                assert row["incomplete_reasons"] == "attached_not_pdf"     # 5-15
                 continue
             assert "scan_off:annotations" in row["incomplete_reasons"].split(";")
             assert row["annotations_status"] == "not_run"
@@ -566,6 +571,47 @@ class TestAttachments:
         for row in (locked, broken):
             assert (row["complete"], row["clean"]) == ("False", "False")
         assert result.errors >= 2
+
+    def test_an_attached_non_pdf_is_listed_apart_and_never_clean(self, batch):
+        """5-15 (decided 2026-11-02): an attached file that is not a PDF is
+        its own category -- ``attached_not_pdf``, counted in
+        ``not_pdf_attachments``, not as an error or incomplete -- never
+        clean, and still in its parent's not-scanned list."""
+        source, review, _ = batch
+        observer = Recording()
+        _runner, result = run_accepted(config(source, review), observer=observer)
+        documents = ledgers(review, result)["documents"]
+        labs = by_identity(documents, "_labs.txt")
+        assert (labs["kind"], labs["source_status"], labs["container"]) == (
+            "entry", "not_pdf", "attachment")
+        assert (labs["incomplete_reasons"], labs["complete"], labs["clean"]) == (
+            "attached_not_pdf", "False", "False")
+        assert result.not_pdf_attachments == 1
+        assert result.counts().get("not_pdf_attachments") == 1
+        assert (result.complete + result.incomplete + result.containers
+                + result.not_pdf_attachments) == result.documents
+        parent = by_identity(documents, "s6_annotations.pdf")
+        assert "attachment_contents:1" in parent["not_scanned"].split(";")
+        # the three that claimed to be PDFs are the errors: named .pdf, locked, truncated
+        assert result.errors == result.incomplete == 3
+        statuses = {kw["index"]: kw["status"] for e, kw in observer.events
+                    if e == "on_document_done"}
+        assert statuses[int(labs["doc_index"])] == "attached_not_pdf"
+
+    def test_an_attachment_that_claims_to_be_a_pdf_and_is_not_is_an_error(self, tmp_path):
+        source = one_folder(tmp_path, {"p.pdf": attach(tiny_pdf("Parent"), document=[
+            ("fake.pdf", b"not a pdf at all"), ("notes.txt", b"synthetic notes")])})
+        review = tmp_path / "review"
+        _runner, result = run_accepted(config(source, review))
+        documents = ledgers(review, result)["documents"]
+        fake = by_identity(documents, "p.pdf!/fake.pdf")
+        notes = by_identity(documents, "p.pdf!/notes.txt")
+        assert (fake["kind"], fake["source_status"], fake["incomplete_reasons"]) == (
+            "pdf", "not_pdf", "not_pdf")
+        assert notes["incomplete_reasons"] == "attached_not_pdf"
+        assert (result.errors, result.not_pdf_attachments) == (1, 1)
+        parent = by_identity(documents, "p.pdf")
+        assert "attachment_contents:2" in parent["not_scanned"].split(";")
 
     def test_one_byte_budget_across_the_archive_and_its_attachments(self, tmp_path,
                                                                     monkeypatch):
@@ -977,7 +1023,8 @@ class TestProgressNamesNothing:
             observer=observer)
         done = {kw["index"]: kw for e, kw in observer.events if e == "on_document_done"}
         assert {kw["status"] for kw in done.values()} <= {"clean", "findings", "incomplete",
-                                                          "error", "container"}
+                                                          "error", "container",
+                                                          "attached_not_pdf"}
         assert sorted(kw["status"] for kw in done.values()).count("error") == 2
 
     def test_a_broken_observer_cannot_fail_the_run(self, batch):

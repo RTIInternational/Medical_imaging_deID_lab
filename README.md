@@ -603,7 +603,12 @@ refused or attached -- written after its pages and its attachments' rows.
 finding count means that scan did not run. An archive's own row has the
 one reason `container`: its members have rows of their own, so the run
 counts it under `containers`, not as incomplete -- `incomplete` counts only
-documents that were not fully scanned. It is never clean.
+documents that were not fully scanned. It is never clean. A file attached
+to a PDF that is not a PDF has the one reason `attached_not_pdf`: its name
+is scanned, its contents are not (its parent's `not_scanned` lists it under
+`attachment_contents`); it is counted under `not_pdf_attachments` and is
+never clean. A file that claims to be a PDF -- named `.pdf`, or taken for
+one by its first bytes -- and is not one stays an error.
 
 ```documents-columns
 doc_index                 the document's number in the run (page images use it)
@@ -644,7 +649,7 @@ xfa_form                  XFA datasets are not read (not blocking)
 not_scanned               place:count of what no scan reads
 nested_documents          rows that came from its attachments
 complete                  every scan read all of it
-incomplete_reasons        why not, in a fixed order; container for an archive's own row
+incomplete_reasons        why not, in a fixed order; container, attached_not_pdf
 clean                     complete and zero findings
 row_check                 8 hex digits over the other cells: a cut-short row fails
 ```

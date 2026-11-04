@@ -670,6 +670,37 @@ class TestDocuments:
         with pytest.raises(ValueError):
             writer.document(self.archive_row(**over))
 
+    # ── 5-15: an attached file that is not a PDF ──
+    @classmethod
+    def attached_row(cls, **over):
+        row = cls.archive_row(kind="entry", source_status="not_pdf", container="attachment",
+                              parent_index=1, depth=1,
+                              incomplete_reasons=("attached_not_pdf",))
+        row.update(over)
+        return row
+
+    def test_an_attached_non_pdf_reads_attached_not_pdf(self, writer):
+        writer.document(self.attached_row())
+        writer.close()
+        row = read(writer.paths["documents"])[0]
+        assert (row["incomplete_reasons"], row["complete"], row["clean"]) == (
+            "attached_not_pdf", "False", "False")
+
+    @pytest.mark.parametrize("over", [
+        dict(incomplete_reasons=("not_pdf",)),
+        dict(incomplete_reasons=("attached_not_pdf", "scan_off:image")),
+        dict(kind="pdf"),
+        dict(source_status="member_too_large"),
+        dict(container="", parent_index=None, depth=0),
+        dict(container="archive"),
+        dict(text_status="ran", text_findings=0, findings_total=0),
+        dict(complete=True, clean=True, incomplete_reasons=()),
+    ], ids=["the refusal's reason", "another reason too", "a pdf", "another refusal",
+            "listed", "in an archive", "a scan ran", "clean"])
+    def test_attached_not_pdf_is_an_attached_non_pdfs_one_reason(self, writer, over):
+        with pytest.raises(ValueError):
+            writer.document(self.attached_row(**over))
+
     def test_a_scan_that_did_not_run_has_blank_findings(self, writer):
         for number in (1, 2):
             writer.page(page_row(number))

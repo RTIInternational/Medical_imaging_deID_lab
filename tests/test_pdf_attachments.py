@@ -223,8 +223,17 @@ class TestEachShape:
         assert all(not s.record.complete or s.record.status != OK for s in seen)
 
     def test_an_empty_attachment_is_a_record(self, tmp_path):
-        seen, _ = run(attach(_pages(1), document=[("empty.pdf", b"")]), tmp_path)
-        assert records(seen) == [("batch/parent.pdf!/empty.pdf", "entry", NOT_PDF)]
+        seen, _ = run(attach(_pages(1), document=[("empty.bin", b"")]), tmp_path)
+        assert records(seen) == [("batch/parent.pdf!/empty.bin", "entry", NOT_PDF)]
+
+    @pytest.mark.parametrize("name", ["empty.pdf", "NOTE.PDF"])
+    def test_one_named_pdf_that_is_not_is_a_pdf_that_failed(self, tmp_path, name):
+        """5-15: a file that claims to be a PDF by its name and is not one is
+        recorded as a PDF that is not one -- an error, as an archive member
+        or a listed file named .pdf is -- not as an attached non-PDF."""
+        for data in (b"", b"just some text, no data\n"):
+            seen, _ = run(attach(_pages(1), document=[(name, data)]), tmp_path)
+            assert records(seen) == [(f"batch/parent.pdf!/{name}", KIND_PDF, NOT_PDF)]
 
     def test_seven_zip_is_recorded_unsupported(self, tmp_path):
         seen, _ = run(attach(_pages(1), document=[("x.7z", b"7z\xbc\xaf\x27\x1c" + b"\0" * 40)]),

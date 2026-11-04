@@ -29,8 +29,9 @@ event                      when, and with what
 ``on_page_done``           ``index``, ``page_number``, ``pages_to_scan``,
                            ``state`` (the image scan's ``image_state``)
 ``on_document_done``       ``index``, ``status`` (``clean``, ``findings``,
-                           ``incomplete``, ``error``, or ``container`` for
-                           an archive's own row), ``complete``, ``findings``
+                           ``incomplete``, ``error``, ``container`` for
+                           an archive's own row, ``attached_not_pdf`` for
+                           an attached non-PDF), ``complete``, ``findings``
 ``on_heartbeat``           ``done_pages``, ``elapsed`` -- at most every
                            :data:`HEARTBEAT_SECONDS` while pages are read
 ``on_finish``              ``documents``, ``complete``, ``incomplete``,

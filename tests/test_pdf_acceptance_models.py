@@ -193,6 +193,25 @@ def test_the_locked_and_broken_are_errors_and_s8_reads_like_s1(full_run):
                 and r["complete"] != "True"]
 
 
+def test_the_counts_by_category(full_run):
+    """5-14 and 5-15: of the 24 rows, the 4 archives' own rows are
+    containers and S6's attached text file is an attached non-PDF -- each
+    counted apart, so the incomplete are exactly the 3 errors, the three
+    files that claimed to be PDFs (S8's not-really PDF, S9's locked and
+    truncated ones). Before: 8 incomplete (4 of them archives' rows) and 4
+    errors (S6's text file one of them)."""
+    review, run_id = full_run["review"], full_run["run_id"]
+    end = [json.loads(line) for line in
+           (review / f"{run_id}_audit.jsonl").read_text(encoding="utf-8").splitlines()][-1]
+    counts = end["counts"]
+    assert (counts["documents"], counts["complete"], counts["incomplete"], counts["errors"],
+            counts["containers"], counts["not_pdf_attachments"]) == (24, 16, 3, 3, 4, 1)
+    documents = _read(review, run_id, "documents")
+    assert sorted(_name(r["identity"]) for r in documents
+                  if r["complete"] == "False" and r["kind"] == "pdf") == [
+        "s8_not_really.pdf", "s9_truncated.pdf", "s9_user_password.pdf"]
+
+
 # ─────────────────────────────────────────────────────────────────── (b) ──
 def test_two_runs_write_byte_identical_ledgers(full_run, tmp_path):
     """The same input twice, every scan on, the real models each time."""

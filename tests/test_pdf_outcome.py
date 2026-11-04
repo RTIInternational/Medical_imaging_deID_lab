@@ -148,6 +148,18 @@ OUTCOME_TABLE = [
     ("a corrupt archive is still a refusal",
      dict(statuses=NONE_RAN, kind="archive", source_status="corrupt_archive"),
      ("corrupt_archive",)),
+    # 5-15: an attached file that is not a PDF is listed, its contents not scanned
+    ("an attached file that is not a PDF", dict(statuses=NONE_RAN, kind="entry",
+                                                source_status="not_pdf"),
+     ("attached_not_pdf",)),
+    ("an attached non-PDF, a scan off", dict(statuses=NONE_RAN, kind="entry",
+                                             source_status="not_pdf", scans_off=["image"]),
+     ("attached_not_pdf",)),
+    ("a file named .pdf that is not one stays a refusal",
+     dict(statuses=NONE_RAN, kind="pdf", source_status="not_pdf"), ("not_pdf",)),
+    ("an entry refused for another reason",
+     dict(statuses=NONE_RAN, kind="entry", source_status="member_too_large"),
+     ("member_too_large",)),
     # 5-12: an exception no scan turned into a recorded error
     ("an unexpected error while scanning", dict(statuses=dict.fromkeys(SCANS, ERROR),
                                                 unexpected="RuntimeError"),
@@ -197,8 +209,9 @@ class TestClean:
         dict(problems=["metadata_unreadable"]),
         dict(statuses=dict.fromkeys(SCANS, ERROR), unexpected="RuntimeError"),
         dict(statuses=NONE_RAN, kind="archive"),
+        dict(statuses=NONE_RAN, kind="entry", source_status="not_pdf"),
     ], ids=["encrypted", "corrupt", "mismatch", "too_large", "page_limit", "scan_off",
-            "pypdf_alone", "unexpected", "container"])
+            "pypdf_alone", "unexpected", "container", "attached_not_pdf"])
     def test_zero_findings_on_an_incomplete_document_is_not_clean(self, kwargs):
         result = outcome(findings=0, **kwargs)
         assert not result.complete

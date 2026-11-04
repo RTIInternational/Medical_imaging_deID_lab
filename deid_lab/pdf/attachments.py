@@ -17,7 +17,12 @@ a ZIP or tar            walked by :func:`~deid_lab.pdf.containers.walk`, its
 an encrypted PDF        ``encrypted_member``, no bytes -- an error row, never
                         clean (a user password is set; none is ever taken)
 7z, RAR                 ``unsupported_format``
-anything else           ``not_pdf``: its name was scanned, its contents are not
+named .pdf, not one     ``not_pdf`` as a PDF (kind ``pdf``): it claimed to be a
+                        PDF, so it is an error row, as a listed file or an
+                        archive member named .pdf is (5-15)
+anything else           ``not_pdf`` as an entry: its name was scanned, its
+                        contents are not -- listed in its own category
+                        (``attached_not_pdf``, 5-15), never clean
 nothing embedded        ``unreadable`` (a file specification naming an
                         outside file)
 ======================  =======================================================
@@ -86,7 +91,7 @@ from typing import Iterator, NamedTuple, Optional, Sequence, Tuple
 import pypdfium2.raw as pdfium_c
 
 from deid_lab.pdf.containers import ArchiveBudget, ArchiveLimits, unsafe_name, walk
-from deid_lab.pdf.discover import HEAD_BYTES, sniff
+from deid_lab.pdf.discover import HEAD_BYTES, PDF, kind_from_name, sniff
 from deid_lab.pdf.document import PdfDocumentHandle, PdfErrorKind, PdfOpenError
 from deid_lab.pdf.records import (
     ARCHIVE_TOTAL_LIMIT,
@@ -419,6 +424,10 @@ def _items(pdf, reader, chain: Tuple[str, ...], positions: Tuple[int, ...], work
         elif kind in ("7z", "rar"):
             yield record(KIND_ARCHIVE, UNSUPPORTED_FORMAT, f"{kind}: deferred, not opened",
                          size=size, complete=False)
+        elif kind_from_name(found.name) == PDF:
+            # It claims to be a PDF and is not one: a PDF that failed, an
+            # error, as a listed file or an archive member named .pdf is (5-15).
+            yield record(KIND_PDF, NOT_PDF, "named .pdf; content is not a PDF", size=size)
         else:
             yield record(KIND_ENTRY, NOT_PDF,
                          "neither a PDF nor an archive: its name is scanned, its contents "

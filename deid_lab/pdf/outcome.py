@@ -40,7 +40,8 @@ for. ``clean`` is ``complete`` and zero findings -- nothing else.
 
 A walked archive's own row is not a document to scan: its outcome is the
 one reason ``container`` (5-14), never complete, never clean, and a run
-counts it apart from complete and incomplete.
+counts it apart from complete and incomplete. So is a file attached to a
+PDF that is not a PDF: the one reason ``attached_not_pdf`` (5-15).
 """
 from __future__ import annotations
 
@@ -52,10 +53,10 @@ from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 from deid_lab.pdf.annotations import XFA_FORM
 from deid_lab.pdf.config import SCANS
 from deid_lab.pdf.document import PdfErrorKind
-from deid_lab.pdf.records import KIND_ARCHIVE, KIND_PDF, OK
+from deid_lab.pdf.records import KIND_ARCHIVE, KIND_ENTRY, KIND_PDF, NOT_PDF, OK
 from deid_lab.pdf.scan import GLINER_FAILED
 
-__all__ = ["CONTAINER", "ERROR", "NON_BLOCKING_KINDS", "NOT_RUN", "Outcome", "PARTIAL", "RAN",
+__all__ = ["ATTACHED_NOT_PDF", "CONTAINER", "ERROR", "NON_BLOCKING_KINDS", "NOT_RUN", "Outcome", "PARTIAL", "RAN",
            "UNEXPECTED", "document_outcome", "is_cut", "scan_status"]
 
 RAN = "ran"
@@ -85,6 +86,14 @@ _TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 #: to scan, so it is counted apart (``containers``), never as incomplete.
 #: Never complete, never clean.
 CONTAINER = "container"
+
+#: The one reason of a file attached to a PDF that is not a PDF (an entry
+#: refused ``not_pdf``, 5-15): attached, not a PDF, its contents not
+#: scanned -- its name is, by the annotation scan, and its parent lists it
+#: under ``attachment_contents`` in ``not_scanned``. Counted apart
+#: (``not_pdf_attachments``), never clean. A file that *claims* to be a PDF
+#: (named .pdf, or nominated by the probe) and is not one stays an error.
+ATTACHED_NOT_PDF = "attached_not_pdf"
 
 
 def _kind(error) -> str:
@@ -160,10 +169,14 @@ def document_outcome(*, statuses: Mapping[str, str], findings: int,
     stopped the document being read: the reason ``unexpected:<type name>``,
     which explains every status (the type name only -- never the message).
     *kind* is the source record's (5-14): a walked archive's own row
-    (``archive``, ``ok``) is :data:`CONTAINER` and nothing else.
+    (``archive``, ``ok``) is :data:`CONTAINER` and nothing else; an attached
+    file that is not a PDF (``entry``, ``not_pdf``) is :data:`ATTACHED_NOT_PDF`
+    and nothing else (5-15).
     """
     if kind == KIND_ARCHIVE and source_status == OK:
         return Outcome(complete=False, incomplete_reasons=(CONTAINER,), clean=False)
+    if kind == KIND_ENTRY and source_status == NOT_PDF:
+        return Outcome(complete=False, incomplete_reasons=(ATTACHED_NOT_PDF,), clean=False)
     scan_errors = scan_errors or {}
     page_errors = page_errors or {}
     off = set(scans_off)

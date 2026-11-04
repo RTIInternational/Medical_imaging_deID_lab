@@ -22,7 +22,10 @@ What a run does with each document
 Every record :func:`~deid_lab.pdf.source.iter_documents` yields -- a PDF,
 an archive's own summary, a refusal -- becomes one documents.csv row. An
 archive's own row reads ``container`` (5-14) and is counted apart
-(``containers``), never as incomplete: its members have rows of their own. A PDF
+(``containers``), never as incomplete: its members have rows of their own.
+So is a file attached to a PDF that is not one (``attached_not_pdf``,
+``not_pdf_attachments``, 5-15); an attachment named .pdf that is not one
+is an error. A PDF
 is opened (a fatal open error is an error row); its facts are read; the
 metadata and annotation scans read the whole document; then **page by
 page**, the first ``max_pages_per_document`` pages, the text layer
@@ -103,8 +106,8 @@ from deid_lab.pdf.ledgers import (LEDGER_COLUMNS, LedgerWriter, not_scanned_cell
 from deid_lab.pdf.memory import MemoryPolicy, peak_commit_bytes
 from deid_lab.pdf.metadata import scan_metadata
 from deid_lab.pdf.ocr_engines import OcrEngineCache
-from deid_lab.pdf.outcome import (CONTAINER, ERROR, NOT_RUN, RAN, UNEXPECTED, document_outcome,
-                                  is_cut, scan_status)
+from deid_lab.pdf.outcome import (ATTACHED_NOT_PDF, CONTAINER, ERROR, NOT_RUN, RAN, UNEXPECTED,
+                                  document_outcome, is_cut, scan_status)
 from deid_lab.pdf.page_images import PAGE_IMAGES_DIR, write_page_image
 from deid_lab.pdf.progress import HEARTBEAT_SECONDS, PdfReviewObserver, resolve_pdf_observer
 from deid_lab.pdf.records import KIND_PDF, OK, SourceItem, SourceRecord
@@ -134,8 +137,9 @@ RUN_LABEL = "PDF review"
 #: The scans the page limit covers (Plan Rev. 10).
 _LIMITED = ("image", "text_layer")
 
-#: A document's verdict, for ``on_document_done`` -- or ERROR, or CONTAINER
-#: for a walked archive's own row (5-14).
+#: A document's verdict, for ``on_document_done`` -- or ERROR, CONTAINER for
+#: a walked archive's own row (5-14), ATTACHED_NOT_PDF for an attached
+#: non-PDF (5-15).
 CLEAN, FINDINGS, INCOMPLETE = "clean", "findings", "incomplete"
 
 
@@ -185,9 +189,12 @@ class PdfReviewPlan:
 class PdfReviewResult:
     """What a run came to, in counts. ``documents`` counts documents.csv
     rows -- PDFs, archives' own rows and refusals: ``complete`` +
-    ``incomplete`` + ``containers`` of them. ``containers`` are walked
-    archives' own rows (5-14), counted apart, so ``incomplete`` means
-    documents that were not fully scanned; ``clean`` is among ``complete``;
+    ``incomplete`` + ``containers`` + ``not_pdf_attachments`` of them.
+    ``containers`` are walked archives' own rows (5-14) and
+    ``not_pdf_attachments`` files attached to a PDF that are not PDFs (5-15,
+    their names scanned, their contents not), each counted apart, so
+    ``incomplete`` means documents that were not fully scanned; ``clean`` is
+    among ``complete``;
     ``errors`` (among ``incomplete``) the rows that were refused, would not
     open, had a scan in error or an unexpected error; ``findings`` the
     finding rows per scan; ``pages_scanned`` the pages in scope of the
@@ -206,6 +213,7 @@ class PdfReviewResult:
     pages_skipped: int
     page_images: int = 0
     containers: int = 0
+    not_pdf_attachments: int = 0
     artifacts: Mapping[str, str] = field(default_factory=dict)
     #: The preflight's memory estimate for this config (check 14), and the
     #: process's peak commit at the end of the run -- measurements, not counts.
@@ -216,7 +224,7 @@ class PdfReviewResult:
         """Every count, flat -- for the audit's ``run_end`` and a tool's output."""
         out = {"documents": self.documents, "complete": self.complete,
                "incomplete": self.incomplete, "clean": self.clean, "errors": self.errors,
-               "containers": self.containers,
+               "containers": self.containers, "not_pdf_attachments": self.not_pdf_attachments,
                "pages_scanned": self.pages_scanned, "pages_skipped": self.pages_skipped,
                "page_images": self.page_images}
         out.update({f"findings_{which}": int(n) for which, n in self.findings.items()})
@@ -389,9 +397,10 @@ class PdfReviewRunner:
                                 incomplete=result.incomplete, errors=result.errors,
                                 elapsed=elapsed)
         logger.info("PDF review: %d document(s), %d complete, %d clean, %d incomplete, "
-                    "%d error(s), %d archive row(s), %d page(s) in %.1f s", result.documents,
-                    result.complete, result.clean, result.incomplete, result.errors,
-                    result.containers, result.pages_scanned, elapsed)
+                    "%d error(s), %d archive row(s), %d attached non-PDF(s), %d page(s) in "
+                    "%.1f s", result.documents, result.complete, result.clean,
+                    result.incomplete, result.errors, result.containers,
+                    result.not_pdf_attachments, result.pages_scanned, elapsed)
         return result
 
 
@@ -509,7 +518,7 @@ class _Pass:
     def counts(self) -> Dict[str, int]:
         out = {key: int(self.totals[key]) for key in (
             "documents", "complete", "incomplete", "clean", "errors", "containers",
-            "pages_scanned", "pages_skipped", "page_images")}
+            "not_pdf_attachments", "pages_scanned", "pages_skipped", "page_images")}
         out.update({f"findings_{which}": int(self.findings[which]) for which in SCANS})
         return out
 
@@ -526,7 +535,8 @@ class _Pass:
             incomplete=t["incomplete"], clean=t["clean"], errors=t["errors"],
             findings=dict(self.findings), pages_scanned=t["pages_scanned"],
             pages_skipped=t["pages_skipped"], page_images=t["page_images"],
-            containers=t["containers"], artifacts=artifacts)
+            containers=t["containers"], not_pdf_attachments=t["not_pdf_attachments"],
+            artifacts=artifacts)
 
     # ── one record ──
     def item(self, item: SourceItem, parent: Optional[_Parent] = None) -> None:
@@ -575,12 +585,16 @@ class _Pass:
 
     def _count_row(self, *, complete: bool, clean: bool, error: bool, reasons) -> str:
         """Count one documents.csv row and return its verdict for the
-        observer. A row whose one reason is ``container`` (5-14) is counted
-        apart: not complete, not incomplete, not clean, not an error."""
+        observer. A row whose one reason is ``container`` (5-14) or
+        ``attached_not_pdf`` (5-15) is counted apart: not complete, not
+        incomplete, not clean, not an error."""
         self.totals["documents"] += 1
         if tuple(reasons) == (CONTAINER,):
             self.totals["containers"] += 1
             return CONTAINER
+        if tuple(reasons) == (ATTACHED_NOT_PDF,):
+            self.totals["not_pdf_attachments"] += 1
+            return ATTACHED_NOT_PDF
         self.totals["complete"] += complete
         self.totals["incomplete"] += not complete
         self.totals["clean"] += clean
