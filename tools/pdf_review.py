@@ -9,9 +9,13 @@ models load once it starts -- writing the six ledgers, the audit and (with
 ``--write-page-images``) the page images into ``--review-dir``, which is
 refused inside a git checkout. It prints the preflight report and the run's
 counts and the names of the files it wrote under the run ID -- never a path,
-a file name of the input or anything read from a document. A preflight error
-stops the run only with ``--strict``; it is printed either way. Exit status 1
-on a preflight error, else 0.
+a file name of the input or anything read from a document. Three preflight
+errors stop the run whether or not ``--strict`` is given -- no PII detector,
+a pattern file that fails to load, a review folder inside a git checkout
+(:data:`deid_lab.pdf.config.STOPS_EVERY_RUN`: with any of them "clean"
+means nothing); any other error stops it only with ``--strict``. Errors are
+printed either way, and a stopped run says which check stopped it. Exit
+status 1 on a preflight error, else 0.
 
 Without ``--run``:
 
@@ -137,8 +141,12 @@ def review(cfg: PdfReviewConfig, *, s3_client=None, observer=None) -> dict:
     runner = PdfReviewRunner(cfg, observer=observer, s3_client=s3_client)
     out: dict = {"report": cfg.validate(), "fingerprint": cfg.fingerprint(),
                  "environment": _environment()}
-    if out["report"].errors and (cfg.strict or not _input_is_listable(cfg)
-                                 or _NO_WORK_FOLDER & {f.check for f in out["report"].errors}):
+    errors = {f.check for f in out["report"].errors}
+    stop = set(cfg.run_stoppers(out["report"])) | (_NO_WORK_FOLDER & errors)
+    if not _input_is_listable(cfg):
+        stop |= errors
+    if stop:
+        out["stopped_by"] = sorted(stop)
         return out
     found = runner.discover()
     chosen = runner.select(found)
@@ -150,7 +158,8 @@ def review(cfg: PdfReviewConfig, *, s3_client=None, observer=None) -> dict:
         limit = cfg.max_pages_per_document
         valid = isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1
         out["census"] = census.counts(limit if valid else None)
-    if out["report"].errors and cfg.strict:
+    if cfg.run_stoppers(out["report"]):
+        out["stopped_by"] = list(cfg.run_stoppers(out["report"]))
         return out
     try:
         result = runner.run(chosen, census=census)
@@ -298,6 +307,9 @@ def format_counts(counts: dict) -> str:
         lines.append(f"  {key:<28}{value if value is not None else '-'}")
     if "audit_run_start" in counts:
         lines.append(f"audit run_start keys: {', '.join(counts['audit_run_start'])}")
+    if "stopped_by" in counts:
+        lines.append("run not started: stopped by preflight check(s) "
+                     f"{', '.join(counts['stopped_by'])}")
     if "refused" in counts:
         lines.append(f"resume refused: {counts['refused']}")
     if "memory" in counts:

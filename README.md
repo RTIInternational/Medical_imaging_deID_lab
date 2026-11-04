@@ -547,6 +547,14 @@ there is PHI. Every file a run writes is named with its run ID:
 `<run_id>_audit.jsonl` and, with `--write-page-images`, `<run_id>_page_images/`.
 The command prints counts and those file names only.
 
+The preflight report is printed before every run. Three errors stop
+`--run` whether or not `--strict` is given, because with any of them a
+document reported clean means nothing: no PII detector at all
+(`no-pii-detector`), a pattern file that fails to load
+(`pattern-file-unusable`) and a review folder inside a git checkout
+(`review-dir-in-repository`). Any other error stops it only with
+`--strict`. A stopped run says which check stopped it.
+
 A run that stopped is finished with `--resume <run_id>` and the same
 settings and input: the documents whose `documents.csv` row is whole are
 kept, everything else is thrown away and read again, and the ledgers end up

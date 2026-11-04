@@ -20,7 +20,9 @@ What it adds
 
 :meth:`~PdfReviewConfig.validate`
     Fourteen numbered checks on the configuration alone (:data:`_CHECKS`)
-    and, given the census (5-2), five on what the census counted.
+    and, given the census (5-2), five on what the census counted. Three of
+    them stop a run whether or not ``strict`` is set (:data:`STOPS_EVERY_RUN`,
+    :meth:`~PdfReviewConfig.run_stoppers`); any other error only under it.
 
 Reports carry no path, file name or identity: the report's source is the
 string ``"pdf-review"``, and a message names a setting, never its value when
@@ -95,6 +97,17 @@ S3_SCHEME = "s3://"
 #: (which names no constant for it).
 _GLINER_MODEL = inspect.signature(PIIDetector.__init__).parameters["model_name"].default
 
+#: The preflight errors that stop a run **whether or not** ``strict`` is set
+#: (operator decision 2026-11-02): with any of them "clean" means nothing.
+#: Check 1, the review folder inside a git checkout; check 5, a pattern
+#: file that fails to load; check 6, no PII detector at all. Every other
+#: error stops a run only under ``strict`` (:meth:`PdfReviewConfig.run_stoppers`).
+STOPS_EVERY_RUN = frozenset({
+    "review-dir-in-repository",             # 1
+    "pattern-file-unusable",                # 5
+    "no-pii-detector",                      # 6
+})
+
 
 @dataclass
 class PdfReviewConfig:
@@ -160,7 +173,8 @@ class PdfReviewConfig:
 
     # ── other ────────────────────────────────────────────────────────────
     write_page_images: bool = False
-    #: Refuse to start on a preflight error (the run, 5-6).
+    #: Refuse to start on any preflight error (the run, 5-6). Three errors
+    #: refuse it either way (:data:`STOPS_EVERY_RUN`).
     strict: bool = False
 
     def __post_init__(self):
@@ -250,6 +264,13 @@ class PdfReviewConfig:
         if census is not None:
             findings.extend(_census_checks(self, census))
         return Report(source=REPORT_SOURCE, findings=tuple(findings))
+
+    def run_stoppers(self, report: Report) -> Tuple[str, ...]:
+        """The checks in *report* (:meth:`validate`'s) that stop a run of this
+        configuration, sorted: every error under ``strict``, otherwise the
+        errors in :data:`STOPS_EVERY_RUN`. Empty: the run may start."""
+        errors = {finding.check for finding in report.errors}
+        return tuple(sorted(errors if self.strict else errors & STOPS_EVERY_RUN))
 
 
 #: Fields hashed by name. Everything else is in :data:`_NOT_FINGERPRINTED`

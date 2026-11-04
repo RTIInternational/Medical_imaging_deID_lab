@@ -373,6 +373,7 @@ class TestTheRun:
             code, out, _err = _run(tool, capsys, source, "--review-dir", inside, "--run",
                                    *self.ARGS)
             assert code == 1 and "review-dir-in-repository" in out and "run:" not in out
+            assert "stopped by preflight check(s) review-dir-in-repository" in out
             assert not inside.exists()
         finally:
             if inside.exists():
@@ -396,7 +397,56 @@ class TestTheRun:
         code, out, _err = _run(tool, capsys, source, "--review-dir", review, "--run",
                                "--strict", "--max-pages-per-document", "0", *self.ARGS)
         assert code == 1 and "invalid-page-limit" in out and "run:" not in out
+        assert "run not started: stopped by preflight check(s) invalid-page-limit" in out
         assert not list(review.glob("*_documents.csv"))
+
+    def test_strict_refuses_on_a_census_error(self, tool, batch, capsys):
+        source, review, _ = batch
+        code, out, _err = _run(tool, capsys, source, "--review-dir", review, "--run",
+                               "--strict", "--path-filter", "matches_nothing", *self.ARGS)
+        assert code == 1 and "run:" not in out
+        assert "run not started: stopped by preflight check(s) empty-selection" in out
+        assert not list(review.glob("*_documents.csv"))
+
+    def test_without_strict_another_error_does_not_stop_the_run(self, tool, batch, capsys):
+        source, review, _ = batch
+        code, out, _err = _run(tool, capsys, source, "--review-dir", review, "--run",
+                               "--max-pages-per-document", "0", *self.ARGS)
+        assert "invalid-page-limit" in out and "run:" in out and code == 1
+        assert "run not started" not in out
+
+    @pytest.mark.parametrize("problem, check", [
+        ("no detector", "no-pii-detector"),
+        ("a pattern file that is not JSON", "pattern-file-unusable"),
+        ("a pattern that does not compile", "pattern-file-unusable"),
+    ])
+    def test_errors_that_make_clean_meaningless_stop_it_strict_or_not(
+            self, tool, batch, capsys, problem, check):
+        """Decided 2026-11-02: no PII detector, a pattern file that fails to
+        load, an output folder in a git checkout -- each stops ``--run``
+        without ``--strict``, and the tool says which check stopped it."""
+        source, review, _ = batch
+        patterns = review.parent / "patterns.json"
+        patterns.write_text({"a pattern file that is not JSON": "{not json",
+                             "a pattern that does not compile": '{"MRN": "MRN-(\\\\d"}',
+                             }.get(problem, '{"MRN": "MRN-\\\\d+"}'), encoding="utf-8")
+        argv = [source, "--review-dir", review, "--run", "--dpi", "72", "--no-image-scan",
+                "--no-gliner"]
+        if problem == "no detector":
+            argv.append("--no-builtin-patterns")
+        else:
+            argv += ["--custom-pii-patterns", patterns]
+        code, out, _err = _run(tool, capsys, *argv)
+        assert code == 1 and f"[error] {check}" in out
+        assert f"run not started: stopped by preflight check(s) {check}" in out
+        assert "run:" not in out and not review.exists()
+
+    def test_the_checks_that_always_stop_a_run(self):
+        """One reviewable list (checks 1, 5 and 6)."""
+        from deid_lab.pdf.config import STOPS_EVERY_RUN
+
+        assert STOPS_EVERY_RUN == {"review-dir-in-repository", "pattern-file-unusable",
+                                   "no-pii-detector"}
 
     def test_the_flag_is_not_a_setting(self, tool, tmp_path):
         from deid_lab.pdf.config import PdfReviewConfig
