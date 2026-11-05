@@ -461,6 +461,31 @@ class TestScansAndTheLimit:
         assert call["detector"] is PATTERNS
         assert isinstance(call["policy"], memory.MemoryPolicy)
 
+    def test_the_text_scans_take_their_own_batch(self, batch, monkeypatch):
+        """5-11: GLiNER reads the text-layer, metadata and annotation scans'
+        texts ``text_batch_size`` at a time (4 by default: their peak is
+        GLiNER's loading, not 2.3 GB above it at 16); the image scan keeps
+        ``batch_size``."""
+        seen = {}
+        for name in ("scan_text_layer", "scan_metadata", "scan_annotations"):
+            real = getattr(runner_module, name)
+
+            def spy(*args, _real=real, _name=name, **kwargs):
+                seen.setdefault(_name, set()).add(kwargs.get("batch_size"))
+                return _real(*args, **kwargs)
+
+            monkeypatch.setattr(runner_module, name, spy)
+        source, review, _ = batch
+        scanner = FakeScanner()
+        run(config(source, review, path_filter=("s1_",)), scanner=scanner)
+        assert seen == dict.fromkeys(seen, {4}) and len(seen) == 3
+        assert scanner.calls[0]["batch_size"] == 16
+        seen.clear()
+        run(config(source, review / "two", path_filter=("s1_",), text_batch_size=2,
+                   batch_size=8), scanner=scanner)
+        assert seen == dict.fromkeys(seen, {2}) and len(seen) == 3
+        assert scanner.calls[-1]["batch_size"] == 8
+
     def test_an_image_finding_reaches_every_ledger(self, batch):
         source, review, _ = batch
         scanner = FakeScanner(findings={(1, 1): 2})
@@ -752,7 +777,7 @@ class TestTheAuditAndTheResult:
         source, review, _ = batch
         _runner, result = run(config(source, review, path_filter=("s1_",)))
         assert result.memory_estimate_bytes == memory.MemoryPolicy().estimate_peak_bytes(
-            gliner=True)
+            gliner=True) + memory.text_scan_bytes(4)
         assert result.peak_commit_bytes is not None and result.peak_commit_bytes > 10 ** 7
         end = audit(review, result)[-1]
         assert (end["memory_estimate_bytes"], end["peak_commit_bytes"]) == (

@@ -535,6 +535,34 @@ class TestPreflight:
         assert (POLICY.estimate_peak_bytes() - smaller.estimate_peak_bytes()
                 == (CANVAS ** 2 - 2208 ** 2) * RATE)
 
+    def test_the_text_scans_term(self):
+        """5-11: GLiNER's working memory in the text-layer, metadata and
+        annotation scans, by their batch: 0.3 GB a text plus 0.3 GB. At 4
+        that is 1.5 GB (measured +1.32), at 16 5.1 GB (measured +4.49)."""
+        assert memory.text_scan_bytes(4) == 1_500_000_000
+        assert memory.text_scan_bytes(16) == 5_100_000_000
+        assert memory.text_scan_bytes(4) >= 1_320_000_000 * 1.1
+        assert memory.text_scan_bytes(16) >= 4_490_000_000 * 1.1
+        with pytest.raises(ValueError):
+            memory.text_scan_bytes(0)
+
+    @pytest.mark.parametrize("image, gliner, text, expected", [
+        (True, True, True, "image+text"), (True, True, False, "image"),
+        (True, False, True, "image_no_gliner"), (False, True, True, "load+text"),
+        (False, True, False, "load"), (False, False, True, "import")])
+    def test_a_runs_estimate(self, image, gliner, text, expected):
+        """The image scan's peak (or the imports and GLiNER loaded), plus the
+        text scans' term when GLiNER reads them."""
+        term = memory.text_scan_bytes(4)
+        want = {"image+text": POLICY.estimate_peak_bytes() + term,
+                "image": POLICY.estimate_peak_bytes(),
+                "image_no_gliner": POLICY.estimate_peak_bytes(gliner=False),
+                "load+text": memory.IMPORT_BYTES + memory.GLINER_BYTES + term,
+                "load": memory.IMPORT_BYTES + memory.GLINER_BYTES,
+                "import": memory.IMPORT_BYTES}[expected]
+        assert memory.run_estimate_bytes(image_scan=image, gliner=gliner, text_scans=text,
+                                         text_batch_size=4) == want
+
     def test_available_memory_is_a_number_of_bytes(self):
         free = available_memory()
         assert free is None or (isinstance(free, int) and free > 0)

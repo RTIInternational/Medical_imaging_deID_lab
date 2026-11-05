@@ -96,7 +96,8 @@ _AUDITED_FIELDS = (
     "probe_magic", "io_workers", "require_all_filters", "start_index", "max_files",
     "file_indices", "aws_region", "census_s3", "resume", "image_scan", "text_layer_scan",
     "metadata_scan", "annotation_scan", "dpi", "detect_all_text", "lean", "use_gliner",
-    "use_builtin_patterns", "torch_threads", "batch_size", "max_pages_per_document",
+    "use_builtin_patterns", "torch_threads", "batch_size", "text_batch_size",
+    "max_pages_per_document",
     "max_file_bytes", "write_page_images", "strict",
 )
 #: Settings that are, or may contain, a path or a name: only whether set.
@@ -213,13 +214,6 @@ def _config(cfg: PdfReviewConfig) -> Dict[str, Any]:
     return out
 
 
-def memory_estimate(cfg: PdfReviewConfig) -> int:
-    """The preflight's estimate (check 14), for this config."""
-    if cfg.image_scan:
-        return memory.MemoryPolicy().estimate_peak_bytes(gliner=bool(cfg.use_gliner))
-    return memory.IMPORT_BYTES + (memory.GLINER_BYTES if cfg.use_gliner else 0)
-
-
 def run_start_record(cfg: PdfReviewConfig, *, unit_keys: Iterable[str],
                      census=None) -> Dict[str, Any]:
     """The ``run_start`` record for a run of *cfg* over the units *unit_keys*
@@ -239,7 +233,7 @@ def run_start_record(cfg: PdfReviewConfig, *, unit_keys: Iterable[str],
         "versions": env["versions"],
         "threads": {"torch_threads_configured": cfg.torch_threads, **env["threads"]},
         "memory_policy": dataclasses.asdict(memory.MemoryPolicy()),
-        "memory_estimate_bytes": memory_estimate(cfg),
+        "memory_estimate_bytes": cfg.memory_estimate_bytes(),
         "memory_available_bytes": env["memory_available_bytes"],
         "page_limit": limit,
         "dpi": cfg.dpi,

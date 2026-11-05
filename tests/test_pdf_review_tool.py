@@ -515,7 +515,8 @@ class TestTheArguments:
             "--no-image-scan", "--no-text-layer-scan", "--no-metadata-scan",
             "--no-annotation-scan", "--dpi", "300", "--detect-all-text", "--no-lean",
             "--no-gliner", "--no-builtin-patterns", "--custom-pii-patterns", "p.json",
-            "--torch-threads", "2", "--batch-size", "4", "--max-pages-per-document", "5",
+            "--torch-threads", "2", "--batch-size", "4", "--text-batch-size", "3",
+            "--max-pages-per-document", "5",
             "--max-file-bytes", "1000", "--write-page-images", "--strict"])
         assert cfg.input_path == "s3://bucket/prefix/"
         assert cfg.review_dir == str(tmp_path)
@@ -527,9 +528,9 @@ class TestTheArguments:
         assert (cfg.dpi, cfg.detect_all_text, cfg.lean, cfg.use_gliner,
                 cfg.use_builtin_patterns, cfg.custom_pii_patterns) == (
             300, True, False, False, False, "p.json")
-        assert (cfg.torch_threads, cfg.batch_size, cfg.max_pages_per_document,
-                cfg.max_file_bytes, cfg.write_page_images, cfg.strict) == (
-            2, 4, 5, 1000, True, True)
+        assert (cfg.torch_threads, cfg.batch_size, cfg.text_batch_size,
+                cfg.max_pages_per_document, cfg.max_file_bytes, cfg.write_page_images,
+                cfg.strict) == (2, 4, 3, 5, 1000, True, True)
 
     def test_the_defaults_are_the_configs(self, tool, tmp_path):
         from deid_lab.pdf.config import PdfReviewConfig

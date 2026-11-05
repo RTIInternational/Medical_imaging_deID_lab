@@ -88,7 +88,7 @@ class TestRunStart:
         record = run_start_record(_cfg(tmp_path), unit_keys=[])
         assert record["memory_policy"] == dataclasses.asdict(memory.MemoryPolicy())
         assert record["memory_estimate_bytes"] == \
-            memory.MemoryPolicy().estimate_peak_bytes(gliner=True)
+            memory.MemoryPolicy().estimate_peak_bytes(gliner=True) + memory.text_scan_bytes(4)
         assert record["memory_available_bytes"] == 12_345_678_901
         off = run_start_record(_cfg(tmp_path, image_scan=False, use_gliner=False),
                                unit_keys=[])

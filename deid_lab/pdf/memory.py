@@ -99,7 +99,8 @@ import numpy as np
 from .ocr_engines import OcrEngineCache
 from .render import DET_LIMIT_MARGIN
 
-__all__ = ["DetectionPlan", "MemoryPolicy", "available_memory", "on_canvas"]
+__all__ = ["DetectionPlan", "MemoryPolicy", "available_memory", "on_canvas",
+           "run_estimate_bytes", "text_scan_bytes"]
 
 #: ``DetectionPlan.mode``
 WHOLE = "whole"
@@ -117,9 +118,24 @@ ENGINE_BYTES = 250_000_000
 THUMBNAIL_BYTES = 1024 * 1024 * DETECTION_BYTES_PER_PIXEL
 #: ... recognition in calls of six crops ...
 RECOGNITION_BYTES = 700_000_000
-#: ... and GLiNER, loaded and reading batches of 16 (measured for 4b-M: +3.29
-#: GB over torch and the package; loading alone peaks at +4.26 GB, briefly).
+#: ... and GLiNER, loaded and reading the image scan's batches of 16 (measured
+#: for 4b-M: +3.29 GB over torch and the package; loading alone peaks at
+#: +4.26 GB, briefly).
 GLINER_BYTES = 3_300_000_000
+
+#: GLiNER's working memory while the text-layer, metadata and annotation
+#: scans run (5-11), on top of the model loaded: ``(batch + 1)`` times this,
+#: for their GLiNER batch (``text_batch_size``; :func:`text_scan_bytes`).
+#: Their texts are long -- whole text-layer lines, metadata values -- so a
+#: batch of them takes far more than the image scan's short OCR lines do.
+#: Measured on the public corpus, image scan off, second runs: the highest
+#: commit charge sampled every 10 ms, less the commit once the models had
+#: loaded (2.89 GB), was +1.32 GB at a batch of 4 and +4.49 GB at 16
+#: (process peaks 5.20 and 7.52 GB; at 4 the peak is GLiNER loading).
+#: Linear between those two is 0.264 GB a text plus 0.263 GB; with a 15%
+#: margin, 0.30 GB each. At 16 it is what the full run showed: its 13.4 GB
+#: peak was the image scan's own 8.9 GB (4b) plus 4.5 GB.
+GLINER_TEXT_BYTES_PER_TEXT = 300_000_000
 
 #: A box this close to an inner tile edge, in pixels, was cut by it.
 EDGE_PX = 3
@@ -445,6 +461,29 @@ def _merge_items(plan: DetectionPlan, per_window, overview) -> List[Tuple[Box, O
     items = [(b, q) for b, q in items if not any(_inside(b, o) for o, _q in wide)]
     items.extend(wide)
     return sorted(items, key=lambda item: (item[0][1], item[0][0], item[0][3], item[0][2]))
+
+
+def text_scan_bytes(batch_size: int) -> int:
+    """The preflight's term for the text scans' GLiNER at *batch_size* texts
+    a call: ``(batch_size + 1) x`` :data:`GLINER_TEXT_BYTES_PER_TEXT`."""
+    return (_positive("batch_size", batch_size) + 1) * GLINER_TEXT_BYTES_PER_TEXT
+
+
+def run_estimate_bytes(*, image_scan: bool, gliner: bool, text_scans: bool,
+                       text_batch_size: int) -> int:
+    """Commit charge a PDF review run may reach -- the preflight's estimate
+    (check 14) and the audit's. With the image scan, its peak
+    (:meth:`MemoryPolicy.estimate_peak_bytes`, GLiNER included when on);
+    without, the imports and GLiNER loaded. Plus the text scans' GLiNER
+    (:func:`text_scan_bytes`) when GLiNER is on and any text scan --
+    text layer, metadata, annotations -- is."""
+    if image_scan:
+        total = MemoryPolicy().estimate_peak_bytes(gliner=gliner)
+    else:
+        total = IMPORT_BYTES + (GLINER_BYTES if gliner else 0)
+    if gliner and text_scans:
+        total += text_scan_bytes(text_batch_size)
+    return total
 
 
 def available_memory() -> Optional[int]:

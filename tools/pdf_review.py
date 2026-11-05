@@ -358,7 +358,10 @@ def _parser() -> argparse.ArgumentParser:
                    action="store_false")
     p.add_argument("--custom-pii-patterns", default=None, help="a JSON file of {name: regex}")
     p.add_argument("--torch-threads", type=int, default=6)
-    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--batch-size", type=int, default=16,
+                   help="GLiNER's batch for the image scan's OCR lines")
+    p.add_argument("--text-batch-size", type=int, default=4,
+                   help="GLiNER's batch for the text-layer, metadata and annotation scans")
     p.add_argument("--max-pages-per-document", type=int, default=None)
     p.add_argument("--max-file-bytes", type=int, default=None)
     p.add_argument("--write-page-images", action="store_true")

@@ -113,9 +113,8 @@ from deid_lab.pdf.progress import HEARTBEAT_SECONDS, PdfReviewObserver, resolve_
 from deid_lab.pdf.records import KIND_PDF, OK, SourceItem, SourceRecord
 from deid_lab.pdf.resume import (ResumeRefused, ResumeState, done_subtree,
                                  fingerprint_digests, load_resume)
-from deid_lab.pdf.review_audit import (ReviewAudit, document_record, memory_estimate,
-                                       page_record, run_end_record, run_resumed_record,
-                                       run_start_record)
+from deid_lab.pdf.review_audit import (ReviewAudit, document_record, page_record,
+                                       run_end_record, run_resumed_record, run_start_record)
 from deid_lab.pdf.scan import GLINER_FAILED, ScanError, ScanResult
 from deid_lab.pdf.source import iter_documents
 from deid_lab.pdf.text_layer import scan_text_layer
@@ -383,7 +382,7 @@ class PdfReviewRunner:
                     raise
                 raise cause from None
             result = dataclasses.replace(state.result(),
-                                         memory_estimate_bytes=memory_estimate(cfg),
+                                         memory_estimate_bytes=cfg.memory_estimate_bytes(),
                                          peak_commit_bytes=peak_commit_bytes())
             end = run_end_record("completed", counts=result.counts(),
                                  elapsed_seconds=time.perf_counter() - started)
@@ -747,12 +746,12 @@ class _Pass:
         annotations_by_page: Counter = Counter()
 
         if on["metadata"]:
-            got = scan_metadata(handle, self.detector, batch_size=cfg.batch_size)
+            got = scan_metadata(handle, self.detector, batch_size=cfg.text_batch_size)
             writer.scan_rows("metadata", index, identity, got.rows)
             errors["metadata"].extend(got.errors)
             findings["metadata"] += _labelled(got.rows)
         if on["annotations"]:
-            got = scan_annotations(handle, self.detector, batch_size=cfg.batch_size)
+            got = scan_annotations(handle, self.detector, batch_size=cfg.text_batch_size)
             writer.scan_rows("annotations", index, identity, got.rows)
             errors["annotations"].extend(got.errors)
             findings["annotations"] += _labelled(got.rows)
@@ -778,7 +777,7 @@ class _Pass:
             if on["text_layer"]:
                 t0 = time.perf_counter()
                 got = scan_text_layer(handle, self.detector, pages=[number],
-                                      batch_size=cfg.batch_size)
+                                      batch_size=cfg.text_batch_size)
                 timings["text_seconds"] = round(time.perf_counter() - t0, 3)
                 text_rows, text_errors = got.rows, got.errors
                 counts = got.read_counts

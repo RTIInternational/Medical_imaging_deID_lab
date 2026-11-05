@@ -162,7 +162,13 @@ class PdfReviewConfig:
     use_builtin_patterns: bool = True
     custom_pii_patterns: Optional[str] = None
     torch_threads: int = 6
+    #: GLiNER's batch for the image scan's OCR lines.
     batch_size: int = 16
+    #: GLiNER's batch for the text-layer, metadata and annotation scans,
+    #: whose texts are long (5-11): at 4 their working memory is +1.3 GB
+    #: over the model loaded, at 16 +4.5 GB, for the same findings and no
+    #: more time on the public corpus.
+    text_batch_size: int = 4
 
     # ── limits ───────────────────────────────────────────────────────────
     #: Scan only the first N pages of each document (image and text-layer
@@ -239,6 +245,7 @@ class PdfReviewConfig:
         In: the input and how it is listed, the selection, the four scans,
         DPI, ``detect_all_text``, ``lean``, the detectors, the pattern
         file's content (not its path), ``torch_threads``, ``batch_size``,
+        ``text_batch_size`` (GLiNER's scores move in the sixth decimal),
         the page and size limits, ``write_page_images``, the memory policy's
         defaults, the GLiNER model and the library versions.
 
@@ -265,6 +272,15 @@ class PdfReviewConfig:
             findings.extend(_census_checks(self, census))
         return Report(source=REPORT_SOURCE, findings=tuple(findings))
 
+    def memory_estimate_bytes(self) -> int:
+        """The commit charge this run may reach (:func:`deid_lab.pdf.memory.
+        run_estimate_bytes`): what check 14 warns on and the audit records."""
+        scans = self.scans()
+        return memory.run_estimate_bytes(
+            image_scan=scans["image"], gliner=bool(self.use_gliner),
+            text_scans=any(scans[s] for s in ("text_layer", "metadata", "annotations")),
+            text_batch_size=self.text_batch_size)
+
     def run_stoppers(self, report: Report) -> Tuple[str, ...]:
         """The checks in *report* (:meth:`validate`'s) that stop a run of this
         configuration, sorted: every error under ``strict``, otherwise the
@@ -280,8 +296,8 @@ _FINGERPRINT_FIELDS: Tuple[str, ...] = (
     "input_path", "exclude_dir", "probe_magic",
     "image_scan", "text_layer_scan", "metadata_scan", "annotation_scan",
     "dpi", "detect_all_text", "lean", "use_gliner", "use_builtin_patterns",
-    "torch_threads", "batch_size", "max_pages_per_document", "max_file_bytes",
-    "write_page_images",
+    "torch_threads", "batch_size", "text_batch_size", "max_pages_per_document",
+    "max_file_bytes", "write_page_images",
 )
 
 #: Fields that change how fast, with what access or where -- never what is found.
@@ -574,7 +590,7 @@ def _scans_are_on(cfg: PdfReviewConfig):
 def _numbers_are_valid(cfg: PdfReviewConfig):
     """12. The size limit and the GLiNER settings are positive whole numbers."""
     bad = [f"{name}={getattr(cfg, name)!r}"
-           for name in ("max_file_bytes", "torch_threads", "batch_size")
+           for name in ("max_file_bytes", "torch_threads", "batch_size", "text_batch_size")
            if not _whole(getattr(cfg, name)) or getattr(cfg, name) < 1]
     if not bad:
         return []
@@ -582,7 +598,7 @@ def _numbers_are_valid(cfg: PdfReviewConfig):
         "invalid-setting", ERROR,
         f"{', '.join(bad)}: each must be a whole number of 1 or more",
         remedy="max_file_bytes defaults to 1 GiB, torch_threads to 6, "
-               "batch_size to 16.",
+               "batch_size to 16, text_batch_size to 4.",
     )]
 
 
@@ -606,11 +622,11 @@ def _resume_run_exists(cfg: PdfReviewConfig):
 
 
 def _memory_is_enough(cfg: PdfReviewConfig):
-    """14. The image scan's peak against the memory free now (4b-M)."""
-    if cfg.image_scan:
-        needed = memory.MemoryPolicy().estimate_peak_bytes(gliner=bool(cfg.use_gliner))
-    else:
-        needed = memory.IMPORT_BYTES + (memory.GLINER_BYTES if cfg.use_gliner else 0)
+    """14. The run's estimated peak against the memory free now (4b-M; the
+    text scans' GLiNER term, 5-11)."""
+    if not _whole(cfg.text_batch_size) or cfg.text_batch_size < 1:
+        return []                               # check 12 reports it
+    needed = cfg.memory_estimate_bytes()
     free = memory.available_memory()
     if free is None:
         return [Finding(

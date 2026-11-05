@@ -65,7 +65,8 @@ class TestTheSchema:
                                "annotations": True}
         assert (cfg.dpi, cfg.detect_all_text, cfg.lean, cfg.use_gliner,
                 cfg.use_builtin_patterns, cfg.custom_pii_patterns, cfg.torch_threads,
-                cfg.batch_size) == (200, False, True, True, True, None, 6, 16)
+                cfg.batch_size, cfg.text_batch_size) == (200, False, True, True, True, None, 6,
+                                         16, 4)
         assert cfg.max_pages_per_document is None
         assert cfg.max_file_bytes == MAX_FILE_BYTES == GiB
         assert (cfg.write_page_images, cfg.strict) == (False, False)
@@ -134,6 +135,7 @@ CHANGED = {
     "use_builtin_patterns": False,
     "torch_threads": 2,
     "batch_size": 4,
+    "text_batch_size": 2,
     "max_pages_per_document": 3,
     "max_file_bytes": 10 ** 6,
     "write_page_images": True,
@@ -358,7 +360,8 @@ class TestTheChecks:
         assert "no document can be complete" in message and scan in message
 
     # 12
-    @pytest.mark.parametrize("name", ["max_file_bytes", "torch_threads", "batch_size"])
+    @pytest.mark.parametrize("name", ["max_file_bytes", "torch_threads", "batch_size",
+                                      "text_batch_size"])
     @pytest.mark.parametrize("value", [0, -1, 1.5, True, "6", None])
     def test_a_bad_number_is_an_error(self, folders, name, value):
         report = make(folders, **{name: value}).validate()
@@ -390,7 +393,9 @@ class TestTheChecks:
 
     # 14
     def test_too_little_memory_is_a_warning(self, folders, monkeypatch):
-        need = memory.MemoryPolicy().estimate_peak_bytes(gliner=True)
+        need = memory.MemoryPolicy().estimate_peak_bytes(gliner=True) + \
+            memory.text_scan_bytes(4)
+        assert make(folders).memory_estimate_bytes() == need
         monkeypatch.setattr(memory, "available_memory", lambda: need - 1)
         report = make(folders).validate()
         assert checks(report) == ["memory-may-run-out"]
@@ -398,14 +403,23 @@ class TestTheChecks:
         monkeypatch.setattr(memory, "available_memory", lambda: need)
         assert make(folders).validate().ok
 
-    def test_the_estimate_follows_gliner_and_the_image_scan(self, folders, monkeypatch):
+    def test_the_estimate_follows_gliner_the_scans_and_the_batch(self, folders, monkeypatch):
+        """5-11: the text scans' GLiNER term comes with GLiNER and any text
+        scan, and grows with text_batch_size."""
         without = memory.MemoryPolicy().estimate_peak_bytes(gliner=False)
         monkeypatch.setattr(memory, "available_memory", lambda: without)
         assert make(folders, use_gliner=False).validate().ok
         assert checks(make(folders).validate()) == ["memory-may-run-out"]
-        text_only = memory.IMPORT_BYTES + memory.GLINER_BYTES
+        load = memory.IMPORT_BYTES + memory.GLINER_BYTES
+        text_only = load + memory.text_scan_bytes(4)
         monkeypatch.setattr(memory, "available_memory", lambda: text_only)
         assert checks(make(folders, image_scan=False).validate()) == ["scan-off"]
+        assert checks(make(folders, image_scan=False, text_batch_size=8).validate()) == [
+            "scan-off", "memory-may-run-out"]
+        no_text = make(folders, image_scan=False, text_layer_scan=False, metadata_scan=False)
+        assert no_text.memory_estimate_bytes() == text_only, "annotations are a text scan"
+        none = make(folders, text_layer_scan=False, metadata_scan=False, annotation_scan=False)
+        assert none.memory_estimate_bytes() == memory.MemoryPolicy().estimate_peak_bytes()
 
     def test_unknown_memory_is_a_note(self, folders, monkeypatch):
         monkeypatch.setattr(memory, "available_memory", lambda: None)
