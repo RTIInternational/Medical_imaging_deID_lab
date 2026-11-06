@@ -23,6 +23,8 @@ What it adds
     and, given the census (5-2), five on what the census counted. Three of
     them stop a run whether or not ``strict`` is set (:data:`STOPS_EVERY_RUN`,
     :meth:`~PdfReviewConfig.run_stoppers`); any other error only under it.
+    The runner refuses those three itself as well
+    (:class:`~deid_lab.pdf.runner.PreflightRefused`).
 
 Reports carry no path, file name or identity: the report's source is the
 string ``"pdf-review"``, and a message names a setting, never its value when

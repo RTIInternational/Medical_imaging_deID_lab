@@ -54,7 +54,12 @@ audit carry counts, states, indexes and exception type names only -- never
 a path, a file name, an identity or detected text. Every timing lives in
 the audit (:mod:`deid_lab.pdf.review_audit`), so two runs of the same input
 write byte-identical ledgers. Everything is written into ``review_dir``,
-which is refused inside a git checkout before anything is created.
+which is refused inside a git checkout before anything is created. So is
+a configuration with any other preflight error in
+:data:`~deid_lab.pdf.config.STOPS_EVERY_RUN` -- no PII detector, a pattern
+file that fails to load -- strict or not (:class:`PreflightRefused`,
+decided 2026-11-05), so calling :meth:`~PdfReviewRunner.run` from a
+notebook is held to what ``--run`` is.
 
 An unexpected error in one document (5-12)
 ------------------------------------------
@@ -93,7 +98,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 from deid_lab.pdf.annotations import XFA_FORM, scan_annotations
 from deid_lab.pdf.attachments import iter_attachments
 from deid_lab.pdf.census import Census, take_census
-from deid_lab.pdf.config import SCANS, PdfReviewConfig
+from deid_lab.pdf.config import SCANS, STOPS_EVERY_RUN, PdfReviewConfig
 from deid_lab.pdf.containers import ArchiveBudget
 from deid_lab.pdf.coverage import not_scanned
 from deid_lab.pdf.discover import PDF, UNREADABLE, UNSUPPORTED, PdfDiscovery, PdfUnit, \
@@ -231,6 +236,17 @@ class PdfReviewResult:
 
 
 # ───────────────────────────────────────────────────────────── the runner ──
+class PreflightRefused(Exception):
+    """:meth:`PdfReviewRunner.run` will not start: the configuration has a
+    preflight error in :data:`~deid_lab.pdf.config.STOPS_EVERY_RUN`. Names
+    the checks (``checks``), never a path or a value."""
+
+    def __init__(self, checks: Tuple[str, ...]):
+        self.checks = tuple(checks)
+        super().__init__("the PDF review was not started: stopped by preflight check(s) "
+                         + ", ".join(self.checks))
+
+
 class PdfReviewRunner:
     """Executes a :class:`~deid_lab.pdf.config.PdfReviewConfig`; see the
     module docstring.
@@ -337,6 +353,9 @@ class PdfReviewRunner:
         cfg = self.cfg
         started = time.perf_counter()
         review = refuse_if_in_git_repo(cfg.review_dir, what="the PDF review")
+        stoppers = tuple(sorted({f.check for f in cfg.validate().errors} & STOPS_EVERY_RUN))
+        if stoppers:
+            raise PreflightRefused(stoppers)
         resumed = None
         if cfg.resume:
             # Refused -- nothing written -- when anything that affects results changed.

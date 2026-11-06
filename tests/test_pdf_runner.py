@@ -288,6 +288,75 @@ class TestTheSteps:
             if inside.exists():
                 shutil.rmtree(inside)
 
+    @staticmethod
+    def _files(review):
+        return sorted(p.relative_to(review).as_posix() for p in pathlib.Path(review).rglob("*")) \
+            if pathlib.Path(review).exists() else []
+
+    def _refused(self, cfg):
+        """run() on *cfg*: the PreflightRefused it raises, after checking
+        that nothing was written and no model was built."""
+        built = []
+        runner = PdfReviewRunner(cfg, detector=PATTERNS, image_scanner=FakeScanner())
+        plan = runner.select(runner.discover())
+        before = self._files(cfg.review_dir)
+        original = runner._models
+        runner._models = lambda: built.append(1) or original()
+        try:
+            runner.run(plan)
+        except runner_module.PreflightRefused as exc:
+            refused = exc
+        except Exception as exc:  # noqa: BLE001 -- e.g. resume refusing first
+            assert False, f"run() raised {type(exc).__name__}, not PreflightRefused"
+        else:
+            assert False, "run() started"
+        assert self._files(cfg.review_dir) == before
+        assert built == []
+        return refused
+
+    def test_no_pii_detector_refuses_the_run_strict_or_not(self, batch):
+        """Decided 2026-11-05: the runner itself refuses the errors that
+        stop every --run (STOPS_EVERY_RUN), so a notebook calling run()
+        directly cannot report documents clean with no detector on."""
+        source, review, _ = batch
+        for strict in (False, True):
+            cfg = config(source, review, use_gliner=False, use_builtin_patterns=False,
+                         strict=strict)
+            refused = self._refused(cfg)
+            assert refused.checks == ("no-pii-detector",)
+            assert "no-pii-detector" in str(refused)
+
+    def test_an_unusable_pattern_file_refuses_the_run(self, batch, tmp_path):
+        source, review, _ = batch
+        patterns = tmp_path / "Patient_Jane_Doe_patterns.json"
+        patterns.write_text('{"mrn": "MRN[0-9"}', encoding="utf-8")
+        refused = self._refused(config(source, review, use_gliner=False,
+                                       custom_pii_patterns=str(patterns)))
+        assert refused.checks == ("pattern-file-unusable",)
+        assert "Patient_Jane_Doe" not in str(refused)       # check IDs only, never a path
+
+    def test_a_resume_is_refused_before_anything_changes(self, batch, tmp_path):
+        source, review, _ = batch
+        first, result = run(config(source, review, use_gliner=False))
+        patterns = tmp_path / "broken.json"
+        patterns.write_text("not json", encoding="utf-8")
+        cfg = config(source, review, use_gliner=False, custom_pii_patterns=str(patterns),
+                     resume=result.run_id)
+        written = {name: (pathlib.Path(review) / file).read_bytes()
+                   for name, file in result.artifacts.items()}
+        refused = self._refused(cfg)
+        assert refused.checks == ("pattern-file-unusable",)
+        assert {name: (pathlib.Path(review) / file).read_bytes()
+                for name, file in result.artifacts.items()} == written
+
+    def test_errors_outside_the_list_still_leave_the_run_to_the_tool(self, batch):
+        """Every other preflight error stops a run only under the tool's
+        strict; run() itself refuses only STOPS_EVERY_RUN's."""
+        source, review, _ = batch
+        cfg = config(source, review, use_gliner=False, dpi=10, strict=True)
+        assert {f.check for f in cfg.validate().errors} - runner_module.STOPS_EVERY_RUN
+        run(cfg)
+
 
 # ──────────────────────────────────────────── every document, every page ──
 class TestEveryDocumentAndPage:
