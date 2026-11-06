@@ -225,6 +225,34 @@ released yet.
   - Known issue: on the corpus, peak memory was 13.4 GB against an
     estimate of 9.4 GB. The excess comes from GLiNER in the text-layer,
     metadata and annotation scans.
+- **PDF review pipeline: five follow-ups to the first full run.**
+  - The text scans' GLiNER batch is now its own setting,
+    `text_batch_size` (default 4, `--text-batch-size`), and the memory
+    estimate counts it at (batch + 1) × 0.30 GB. The image scan keeps
+    `batch_size` 16. On the corpus, batch 4 found the same spans as 16
+    and was no slower. The peak was 10.4 GB against an estimate of
+    10.9 GB, down from 13.4 GB against 9.4 GB, which closes the known
+    issue above.
+  - An unexpected exception in one document becomes an error row with
+    the reason `unexpected:<exception type>`, never its message, and the
+    run goes on. Rows already written stay, and the pages the document
+    never reached get `unexpected` rows. A ledger refusal or a failed
+    ledger or audit write still stops the run.
+  - Three preflight errors stop `--run` with or without `--strict`:
+    output folder inside a git repository, an unusable pattern file, and
+    no PII detector (`STOPS_EVERY_RUN` in `pdf/config.py`).
+    `PdfReviewRunner.run()` refuses the same three itself, before anything
+    is written or a model is loaded, so a notebook calling it directly is
+    held to what `--run` is (`PreflightRefused`, naming the checks only).
+  - An archive's own row has the outcome `container`. Files attached to a
+    PDF that are not PDFs are `attached_not_pdf`: never clean, and still
+    on the not-scanned list. Neither counts as complete, incomplete,
+    clean or an error, and the totals add up as complete + incomplete +
+    containers + attached non-PDFs = documents. An attached file named
+    .pdf whose content is not a PDF is an error, the same as a listed
+    file.
+  - `review_audit.memory_estimate` is removed. Check 14, the audit and
+    the result all use `PdfReviewConfig.memory_estimate_bytes()`.
 
 ### Fixed
 
