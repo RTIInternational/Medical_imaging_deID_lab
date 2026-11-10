@@ -363,6 +363,8 @@ class TestTheRun:
         assert code == 0, out
         assert "run:" in out and "run ID:" in out and "written in the review folder:" in out
         assert re.search(r"^memory: estimate [\d.]+ GB, peak [\d.]+ GB$", out, re.MULTILINE)
+        # 6-2: a bar on stderr, pages against the census's count -- counts only
+        assert re.search(r"PDF review: .*\b(\d+)/\1 .*documents \d+ \(\d+ selected\)", err), err[-300:]
         [documents] = review.glob("*_documents.csv")
         assert documents.name.split("_documents.csv")[0] in out
         for name in ("pages", "image_scan", "text_layer", "metadata", "annotations"):

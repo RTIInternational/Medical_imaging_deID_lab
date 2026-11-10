@@ -11,6 +11,8 @@ differences, both decided 2026-10-14:
   index in the run (``doc_index``), a page its number.
 * **Silence is the default.** :func:`resolve_pdf_observer` turns ``None``
   into :class:`NullPdfObserver`; the command line prints counts at the end.
+  A caller who wants a bar asks for :class:`TqdmPdfObserver` (6-2), as the
+  command's ``--run`` and the notebook do.
 
 Every event is keyword-only, and an observer cannot fail a run: whatever it
 raises is swallowed and logged once per event, by exception type only.
@@ -48,7 +50,7 @@ from deid_lab.observer import HEARTBEAT_SECONDS
 logger = logging.getLogger(__name__)
 
 __all__ = ["HEARTBEAT_SECONDS", "NullPdfObserver", "PdfReviewObserver",
-           "resolve_pdf_observer"]
+           "TqdmPdfObserver", "resolve_pdf_observer"]
 
 
 @runtime_checkable
@@ -149,6 +151,64 @@ class _SafePdfObserver(NullPdfObserver):
     def on_finish(self, *, documents, complete, incomplete, errors, elapsed):
         self._call("on_finish", documents=documents, complete=complete,
                    incomplete=incomplete, errors=errors, elapsed=elapsed)
+
+
+class TqdmPdfObserver(NullPdfObserver):
+    """A terminal bar for a PDF review run (6-2): **counts only**.
+
+    The bar counts pages done against the census's count of pages within
+    the page limit -- or, when the census did not open the documents (an
+    S3 run without ``census_s3``), pages done with no total. Beside it, the
+    documents.csv rows written and the units selected: rows count every
+    archive member and attached file too, so they can pass the selection.
+    Its label is the run's (:data:`~deid_lab.pdf.runner.RUN_LABEL`), never a
+    path; no event it draws carries a name.
+
+    ``tqdm`` is imported in ``__init__``, as :class:`deid_lab.observer.
+    TqdmObserver` does, so importing this module costs nothing. A bar that
+    cannot write (a closed stream) raises like anything else, and the
+    runner's wrapper keeps that from failing the run.
+    """
+
+    def __init__(self, label: str = "PDF review", disable: bool = False):
+        from tqdm import tqdm
+
+        self._tqdm = tqdm
+        self._label = label
+        self._disable = disable
+        self._bar = None
+        self._selected = 0
+        self._documents = 0
+
+    def _show_documents(self) -> None:
+        self._bar.set_postfix_str(f"documents {self._documents} ({self._selected} selected)")
+
+    def on_run_start(self, *, documents: int, pages: Optional[int], label: str) -> None:
+        self._selected, self._documents = documents, 0
+        self._bar = self._tqdm(total=pages, desc=label or self._label, unit="page",
+                               disable=self._disable)
+        self._show_documents()
+
+    def on_page_done(self, *, index: int, page_number: int, pages_to_scan: int,
+                     state: str) -> None:
+        if self._bar is not None:
+            self._bar.update(1)
+
+    def on_document_done(self, *, index: int, status: str, complete: bool,
+                         findings: int) -> None:
+        if self._bar is not None:
+            self._documents += 1
+            self._show_documents()
+
+    def on_heartbeat(self, *, done_pages: int, elapsed: float) -> None:
+        if self._bar is not None:
+            self._bar.refresh()             # the elapsed time moves on a long page
+
+    def on_finish(self, *, documents: int, complete: int, incomplete: int, errors: int,
+                  elapsed: float) -> None:
+        if self._bar is not None:
+            self._bar.close()
+            self._bar = None
 
 
 def resolve_pdf_observer(observer: Optional[PdfReviewObserver]) -> NullPdfObserver:

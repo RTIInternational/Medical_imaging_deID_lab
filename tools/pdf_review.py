@@ -9,7 +9,7 @@ models load once it starts -- writing the six ledgers, the audit and (with
 ``--write-page-images``) the page images into ``--review-dir``, which is
 refused inside a git checkout. It prints the preflight report and the run's
 counts and the names of the files it wrote under the run ID -- never a path,
-a file name of the input or anything read from a document. Three preflight
+a file name of the input or anything read from a document; while it runs, a\nbar on stderr counts pages and documents (6-2). Three preflight
 errors stop the run whether or not ``--strict`` is given -- no PII detector,
 a pattern file that fails to load, a review folder inside a git checkout
 (:data:`deid_lab.pdf.config.STOPS_EVERY_RUN`: with any of them "clean"
@@ -60,6 +60,7 @@ from typing import List, Optional
 
 from deid_lab.pdf.command import dry_run, format_counts, review
 from deid_lab.pdf.config import PdfReviewConfig
+from deid_lab.pdf.progress import TqdmPdfObserver
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -134,7 +135,7 @@ def config_from_args(argv: Optional[List[str]] = None) -> PdfReviewConfig:
 def main(argv: Optional[List[str]] = None) -> int:
     cfg, options = _parse(argv)
     if options["run"]:
-        counts = review(cfg)
+        counts = review(cfg, observer=TqdmPdfObserver())
     else:
         counts = dry_run(cfg, attachments=options["count_attachments"],
                          ledgers=options["ledgers_dry_run"])
