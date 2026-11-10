@@ -445,10 +445,13 @@ class TestTheNotebookIsFindable:
     is the one that fails.
     """
 
-    def test_there_is_exactly_one_supported_notebook(self):
-        """7i's premise. Two would mean the consolidation had come undone."""
-        assert shipped_notebooks() == {"examples/configure_and_run.ipynb"}, (
-            "examples/ should hold exactly one notebook; the rest live in "
+    def test_there_are_exactly_the_two_supported_notebooks(self):
+        """7i's premise, one notebook per pipeline: ``configure_and_run`` for
+        DICOM, ``review_pdfs`` for the PDF review (6-4). A third would mean
+        the consolidation had come undone."""
+        assert shipped_notebooks() == {"examples/configure_and_run.ipynb",
+                                       "examples/review_pdfs.ipynb"}, (
+            "examples/ should hold one notebook per pipeline; the rest live in "
             f"examples/archive/. Found: {sorted(shipped_notebooks())}"
         )
 
@@ -493,4 +496,17 @@ class TestTheNotebookIsFindable:
         for phrase in ("PHI", "Clear all outputs", "REVIEW_DIR"):
             assert phrase in section, (
                 f"the notebook section does not mention {phrase!r}"
+            )
+
+    def test_the_pdf_notebook_carries_the_same_warning(self):
+        """6-4: the PDF review's notebook is named with the warning DICOM's
+        has -- its review folder is PHI just the same."""
+        text = readme()
+        start = text.find("#### The PDF review notebook")
+        assert start != -1, "the README has no section on the PDF review notebook"
+        section = text[start:text.find("\n#", start + 1)]
+        for phrase in ("examples/review_pdfs.ipynb", "PHI", "Clear all outputs",
+                       "REVIEW_DIR"):
+            assert phrase in section, (
+                f"the PDF notebook section does not mention {phrase!r}"
             )

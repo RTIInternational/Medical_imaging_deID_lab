@@ -595,6 +595,27 @@ result = runner.run(plan, census=census)     # the models load here
 print(result.counts())
 ```
 
+#### The PDF review notebook
+
+[`examples/review_pdfs.ipynb`](examples/review_pdfs.ipynb) is the same review
+as a notebook, in the shape of `configure_and_run.ipynb`: one configuration
+cell naming every field of `PdfReviewConfig` (a test holds it to the
+dataclass), the preflight, the plan -- discovery, selection, the census and
+what the outcome rules say before a page is scanned -- a stop, the run with
+a progress bar, and the outcome and reason counts read back from
+`documents.csv`. Page images are not shown inline; their file names are
+printed, under the run ID, to be opened in the review folder.
+
+> ⚠️ **The review folder holds PHI**, and so does anything a careless cell
+> might print. The notebook's cells print counts, check IDs, the run ID and the
+> run's own file names only -- a test runs every cell with the real models and
+> checks -- but **Clear all outputs before saving the file** anyway, and keep
+> `REVIEW_DIR` outside any git repository and any synced folder. Credentials
+> come from the environment.
+>
+> **A clean document does not mean there is no PHI.** Text no scan could read
+> is indistinguishable, in a ledger, from text that is not there.
+
 #### documents.csv
 
 One row per document -- every PDF, every archive's own row, every file
