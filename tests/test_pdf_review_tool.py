@@ -1,8 +1,11 @@
-"""``tools/pdf_review.py`` -- the PDF review's dry run: preflight and counts.
+"""``tools/pdf_review.py`` and :mod:`deid_lab.pdf.command` -- the PDF review's
+dry run (preflight and counts) and its run.
 
-It grows with Phase 5 into the pipeline's command line; until the run exists
-it is the caller of the Phase 5 modules. What it must never do: print a
-path, a file name or anything read from a document, or load a model.
+The logic moved into the package in 6-1 (``dry_run``, ``review``,
+``predict``, ``count_attachments``, ``write_empty_ledgers``,
+``format_counts``); the tool is the argument parser in front of it. What
+neither may ever do: print a path, a file name or anything read from a
+document, or load a model in a dry run.
 """
 from __future__ import annotations
 
@@ -20,7 +23,7 @@ pytest.importorskip("reportlab")
 
 import pdf_corpus  # noqa: E402
 
-from deid_lab.pdf import memory  # noqa: E402
+from deid_lab.pdf import command, memory  # noqa: E402
 
 TOOL = pathlib.Path(__file__).resolve().parents[1] / "tools" / "pdf_review.py"
 
@@ -70,7 +73,7 @@ class TestTheDryRun:
         source, review, manifest = batch
         code, out, _err = _run(tool, capsys, source, "--review-dir", review)
         assert code == 0, out
-        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir",
+        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir",
                                                      str(review)]))
         units = len(manifest["documents"])
         assert counts["discovery"]["listed"] == units + 1          # + manifest.json
@@ -92,13 +95,13 @@ class TestTheDryRun:
 
     def test_it_says_what_cannot_be_clean_before_scanning(self, tool, batch, capsys):
         source, review, manifest = batch
-        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir",
+        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir",
                                                      str(review)]))
-        before = counts["before_scanning"]
+        before = counts.get("before_scanning")
         assert before == {"can_be_complete": counts["census"]["documents_opened"],
                           "cannot_be_complete": 3, "reason_corrupt": 1,
                           "reason_encrypted": 1, "reason_not_pdf": 1}
-        limited = tool.dry_run(tool.config_from_args([
+        limited = command.dry_run(tool.config_from_args([
             str(source), "--review-dir", str(review), "--max-pages-per-document", "1",
             "--no-annotation-scan"]))["before_scanning"]
         assert limited["can_be_complete"] == 0
@@ -115,7 +118,7 @@ class TestTheDryRun:
         source.mkdir()
         (source / "a.pdf").write_bytes(
             pdf_corpus.tail_cut((folder / "s1_baseline.pdf").read_bytes()))
-        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir",
+        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir",
                                                      str(tmp_path / "review")]))
         assert counts["census"]["metadata_unreadable"] == 1
         assert counts["before_scanning"] == {"can_be_complete": 0, "cannot_be_complete": 1,
@@ -123,7 +126,7 @@ class TestTheDryRun:
 
     def test_the_page_limit_reaches_the_census(self, tool, batch):
         source, review, _ = batch
-        counts = tool.dry_run(tool.config_from_args([
+        counts = command.dry_run(tool.config_from_args([
             str(source), "--review-dir", str(review), "--max-pages-per-document", "1"]))
         assert counts["census"]["pages_within_limit"] == counts["census"]["documents_opened"]
         assert counts["census"]["documents_cut_by_limit"] > 0
@@ -132,7 +135,7 @@ class TestTheDryRun:
 
     def test_the_file_limit_reaches_the_census(self, tool, batch):
         source, review, _ = batch
-        counts = tool.dry_run(tool.config_from_args([
+        counts = command.dry_run(tool.config_from_args([
             str(source), "--review-dir", str(review), "--max-file-bytes", "2000"]))
         assert counts["census"]["over_size_limit"] > 0
         assert "documents-over-size-limit" in {f.check for f in counts["report"].findings}
@@ -141,7 +144,7 @@ class TestTheDryRun:
         source, review, _ = batch
         cfg = tool.config_from_args([str(source), "--review-dir", str(review),
                                      "--path-filter", "s9_", "--max-files", "2"])
-        counts = tool.dry_run(cfg)
+        counts = command.dry_run(cfg)
         assert counts["discovery"]["matched"] == 3
         assert counts["selected"] == {"pdf": 2, "units": 2}
         from deid_lab.pdf.runner import PdfReviewRunner
@@ -153,8 +156,17 @@ class TestTheDryRun:
 
     def test_discovery_and_selection_are_the_runners(self, tool):
         """5-6: the tool no longer has its own -- the dry run and the run
-        cannot select different files."""
-        assert not hasattr(tool, "discover") and not hasattr(tool, "select")
+        cannot select different files. Nor has the package's command (6-1)."""
+        for module in (tool, command):
+            assert not hasattr(module, "discover") and not hasattr(module, "select")
+
+    def test_the_tool_is_only_a_parser(self, tool):
+        """6-1: what each mode does is :mod:`deid_lab.pdf.command`'s -- the
+        tool calls the package's functions, not copies of them."""
+        for name in ("dry_run", "review", "format_counts"):
+            assert getattr(tool, name) is getattr(command, name), name
+        for name in ("predict", "count_attachments", "write_empty_ledgers"):
+            assert not hasattr(tool, name), name
 
     def test_an_error_is_exit_one(self, tool, batch, capsys):
         source, review, _ = batch
@@ -188,7 +200,7 @@ class TestTheDryRun:
         monkeypatch.setattr(ocr_mod.OCREngine, "__init__", explode)
         monkeypatch.setattr(ocr_mod.PIIDetector, "__init__", explode)
         source, review, _ = batch
-        tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
+        command.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
 
 
 class TestTheAudit:
@@ -200,7 +212,7 @@ class TestTheAudit:
 
         source, review, _ = batch
         cfg = tool.config_from_args([str(source), "--review-dir", str(review)])
-        counts = tool.dry_run(cfg)
+        counts = command.dry_run(cfg)
         assert counts["audit_run_start"] == sorted(run_start_record(cfg, unit_keys=[]))
         assert {"page_limit", "threads", "versions", "memory_policy"} <= set(
             counts["audit_run_start"])
@@ -239,12 +251,12 @@ class TestCountingAttachments:
 
     def test_off_by_default(self, tool, folder):
         source, review = folder
-        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
+        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
         assert "attachments" not in counts and "not_scanned" not in counts
 
     def test_attachments_are_counted_by_kind_and_status(self, tool, folder):
         source, review = folder
-        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]),
+        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]),
                               attachments=True)
         assert counts["attachments"] == {"documents_read": 4, "archive_ok": 1,
                                          "entry_not_pdf": 2, "pdf_ok": 2}
@@ -278,7 +290,7 @@ class TestTheLedgers:
         from deid_lab.pdf.ledgers import DOCUMENT_COLUMNS, LEDGER_COLUMNS, PAGE_COLUMNS
 
         source, review, _ = batch
-        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
+        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
         assert counts["ledgers"] == {name: len(c) for name, c in LEDGER_COLUMNS.items()}
         assert counts["ledgers"]["documents"] == len(DOCUMENT_COLUMNS)
         assert counts["ledgers"]["pages"] == len(PAGE_COLUMNS)
@@ -294,7 +306,7 @@ class TestTheLedgers:
                               "--ledgers-dry-run")
         assert code == 0, out
         assert "ledgers_written:" in out
-        counts = tool.dry_run(tool.config_from_args([str(source), "--review-dir",
+        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir",
                                                      str(review)]), ledgers=True)
         assert counts["ledgers_written"] == counts["ledgers"]
         assert len(counts["ledgers_written"]) == 6
@@ -305,15 +317,18 @@ class TestTheLedgers:
             assert name not in out and name not in err and name not in logged, name
 
     def test_it_needs_no_input(self, tool, tmp_path):
-        counts = tool.dry_run(tool.config_from_args([str(tmp_path / "nowhere"), "--review-dir",
+        counts = command.dry_run(tool.config_from_args([str(tmp_path / "nowhere"), "--review-dir",
                                                      str(tmp_path / "review")]), ledgers=True)
         assert len(counts["ledgers_written"]) == 6
 
     def test_not_inside_a_checkout(self, tool, tmp_path):
         repo = tmp_path / "repo"
         (repo / ".git").mkdir(parents=True)
-        counts = tool.dry_run(tool.config_from_args([str(tmp_path), "--review-dir",
-                                                     str(repo / "review")]), ledgers=True)
+        try:
+            counts = command.dry_run(tool.config_from_args([str(tmp_path), "--review-dir",
+                                                         str(repo / "review")]), ledgers=True)
+        except Exception as exc:  # noqa: BLE001 -- a report is owed, not a traceback
+            pytest.fail(f"the dry run tried to write inside the checkout ({type(exc).__name__})")
         assert "review-dir-in-repository" in {f.check for f in counts["report"].errors}
         assert "ledgers_written" not in counts
         assert not (repo / "review").exists()
@@ -323,9 +338,9 @@ class TestTheLedgers:
         from deid_lab.pdf.ledgers import LEDGER_COLUMNS
 
         expected = dict(LEDGER_COLUMNS, pages=("doc_index", "identity"))
-        monkeypatch.setattr(tool, "LEDGER_COLUMNS", expected)
+        monkeypatch.setattr(command, "LEDGER_COLUMNS", expected)
         with pytest.raises(RuntimeError, match="pages"):
-            tool.write_empty_ledgers(tmp_path / "review")
+            command.write_empty_ledgers(tmp_path / "review")
         assert not (tmp_path / "review" / ".deid_pdf_work").exists()
 
     def test_the_flag_is_not_a_setting(self, tool, tmp_path):
@@ -360,8 +375,8 @@ class TestTheRun:
     def test_the_run_and_the_dry_run_select_the_same(self, tool, batch):
         source, review, _ = batch
         argv = [str(source), "--review-dir", str(review), "--path-filter", "s9_", *self.ARGS]
-        ran = tool.review(tool.config_from_args(argv))
-        dry = tool.dry_run(tool.config_from_args(argv))
+        ran = command.review(tool.config_from_args(argv))
+        dry = command.dry_run(tool.config_from_args(argv))
         assert ran["selected"]["units"] == dry["selected"]["units"] == 3
         assert ran["run"]["documents"] == 3 and ran["run"]["errors"] == 2
 
@@ -379,13 +394,29 @@ class TestTheRun:
             if inside.exists():
                 shutil.rmtree(inside)
 
+    def test_an_input_that_is_not_a_folder_stops_the_run(self, tool, tmp_path, capsys):
+        """Without ``--strict`` too: there is nothing to list, so every
+        preflight error is what stopped it -- no discovery, no review folder."""
+        argv = [str(tmp_path / "nowhere"), "--review-dir", str(tmp_path / "review"), "--run",
+                *self.ARGS]
+        try:
+            counts = command.review(tool.config_from_args(argv))
+        except Exception as exc:  # noqa: BLE001 -- the failure this test exists to name
+            pytest.fail(f"the run started on an input it cannot list ({type(exc).__name__})")
+        assert counts.get("stopped_by") == ["input-not-a-folder"]
+        assert "discovery" not in counts and "run" not in counts
+        code, out, _err = _run(tool, capsys, *argv)
+        assert code == 1 and "discovery:" not in out
+        assert "run not started: stopped by preflight check(s) input-not-a-folder" in out
+        assert not (tmp_path / "review").exists()
+
     def test_resume_finishes_the_run_or_names_what_changed(self, tool, batch, capsys):
         """5-8: ``--resume <run_id>`` with the same settings is the same run;
         a changed setting is refused by name, exit 1, no traceback."""
         source, review, _ = batch
         argv = [str(source), "--review-dir", str(review), "--run", "--path-filter", "s1_",
                 *self.ARGS]
-        first = tool.review(tool.config_from_args(argv))
+        first = command.review(tool.config_from_args(argv))
         code, out, _err = _run(tool, capsys, *argv, "--resume", first["run_id"])
         assert code == 0, out
         assert f"run ID: {first['run_id']}" in out
@@ -489,7 +520,7 @@ class TestOnS3:
     def test_without_census_s3_nothing_is_downloaded(self, tool, client, tmp_path):
         cfg = tool.config_from_args(["s3://bucket/batch/", "--review-dir",
                                      str(tmp_path / "review")])
-        counts = tool.dry_run(cfg, s3_client=client)
+        counts = command.dry_run(cfg, s3_client=client)
         assert [r for _k, r in client.calls if r is None] == []
         assert "census" not in counts
         assert [f.check for f in counts["report"].findings] == ["census-skipped"]
@@ -498,7 +529,7 @@ class TestOnS3:
     def test_with_census_s3_the_pages_are_counted(self, tool, client, tmp_path):
         cfg = tool.config_from_args(["s3://bucket/batch/", "--review-dir",
                                      str(tmp_path / "review"), "--census-s3"])
-        counts = tool.dry_run(cfg, s3_client=client)
+        counts = command.dry_run(cfg, s3_client=client)
         assert sorted(k for k, r in client.calls if r is None) == sorted(client.objects)
         assert counts["census"]["documents_opened"] == 3
         assert counts["census"]["pages"] == 1 + 3 + 1
