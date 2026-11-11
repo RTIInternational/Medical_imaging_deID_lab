@@ -62,8 +62,6 @@ ARCHIVE = "examples/archive/"
 #: This list may only shrink. Adding to it needs the same justification as any
 #: of these: a caller exists, it is simply not one the AST can see.
 ALLOWED: dict[str, str] = {
-    "scan": "a @click.command; click invokes it through the group",
-    "redact": "a @click.command; click invokes it through the group",
     "convert": (
         "click's ParamType.convert, called by click when parsing an option"
     ),
@@ -80,7 +78,37 @@ ALLOWED: dict[str, str] = {
 }
 
 
+#: Where the command line's entry points live (PDF pipeline 6-3). A
+#: function in this module decorated ``@cli.command(...)`` is called by
+#: click through the group, a caller the AST cannot see -- ``scan`` and
+#: ``redact`` sat in :data:`ALLOWED` for that reason, and ``pdf_review``
+#: would have joined them. ⚠️ Narrow on purpose: this one module, and this
+#: one group's decorator; any other ``.command`` is not an entry point.
+ENTRY_MODULE = "cli.py"
+ENTRY_GROUP = "cli"
+
+
 # ─────────────────────────────────────────────────────────────── the sweep ──
+def _is_cli_command(node: ast.AST) -> bool:
+    """``@cli.command`` or ``@cli.command(...)``, and nothing else."""
+    for dec in getattr(node, "decorator_list", []):
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if (isinstance(target, ast.Attribute) and target.attr == "command"
+                and isinstance(target.value, ast.Name) and target.value.id == ENTRY_GROUP):
+            return True
+    return False
+
+
+def _entry_points() -> set[str]:
+    """The top-level functions of :data:`ENTRY_MODULE` click registers."""
+    path = PACKAGE / ENTRY_MODULE
+    if not path.exists():
+        return set()
+    return {node.name for node in ast.parse(path.read_text(encoding="utf-8")).body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and _is_cli_command(node)}
+
+
 class _Uses(ast.NodeVisitor):
     """Names loaded in code. Imports are not uses; docstrings are not code."""
 
@@ -210,8 +238,9 @@ def sweep():
     tests, bad_tst = _count(read(_py_files(PKG_ROOT / "tests")), skip_init=False)
 
     uncalled, tested_only = {}, {}
+    entry_points = _entry_points()
     for name, where in definitions.items():
-        if package.get(name, 0) or surface.get(name, 0):
+        if package.get(name, 0) or surface.get(name, 0) or name in entry_points:
             continue
         (tested_only if tests.get(name, 0) else uncalled)[name] = where
     return uncalled, tested_only, unreadable + bad_pkg + bad_srf + bad_tst
@@ -356,3 +385,33 @@ class TestTheSweepWouldSeeADeadSymbol:
         uncalled, tested, _problems = sweep()
         assert "dead" in uncalled
         assert "live" not in uncalled and "live" not in tested
+
+    def test_a_cli_command_is_an_entry_point_and_nothing_else_is(self, tmp_path,
+                                                                 monkeypatch):
+        """6-3: ``@cli.command`` in cli.py is called by click. A function
+        without it, with another group's decorator, or in another module is
+        still found -- the rule must not become "anything named command"."""
+        package = tmp_path / "deid_lab"
+        package.mkdir()
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "cli.py").write_text(
+            "@cli.command()\ndef called():\n    return 1\n\n\n"
+            "@cli.command(\"by-name\")\ndef named():\n    return 2\n\n\n"
+            "@cli.command\ndef bare():\n    return 3\n\n\n"
+            "def undecorated():\n    return 4\n\n\n"
+            "@other.command()\ndef elsewhere():\n    return 5\n\n\n"
+            "@cli.group()\ndef grouped():\n    return 6\n",
+            encoding="utf-8")
+        (package / "mod.py").write_text(
+            "@cli.command()\ndef not_in_cli():\n    return 7\n", encoding="utf-8")
+        monkeypatch.setattr(__name__ + ".PKG_ROOT", tmp_path)
+        monkeypatch.setattr(__name__ + ".PACKAGE", package)
+
+        uncalled, tested, _problems = sweep()
+        for name in ("called", "named", "bare"):
+            assert name not in uncalled and name not in tested, name
+        for name in ("undecorated", "elsewhere", "grouped", "not_in_cli"):
+            assert name in uncalled, name
+
+    def test_the_real_commands_are_entry_points(self):
+        assert {"scan", "redact", "report", "pdf_review"} <= _entry_points()

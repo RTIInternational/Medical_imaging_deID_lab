@@ -102,7 +102,8 @@ each other and from the library.
 
 ## CLI Reference
 
-The CLI provides three commands: **`scan`**, **`redact`**, and **`report`**.
+The CLI provides four commands: **`scan`**, **`redact`** and **`report`** for
+DICOM, and **`pdf-review`** for PDFs.
 
 ### Commands
 
@@ -111,6 +112,7 @@ The CLI provides three commands: **`scan`**, **`redact`**, and **`report`**.
 | `deid-lab scan` | Detect PII / text without redacting. Outputs a CSV. |
 | `deid-lab redact` | De-identify files and write redacted output. |
 | `deid-lab report` | Generate an audit report from existing logs. |
+| `deid-lab pdf-review` | Review PDFs for PII: a dry run by default, the review with `--run`. See [PDF review](#pdf-review). |
 
 > **Note:** The legacy `deid-lab run` command still works but is deprecated. Use `scan` or `redact` instead.
 
@@ -531,13 +533,13 @@ errors
 A separate pipeline (`deid_lab/pdf/`) reviews PDFs -- loose, in ZIP and tar
 archives, and attached inside other PDFs -- with four scans (the page image
 by OCR, the text layer, metadata, annotations). It redacts nothing; it
-writes what a reviewer reads. Its command line is `tools/pdf_review.py`:
+writes what a reviewer reads. Its command line is `deid-lab pdf-review`:
 
 ```bash
 # a dry run: the preflight and counts -- nothing scanned, no model loaded
-python tools/pdf_review.py /path/to/pdfs --review-dir /secure/review
+deid-lab pdf-review --input /path/to/pdfs --review-dir /secure/review
 # the review: the models load, the ledgers and the audit are written
-python tools/pdf_review.py /path/to/pdfs --review-dir /secure/review --run --write-page-images
+deid-lab pdf-review --input /path/to/pdfs --review-dir /secure/review --run --write-page-images
 ```
 
 `--review-dir` must be a local folder outside every git checkout (it is
@@ -545,7 +547,26 @@ refused inside one) and outside cloud-synced folders: everything written
 there is PHI. Every file a run writes is named with its run ID:
 `<run_id>_documents.csv`, `<run_id>_pages.csv`, one CSV per scan,
 `<run_id>_audit.jsonl` and, with `--write-page-images`, `<run_id>_page_images/`.
-The command prints counts and those file names only.
+The command prints counts, check IDs, the run ID and those file names only --
+unlike `scan` and `redact`, it never echoes `--input` or `--review-dir`. While
+`--run` goes, a bar on stderr counts pages against the census's total and the
+`documents.csv` rows written. Exit status 1 on a preflight error or a refused
+resume, else 0.
+
+| Options | What they set |
+|---|---|
+| `--input`, `--exclude-dir`, `--probe-magic` / `--no-probe-magic`, `--io-workers` | what is read: a local folder or an `s3://` prefix, a substring of the whole path to skip (`--exclude-dir "\review\"` for a review folder under the input), the first-bytes probe on S3, S3 requests in flight |
+| `--path-filter` (repeatable), `--require-all-filters` / `--require-any-filter`, `--start-index`, `--max-files`, `--file-indices` | the selection, applied after discovery in that order |
+| `--aws-access-key-id`, `--aws-secret-access-key`, `--aws-region`, `--census-s3` / `--no-census-s3` | S3: the keys default to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`; `--census-s3` counts pages before an S3 run (it reads every object twice) |
+| `--review-dir` (required), `--resume <run_id>` | where the review goes; an earlier run to finish |
+| `--image-scan` / `--no-image-scan`, `--text-layer-scan` / `--no-text-layer-scan`, `--metadata-scan` / `--no-metadata-scan`, `--annotation-scan` / `--no-annotation-scan` | the four scans. ⚠️ With any one off, no document can be clean |
+| `--dpi`, `--detect-all-text` / `--pii-only`, `--lean` / `--no-lean`, `--use-gliner` / `--no-gliner`, `--use-builtin-patterns` / `--no-builtin-patterns`, `--custom-pii-patterns`, `--torch-threads`, `--batch-size`, `--text-batch-size` | how they detect; `--batch-size` is GLiNER's batch for the image scan, `--text-batch-size` for the three text scans |
+| `--max-pages-per-document`, `--max-file-bytes` | the limits. A document cut by the page limit is never clean |
+| `--write-page-images` / `--no-write-page-images`, `--strict` / `--no-strict` | a PNG of each flagged page; refuse `--run` on any preflight error |
+| `--run`, `--count-attachments`, `--ledgers-dry-run` | the command's own: do the review; in a dry run, also count every document's attachments (a second read), or write the six ledgers' headers in a work folder and remove them |
+
+Every default is `PdfReviewConfig`'s, read from the dataclass rather than
+restated; the command's own help lists them.
 
 The preflight report is printed before every run. Three errors stop
 `--run` whether or not `--strict` is given, because with any of them a
@@ -578,8 +599,9 @@ spreadsheet shows it as text and never runs it. Numbers (`-3.5` is a
 coordinate), booleans and the run's own codes are never prefixed. Strip the
 `'` before matching a cell against the document's own text.
 
-Every option of the command line is a field of `PdfReviewConfig`
-(`deid_lab/pdf/config.py`); the same run from Python:
+Every setting option is a field of `PdfReviewConfig` (`deid_lab/pdf/config.py`),
+and every field has an option -- a tested property, as on the DICOM side; the
+same run from Python:
 
 ```python
 from deid_lab.pdf.config import PdfReviewConfig

@@ -3,6 +3,10 @@
 Provides ``scan`` and ``redact`` subcommands that mirror the
 functionality of the unified Jupyter notebook, plus a ``report``
 command and a deprecated ``run`` alias for backward compatibility.
+
+``pdf-review`` (PDF pipeline 6-3) is the PDF review's command line, the
+counterpart of ``examples/review_pdfs.ipynb``: a dry run by default, the
+review with ``--run``. It replaced ``tools/pdf_review.py``.
 """
 from __future__ import annotations
 
@@ -18,6 +22,9 @@ import click
 from deid_lab import __version__
 from deid_lab.logging_config import configure_logging
 from deid_lab.observer import TqdmObserver
+from deid_lab.pdf.command import dry_run, format_counts, review
+from deid_lab.pdf.config import PdfReviewConfig
+from deid_lab.pdf.progress import TqdmPdfObserver
 from deid_lab.runner import DeidRunner, RunConfig
 from deid_lab.audit.logger import ReportGenerator
 from deid_lab.utils.run_stamp import new_run_id
@@ -611,6 +618,160 @@ def report(audit_dir, output):
     except Exception as e:
         click.secho(f"Error: {e}", fg="red")
         logger.exception("Report generation error")
+        sys.exit(1)
+
+
+# ────────────────────────────────────────────────────────────
+# pdf-review (PDF pipeline 6-3)
+# ────────────────────────────────────────────────────────────
+# One option per PdfReviewConfig field, spelled as the DICOM commands spell
+# theirs (decided 2026-11-06): --input, --x/--no-x pairs, the AWS keys from
+# the environment. ⚠️ Every default is read from PdfReviewConfig, never
+# restated -- two literals for one default is how the DICOM command line and
+# notebook came to disagree before 4d. tests/test_pdf_cli_gap_register.py
+# holds every field to an option, every default to the field's, and reads
+# the defaults below from the AST to see that they are the dataclass's.
+#
+# ⚠️ No click.Path(exists=True) anywhere here: its usage error prints the
+# path it could not find, and a path is PHI on this side. A pattern file
+# that does not load is preflight check 5's to report, by setting name.
+def _pdf_review_options(fn):
+    """The pdf-review command's options: the settings, then its own three."""
+    defaults = PdfReviewConfig
+    decorators = [
+        # ── what to read, where the review goes ─────────────────
+        click.option("--input", "input_path", type=str, default=defaults.input_path,
+                     help="A local folder or an s3:// prefix of PDFs and archives"),
+        click.option("--review-dir", "review_dir", type=str, required=True,
+                     help="Where the ledgers, the audit and the page images go: a "
+                          "local folder outside every git checkout and every synced "
+                          "folder. Everything written there is PHI"),
+        click.option("--exclude-dir", type=str, default=defaults.exclude_dir,
+                     help="Skip paths containing this substring (matched against the "
+                          "whole path) -- e.g. a review folder under the input"),
+        click.option("--probe-magic/--no-probe-magic", default=defaults.probe_magic,
+                     show_default=True,
+                     help="On S3, read the first bytes of a key whose name does not "
+                          "say what it is"),
+        click.option("--io-workers", type=int, default=defaults.io_workers, show_default=True,
+                     help="Concurrent S3 requests during discovery, and the client's "
+                          "pool. Preflight warns above 128"),
+        # ── selection, applied after discovery, in this order ───
+        click.option("--path-filter", multiple=True, default=defaults.path_filter,
+                     help="Keep paths containing this (repeatable)"),
+        click.option("--require-all-filters/--require-any-filter",
+                     default=defaults.require_all_filters, show_default=True,
+                     help="A path must match every --path-filter, or any one"),
+        click.option("--start-index", type=int, default=defaults.start_index,
+                     show_default=True, help="First unit to review"),
+        click.option("--max-files", type=int, default=defaults.max_files,
+                     help="Review at most this many units (default: all)"),
+        click.option("--file-indices", type=str, default=defaults.file_indices,
+                     help="Comma-separated unit indices, e.g. '0,3,7' (no ranges)"),
+        # ── credentials (S3 only) ────────────────────────────────
+        click.option("--aws-access-key-id", type=str, default=defaults.aws_access_key_id,
+                     envvar="AWS_ACCESS_KEY_ID", help="AWS access key ID (or set env var)"),
+        click.option("--aws-secret-access-key", type=str,
+                     default=defaults.aws_secret_access_key, envvar="AWS_SECRET_ACCESS_KEY",
+                     help="AWS secret access key (or set env var)"),
+        click.option("--aws-region", type=str, default=defaults.aws_region, show_default=True,
+                     help="AWS region"),
+        click.option("--census-s3/--no-census-s3", default=defaults.census_s3,
+                     show_default=True,
+                     help="Count pages before an S3 run: reads every object twice, "
+                          "and without it there is no time estimate"),
+        click.option("--resume", type=str, default=defaults.resume,
+                     help="The run ID of an earlier run in --review-dir to finish"),
+        # ── which scans ⚠️ any one off: no document can be clean ─
+        click.option("--image-scan/--no-image-scan", default=defaults.image_scan,
+                     show_default=True, help="OCR every page's image"),
+        click.option("--text-layer-scan/--no-text-layer-scan", default=defaults.text_layer_scan,
+                     show_default=True, help="Read the text layer"),
+        click.option("--metadata-scan/--no-metadata-scan", default=defaults.metadata_scan,
+                     show_default=True, help="Read the document information and XMP"),
+        click.option("--annotation-scan/--no-annotation-scan", default=defaults.annotation_scan,
+                     show_default=True,
+                     help="Read annotations, form fields and attached files' names"),
+        # ── how they detect ──────────────────────────────────────
+        click.option("--dpi", type=int, default=defaults.dpi, show_default=True,
+                     help="Resolution the image scan renders at"),
+        click.option("--detect-all-text/--pii-only", default=defaults.detect_all_text,
+                     show_default=True,
+                     help="Record every line the image scan reads, not only PII"),
+        click.option("--lean/--no-lean", default=defaults.lean, show_default=True,
+                     help="Patterns only for strings too short for GLiNER; the same "
+                          "decisions, faster"),
+        click.option("--use-gliner/--no-gliner", default=defaults.use_gliner,
+                     show_default=True, help="Classify text with the GLiNER model"),
+        click.option("--use-builtin-patterns/--no-builtin-patterns",
+                     default=defaults.use_builtin_patterns, show_default=True,
+                     help="Seed the pattern dictionary with the built-in examples"),
+        click.option("--custom-pii-patterns", type=str, default=defaults.custom_pii_patterns,
+                     help="A JSON file of {name: regex}. One that fails to load stops "
+                          "--run"),
+        click.option("--torch-threads", type=int, default=defaults.torch_threads,
+                     show_default=True, help="Threads GLiNER may use"),
+        click.option("--batch-size", type=int, default=defaults.batch_size, show_default=True,
+                     help="GLiNER's batch for the image scan's OCR lines"),
+        click.option("--text-batch-size", type=int, default=defaults.text_batch_size,
+                     show_default=True,
+                     help="GLiNER's batch for the text-layer, metadata and annotation "
+                          "scans"),
+        # ── limits ───────────────────────────────────────────────
+        click.option("--max-pages-per-document", type=int,
+                     default=defaults.max_pages_per_document,
+                     help="Scan only the first N pages of each document -- a first "
+                          "look, never clean (default: every page)"),
+        click.option("--max-file-bytes", type=int, default=defaults.max_file_bytes,
+                     show_default=True,
+                     help="Size limit for a PDF, loose or in an archive"),
+        # ── other ────────────────────────────────────────────────
+        click.option("--write-page-images/--no-write-page-images",
+                     default=defaults.write_page_images, show_default=True,
+                     help="A PNG of each flagged page, findings boxed, under the run ID"),
+        click.option("--strict/--no-strict", default=defaults.strict, show_default=True,
+                     help="Refuse to start --run on any preflight error. Three refuse "
+                          "it either way"),
+        # ── the command's own: not settings of a run ─────────────
+        click.option("--run", "run", is_flag=True, default=False,
+                     help="Do the review: load the models and write the ledgers, the "
+                          "audit and the page images (default: a dry run)"),
+        click.option("--count-attachments", is_flag=True, default=False,
+                     help="In a dry run, also read every document's attachments and "
+                          "count them (reads every document a second time)"),
+        click.option("--ledgers-dry-run", is_flag=True, default=False,
+                     help="In a dry run, also write the six ledgers, headers only, in a "
+                          "work folder under the review folder, and remove them"),
+    ]
+    for dec in reversed(decorators):
+        fn = dec(fn)
+    return fn
+
+
+@cli.command("pdf-review")
+@_pdf_review_options
+def pdf_review(run, count_attachments, ledgers_dry_run, **settings):
+    """Review PDFs for PII: a dry run by default, the review with --run.
+
+    The dry run prints the preflight report and counts -- discovery, the
+    selection, the census, what cannot be clean before scanning -- and
+    loads no model. --run reviews: the models load, the six ledgers and the
+    audit are written under a run ID in --review-dir, and a bar on stderr
+    counts pages. Either way it prints counts, check IDs, the run ID and
+    the run's own file names -- never a path, a file name of the input or
+    anything read from a document. Exit status 1 on a preflight error or a
+    refused resume.
+    """
+    # ⚠️ Unlike scan and redact, nothing here echoes --input or
+    # --review-dir: on this side a path is PHI, and this output gets pasted
+    # into tickets. format_counts is the whole of what is printed.
+    cfg = PdfReviewConfig(**settings)
+    if run:
+        counts = review(cfg, observer=TqdmPdfObserver())
+    else:
+        counts = dry_run(cfg, attachments=count_attachments, ledgers=ledgers_dry_run)
+    click.echo(format_counts(counts))
+    if counts["report"].errors or "refused" in counts:
         sys.exit(1)
 
 

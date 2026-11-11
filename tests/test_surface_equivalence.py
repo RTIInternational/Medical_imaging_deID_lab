@@ -59,10 +59,18 @@ COMMAND_SURFACES: dict[str, str] = {
     "scan": "DeidRunner",
     "redact": "DeidRunner",
     "report": "ReportGenerator",
+    "pdf-review": "PdfReviewRunner",
 }
 
 NOTEBOOK = pathlib.Path(__file__).resolve().parents[1] / "examples" / \
     "configure_and_run.ipynb"
+
+#: PDF pipeline 6-3: a command's notebook, when it is not ``NOTEBOOK``. The
+#: PDF review is its own pipeline with its own notebook (6-4), and its
+#: capability is reached there or nowhere.
+COMMAND_NOTEBOOKS: dict[str, pathlib.Path] = {
+    "pdf-review": NOTEBOOK.with_name("review_pdfs.ipynb"),
+}
 
 RECIPE = """FORMAT dicom
 
@@ -438,14 +446,14 @@ class TestEveryCommandHasANotebookPath:
     """
 
     @staticmethod
-    def notebook_code() -> str:
+    def notebook_code(path: pathlib.Path = NOTEBOOK) -> str:
         """⚠️ ``utf-8-sig`` and per cell -- see ``test_dead_exports``.
 
         Two archived notebooks carry a BOM, and cells that each parse do not
         concatenate into valid Python. Joined with newlines here because this
         only greps for names, but the encoding still matters.
         """
-        notebook = json.loads(NOTEBOOK.read_text(encoding="utf-8-sig"))
+        notebook = json.loads(path.read_text(encoding="utf-8-sig"))
         return "\n".join(
             "".join(cell.get("source", []))
             for cell in notebook.get("cells", [])
@@ -464,7 +472,7 @@ class TestEveryCommandHasANotebookPath:
         """Otherwise every assertion below is vacuous."""
         found = self.commands()
         assert found, "no commands registered on the group"
-        assert {"scan", "redact", "report"} <= found
+        assert {"scan", "redact", "report", "pdf-review"} <= found
 
     def test_every_command_is_classified(self):
         """A new command must be given a notebook path, or declared not to need one."""
@@ -480,18 +488,30 @@ class TestEveryCommandHasANotebookPath:
 
     @pytest.mark.parametrize("command,symbol", sorted(COMMAND_SURFACES.items()))
     def test_the_notebook_reaches_the_capability(self, command, symbol):
-        source = self.notebook_code()
+        notebook = COMMAND_NOTEBOOKS.get(command, NOTEBOOK)
+        source = self.notebook_code(notebook)
         assert re.search(rf"\b{re.escape(symbol)}\b", source), (
-            f"`deid-lab {command}` has no notebook path: the notebook never "
+            f"`deid-lab {command}` has no notebook path: {notebook.name} never "
             f"mentions {symbol}"
         )
+
+    def test_each_command_notebook_is_a_real_command_and_file(self):
+        for command, notebook in COMMAND_NOTEBOOKS.items():
+            assert command in COMMAND_SURFACES, command
+            assert notebook.exists(), notebook.name
+
+    def test_the_pdf_review_is_reached_from_its_own_notebook(self):
+        """The mapping is load-bearing: the DICOM notebook does not reach the
+        PDF review, so looking there would fail."""
+        assert not re.search(r"\bPdfReviewRunner\b", self.notebook_code(NOTEBOOK))
 
     def test_the_symbol_is_real(self):
         """A typo in COMMAND_SURFACES would pass by matching nothing useful."""
         import deid_lab.audit.logger as audit_logger
+        import deid_lab.pdf.runner as pdf_runner_module
         import deid_lab.runner.runner as runner_module
 
-        modules = (audit_logger, runner_module)
+        modules = (audit_logger, runner_module, pdf_runner_module)
         for symbol in set(COMMAND_SURFACES.values()):
             assert any(hasattr(m, symbol) for m in modules), (
                 f"{symbol} is not exported by any module this test knows"

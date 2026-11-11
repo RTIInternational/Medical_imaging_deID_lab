@@ -1,15 +1,19 @@
-"""``tools/pdf_review.py`` and :mod:`deid_lab.pdf.command` -- the PDF review's
+"""``deid-lab pdf-review`` and :mod:`deid_lab.pdf.command` -- the PDF review's
 dry run (preflight and counts) and its run.
 
 The logic moved into the package in 6-1 (``dry_run``, ``review``,
 ``predict``, ``count_attachments``, ``write_empty_ledgers``,
-``format_counts``); the tool is the argument parser in front of it. What
-neither may ever do: print a path, a file name or anything read from a
-document, or load a model in a dry run.
+``format_counts``); 6-3 put the click command in front of it and retired
+``tools/pdf_review.py``, whose tests these were -- every behaviour they
+pinned, now through the command. What neither may ever do: print a path, a
+file name or anything read from a document, or load a model in a dry run.
+
+The command is driven in-process with click's ``CliRunner``. In the helpers
+below the first element of an argument list is the input (``--input``), as
+it was the tool's positional argument; the rest are the command's options.
 """
 from __future__ import annotations
 
-import importlib.util
 import logging
 import pathlib
 import re
@@ -23,17 +27,41 @@ pytest.importorskip("reportlab")
 
 import pdf_corpus  # noqa: E402
 
+from click.testing import CliRunner  # noqa: E402
+
+from deid_lab import cli  # noqa: E402
 from deid_lab.pdf import command, memory  # noqa: E402
 
-TOOL = pathlib.Path(__file__).resolve().parents[1] / "tools" / "pdf_review.py"
+#: The AWS keys' options read the environment (as DICOM's do); a machine
+#: that has them set must not change what these tests build.
+NO_AWS = {"AWS_ACCESS_KEY_ID": None, "AWS_SECRET_ACCESS_KEY": None}
 
 
-@pytest.fixture(scope="module")
-def tool():
-    spec = importlib.util.spec_from_file_location("pdf_review_tool", TOOL)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def _command(argv):
+    """``pdf-review --input <argv[0]> <argv[1:]>``."""
+    argv = [str(a) for a in argv]
+    return ["pdf-review", "--input", argv[0], *argv[1:]]
+
+
+class _Built(Exception):
+    """Raised by the stand-ins below once the command has built its config."""
+
+
+def config_from_args(argv):
+    """The :class:`PdfReviewConfig` the command builds from *argv* -- caught
+    as it is handed to the dry run or the run, which then do nothing."""
+    seen = {}
+
+    def capture(cfg, **_kwargs):
+        seen["cfg"] = cfg
+        raise _Built
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cli, "dry_run", capture)
+        patch.setattr(cli, "review", capture)
+        result = CliRunner(env=NO_AWS).invoke(cli.cli, _command(argv))
+    assert isinstance(result.exception, _Built), result.output
+    return seen["cfg"]
 
 
 @pytest.fixture(autouse=True)
@@ -55,10 +83,13 @@ def batch(synth, tmp_path):
     return source, tmp_path / "review", manifest
 
 
-def _run(tool, capsys, *argv):
-    code = tool.main([str(a) for a in argv])
-    captured = capsys.readouterr()
-    return code, captured.out, captured.err
+def _run(*argv):
+    """``(exit status, stdout, stderr)`` of the command. An exception the
+    command did not turn into an exit status is raised, never read as 1."""
+    result = CliRunner(env=NO_AWS).invoke(cli.cli, _command(argv))
+    if result.exception is not None and not isinstance(result.exception, SystemExit):
+        raise result.exception
+    return result.exit_code, result.stdout, result.stderr
 
 
 def _names(folder: pathlib.Path):
@@ -69,12 +100,12 @@ def _names(folder: pathlib.Path):
 
 
 class TestTheDryRun:
-    def test_it_counts_what_it_found_and_selected(self, tool, batch, capsys):
+    def test_it_counts_what_it_found_and_selected(self, batch, capsys):
         source, review, manifest = batch
-        code, out, _err = _run(tool, capsys, source, "--review-dir", review)
+        code, out, _err = _run(source, "--review-dir", review)
         assert code == 0, out
-        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir",
-                                                     str(review)]))
+        counts = command.dry_run(config_from_args([str(source), "--review-dir",
+                                                str(review)]))
         units = len(manifest["documents"])
         assert counts["discovery"]["listed"] == units + 1          # + manifest.json
         assert counts["discovery"]["not_pdf_or_archive"] == 1
@@ -93,15 +124,15 @@ class TestTheDryRun:
         assert counts["census"]["will_not_open"] == 2
         assert counts["census"]["in_archives"] == 3
 
-    def test_it_says_what_cannot_be_clean_before_scanning(self, tool, batch, capsys):
+    def test_it_says_what_cannot_be_clean_before_scanning(self, batch, capsys):
         source, review, manifest = batch
-        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir",
-                                                     str(review)]))
+        counts = command.dry_run(config_from_args([str(source), "--review-dir",
+                                                str(review)]))
         before = counts.get("before_scanning")
         assert before == {"can_be_complete": counts["census"]["documents_opened"],
                           "cannot_be_complete": 3, "reason_corrupt": 1,
                           "reason_encrypted": 1, "reason_not_pdf": 1}
-        limited = command.dry_run(tool.config_from_args([
+        limited = command.dry_run(config_from_args([
             str(source), "--review-dir", str(review), "--max-pages-per-document", "1",
             "--no-annotation-scan"]))["before_scanning"]
         assert limited["can_be_complete"] == 0
@@ -109,41 +140,41 @@ class TestTheDryRun:
         assert limited.get("reason_page_limit") == sum(
             1 for d in manifest["documents"]
             if d["is_pdf"] and not d["expected_error"] and len(d["pages"]) > 1) > 0
-        code, out, _err = _run(tool, capsys, source, "--review-dir", review)
+        code, out, _err = _run(source, "--review-dir", review)
         assert "before_scanning:" in out and "cannot_be_complete" in out
 
-    def test_pypdf_failing_alone_cannot_be_complete(self, tool, synth, tmp_path):
+    def test_pypdf_failing_alone_cannot_be_complete(self, synth, tmp_path):
         folder, _ = synth
         source = tmp_path / "in"
         source.mkdir()
         (source / "a.pdf").write_bytes(
             pdf_corpus.tail_cut((folder / "s1_baseline.pdf").read_bytes()))
-        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir",
-                                                     str(tmp_path / "review")]))
+        counts = command.dry_run(config_from_args([str(source), "--review-dir",
+                                                str(tmp_path / "review")]))
         assert counts["census"]["metadata_unreadable"] == 1
         assert counts["before_scanning"] == {"can_be_complete": 0, "cannot_be_complete": 1,
                                              "reason_metadata_unreadable": 1}
 
-    def test_the_page_limit_reaches_the_census(self, tool, batch):
+    def test_the_page_limit_reaches_the_census(self, batch):
         source, review, _ = batch
-        counts = command.dry_run(tool.config_from_args([
+        counts = command.dry_run(config_from_args([
             str(source), "--review-dir", str(review), "--max-pages-per-document", "1"]))
         assert counts["census"]["pages_within_limit"] == counts["census"]["documents_opened"]
         assert counts["census"]["documents_cut_by_limit"] > 0
         assert "page-limit-cuts-documents" in {f.check for f in counts["report"].findings}
         assert not (review / ".deid_pdf_work").exists()
 
-    def test_the_file_limit_reaches_the_census(self, tool, batch):
+    def test_the_file_limit_reaches_the_census(self, batch):
         source, review, _ = batch
-        counts = command.dry_run(tool.config_from_args([
+        counts = command.dry_run(config_from_args([
             str(source), "--review-dir", str(review), "--max-file-bytes", "2000"]))
         assert counts["census"]["over_size_limit"] > 0
         assert "documents-over-size-limit" in {f.check for f in counts["report"].findings}
 
-    def test_the_selection_is_the_configs(self, tool, batch):
+    def test_the_selection_is_the_configs(self, batch):
         source, review, _ = batch
-        cfg = tool.config_from_args([str(source), "--review-dir", str(review),
-                                     "--path-filter", "s9_", "--max-files", "2"])
+        cfg = config_from_args([str(source), "--review-dir", str(review),
+                                "--path-filter", "s9_", "--max-files", "2"])
         counts = command.dry_run(cfg)
         assert counts["discovery"]["matched"] == 3
         assert counts["selected"] == {"pdf": 2, "units": 2}
@@ -154,44 +185,58 @@ class TestTheDryRun:
         assert [pathlib.Path(u.key).name for u in chosen.units] == [
             "s9_owner_only.pdf", "s9_truncated.pdf"]
 
-    def test_discovery_and_selection_are_the_runners(self, tool):
-        """5-6: the tool no longer has its own -- the dry run and the run
-        cannot select different files. Nor has the package's command (6-1)."""
-        for module in (tool, command):
+    def test_discovery_and_selection_are_the_runners(self):
+        """5-6: neither the command line nor the package's command has its
+        own -- the dry run and the run cannot select different files."""
+        for module in (cli, command):
             assert not hasattr(module, "discover") and not hasattr(module, "select")
 
-    def test_the_tool_is_only_a_parser(self, tool):
-        """6-1: what each mode does is :mod:`deid_lab.pdf.command`'s -- the
-        tool calls the package's functions, not copies of them."""
+    def test_the_command_is_only_a_surface(self):
+        """6-1/6-3: what each mode does is :mod:`deid_lab.pdf.command`'s --
+        the click command calls the package's functions, not copies."""
         for name in ("dry_run", "review", "format_counts"):
-            assert getattr(tool, name) is getattr(command, name), name
+            assert getattr(cli, name) is getattr(command, name), name
         for name in ("predict", "count_attachments", "write_empty_ledgers"):
-            assert not hasattr(tool, name), name
+            assert not hasattr(cli, name), name
 
-    def test_an_error_is_exit_one(self, tool, batch, capsys):
+    def test_the_tool_is_retired(self):
+        """Decided 2026-11-06: ``deid-lab pdf-review`` is the only PDF
+        command line."""
+        assert not (pathlib.Path(__file__).resolve().parents[1] / "tools"
+                    / "pdf_review.py").exists()
+
+    def test_a_usage_error_names_nothing(self, batch):
+        """click's own errors: the bad value is named, never the input."""
         source, review, _ = batch
-        code, out, _err = _run(tool, capsys, source, "--review-dir", review, "--dpi", "10")
+        code, out, err = _run(source, "--review-dir", review, "--dpi", "two hundred")
+        assert code == 2 and "--dpi" in out + err
+        for name in _names(source):
+            assert name not in out + err, name
+
+    def test_an_error_is_exit_one(self, batch, capsys):
+        source, review, _ = batch
+        code, out, _err = _run(source, "--review-dir", review, "--dpi", "10")
         assert code == 1
         assert "invalid-dpi" in out
 
-    def test_an_input_that_is_not_a_folder_is_reported_not_listed(self, tool, tmp_path,
+    def test_an_input_that_is_not_a_folder_is_reported_not_listed(self, tmp_path,
                                                                   capsys):
-        code, out, _err = _run(tool, capsys, tmp_path / "nowhere", "--review-dir",
+        code, out, _err = _run(tmp_path / "nowhere", "--review-dir",
                                tmp_path / "review")
         assert code == 1
         assert "input-not-a-folder" in out and "discovery:" not in out
 
-    def test_nothing_names_a_file(self, tool, batch, capsys, caplog):
+    def test_nothing_names_a_file(self, batch, capsys, caplog):
         source, review, _ = batch
         caplog.set_level(logging.DEBUG)
-        code, out, err = _run(tool, capsys, source, "--review-dir", review,
+        code, out, err = _run(source, "--review-dir", review,
                               "--path-filter", "nothing-matches-this")
-        _run(tool, capsys, source, "--review-dir", review)
+        _run(source, "--review-dir", review)
         logged = "\n".join(r.getMessage() for r in caplog.records)
         for name in _names(source):
             assert name not in out and name not in err and name not in logged, name
 
-    def test_no_model_is_built(self, tool, batch, monkeypatch):
+    def test_no_model_is_built(self, batch, monkeypatch):
         import deid_lab.redaction.ocr_pii as ocr_mod
 
         def explode(*_args, **_kwargs):
@@ -200,18 +245,18 @@ class TestTheDryRun:
         monkeypatch.setattr(ocr_mod.OCREngine, "__init__", explode)
         monkeypatch.setattr(ocr_mod.PIIDetector, "__init__", explode)
         source, review, _ = batch
-        command.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
+        command.dry_run(config_from_args([str(source), "--review-dir", str(review)]))
 
 
 class TestTheAudit:
     """5-7: what the run's audit would record at its start -- the keys, and
     the environment -- printed without writing an audit."""
 
-    def test_the_run_start_keys_and_the_environment(self, tool, batch, capsys):
+    def test_the_run_start_keys_and_the_environment(self, batch, capsys):
         from deid_lab.pdf.review_audit import run_start_record
 
         source, review, _ = batch
-        cfg = tool.config_from_args([str(source), "--review-dir", str(review)])
+        cfg = config_from_args([str(source), "--review-dir", str(review)])
         counts = command.dry_run(cfg)
         assert counts["audit_run_start"] == sorted(run_start_record(cfg, unit_keys=[]))
         assert {"page_limit", "threads", "versions", "memory_policy"} <= set(
@@ -219,13 +264,13 @@ class TestTheAudit:
         env = counts["environment"]
         assert {"python", "pypdf", "pdfium", "torch", "paddleocr", "gliner", "cpu_count",
                 "omp_num_threads", "torch_threads", "memory_available_gb"} <= set(env)
-        code, out, _err = _run(tool, capsys, source, "--review-dir", review)
+        code, out, _err = _run(source, "--review-dir", review)
         assert "environment:" in out and "audit run_start keys:" in out
         assert "page_limit" in out
         assert not list(review.glob("*audit*")), "a dry run writes no audit"
 
-    def test_the_environment_without_an_input(self, tool, tmp_path, capsys):
-        code, out, _err = _run(tool, capsys, tmp_path / "nowhere", "--review-dir",
+    def test_the_environment_without_an_input(self, tmp_path, capsys):
+        code, out, _err = _run(tmp_path / "nowhere", "--review-dir",
                                tmp_path / "review")
         assert code == 1 and "environment:" in out and "audit run_start keys:" not in out
 
@@ -249,24 +294,24 @@ class TestCountingAttachments:
         (source / "Doe_plain.pdf").write_bytes(tiny_pdf("plain"))
         return source, tmp_path / "review"
 
-    def test_off_by_default(self, tool, folder):
+    def test_off_by_default(self, folder):
         source, review = folder
-        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
+        counts = command.dry_run(config_from_args([str(source), "--review-dir", str(review)]))
         assert "attachments" not in counts and "not_scanned" not in counts
 
-    def test_attachments_are_counted_by_kind_and_status(self, tool, folder):
+    def test_attachments_are_counted_by_kind_and_status(self, folder):
         source, review = folder
-        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]),
-                              attachments=True)
+        counts = command.dry_run(config_from_args([str(source), "--review-dir", str(review)]),
+                                 attachments=True)
         assert counts["attachments"] == {"documents_read": 4, "archive_ok": 1,
                                          "entry_not_pdf": 2, "pdf_ok": 2}
         assert counts["not_scanned"] == {"attachment_contents": 2}
         assert not (review / ".deid_pdf_work").exists()
 
-    def test_the_flag_names_nothing(self, tool, folder, capsys, caplog):
+    def test_the_flag_names_nothing(self, folder, capsys, caplog):
         source, review = folder
         caplog.set_level(logging.DEBUG)
-        code, out, err = _run(tool, capsys, source, "--review-dir", review,
+        code, out, err = _run(source, "--review-dir", review,
                               "--count-attachments")
         assert code == 0, out
         assert "attachments:" in out and "not_scanned:" in out and "pdf_ok" in out
@@ -275,10 +320,10 @@ class TestCountingAttachments:
                                       "Jane_Doe_note"}:
             assert name not in out and name not in err and name not in logged, name
 
-    def test_the_flag_is_not_a_setting(self, tool, tmp_path):
+    def test_the_flag_is_not_a_setting(self, tmp_path):
         from deid_lab.pdf.config import PdfReviewConfig
 
-        cfg = tool.config_from_args(["in", "--review-dir", str(tmp_path), "--count-attachments"])
+        cfg = config_from_args(["in", "--review-dir", str(tmp_path), "--count-attachments"])
         assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")
 
 
@@ -286,28 +331,28 @@ class TestTheLedgers:
     """5-4: the six ledgers' column counts, and ``--ledgers-dry-run``, which
     writes them -- headers only -- the way the run will and removes them."""
 
-    def test_the_column_counts_are_printed_and_nothing_is_written(self, tool, batch, capsys):
+    def test_the_column_counts_are_printed_and_nothing_is_written(self, batch, capsys):
         from deid_lab.pdf.ledgers import DOCUMENT_COLUMNS, LEDGER_COLUMNS, PAGE_COLUMNS
 
         source, review, _ = batch
-        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir", str(review)]))
+        counts = command.dry_run(config_from_args([str(source), "--review-dir", str(review)]))
         assert counts["ledgers"] == {name: len(c) for name, c in LEDGER_COLUMNS.items()}
         assert counts["ledgers"]["documents"] == len(DOCUMENT_COLUMNS)
         assert counts["ledgers"]["pages"] == len(PAGE_COLUMNS)
         assert "ledgers_written" not in counts
-        code, out, _err = _run(tool, capsys, source, "--review-dir", review)
+        code, out, _err = _run(source, "--review-dir", review)
         assert "ledgers:" in out and "ledgers_written:" not in out
         assert not list(review.rglob("*.csv"))
 
-    def test_the_dry_run_writes_all_six_and_leaves_nothing(self, tool, batch, capsys, caplog):
+    def test_the_dry_run_writes_all_six_and_leaves_nothing(self, batch, capsys, caplog):
         source, review, _ = batch
         caplog.set_level(logging.DEBUG)
-        code, out, err = _run(tool, capsys, source, "--review-dir", review,
+        code, out, err = _run(source, "--review-dir", review,
                               "--ledgers-dry-run")
         assert code == 0, out
         assert "ledgers_written:" in out
-        counts = command.dry_run(tool.config_from_args([str(source), "--review-dir",
-                                                     str(review)]), ledgers=True)
+        counts = command.dry_run(config_from_args([str(source), "--review-dir",
+                                                str(review)]), ledgers=True)
         assert counts["ledgers_written"] == counts["ledgers"]
         assert len(counts["ledgers_written"]) == 6
         assert not list(review.rglob("*.csv"))
@@ -316,24 +361,24 @@ class TestTheLedgers:
         for name in _names(source):
             assert name not in out and name not in err and name not in logged, name
 
-    def test_it_needs_no_input(self, tool, tmp_path):
-        counts = command.dry_run(tool.config_from_args([str(tmp_path / "nowhere"), "--review-dir",
-                                                     str(tmp_path / "review")]), ledgers=True)
+    def test_it_needs_no_input(self, tmp_path):
+        counts = command.dry_run(config_from_args([str(tmp_path / "nowhere"), "--review-dir",
+                                                str(tmp_path / "review")]), ledgers=True)
         assert len(counts["ledgers_written"]) == 6
 
-    def test_not_inside_a_checkout(self, tool, tmp_path):
+    def test_not_inside_a_checkout(self, tmp_path):
         repo = tmp_path / "repo"
         (repo / ".git").mkdir(parents=True)
         try:
-            counts = command.dry_run(tool.config_from_args([str(tmp_path), "--review-dir",
-                                                         str(repo / "review")]), ledgers=True)
+            counts = command.dry_run(config_from_args([str(tmp_path), "--review-dir",
+                                                    str(repo / "review")]), ledgers=True)
         except Exception as exc:  # noqa: BLE001 -- a report is owed, not a traceback
             pytest.fail(f"the dry run tried to write inside the checkout ({type(exc).__name__})")
         assert "review-dir-in-repository" in {f.check for f in counts["report"].errors}
         assert "ledgers_written" not in counts
         assert not (repo / "review").exists()
 
-    def test_a_ledger_that_is_not_its_header_alone_is_an_error(self, tool, tmp_path,
+    def test_a_ledger_that_is_not_its_header_alone_is_an_error(self, tmp_path,
                                                                monkeypatch):
         from deid_lab.pdf.ledgers import LEDGER_COLUMNS
 
@@ -343,10 +388,10 @@ class TestTheLedgers:
             command.write_empty_ledgers(tmp_path / "review")
         assert not (tmp_path / "review" / ".deid_pdf_work").exists()
 
-    def test_the_flag_is_not_a_setting(self, tool, tmp_path):
+    def test_the_flag_is_not_a_setting(self, tmp_path):
         from deid_lab.pdf.config import PdfReviewConfig
 
-        cfg = tool.config_from_args(["in", "--review-dir", str(tmp_path), "--ledgers-dry-run"])
+        cfg = config_from_args(["in", "--review-dir", str(tmp_path), "--ledgers-dry-run"])
         assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")
 
 
@@ -356,9 +401,9 @@ class TestTheRun:
 
     ARGS = ("--no-gliner", "--no-image-scan", "--dpi", "72")
 
-    def test_it_writes_the_ledgers_and_prints_counts(self, tool, batch, capsys):
+    def test_it_writes_the_ledgers_and_prints_counts(self, batch, capsys):
         source, review, _ = batch
-        code, out, err = _run(tool, capsys, source, "--review-dir", review, "--run",
+        code, out, err = _run(source, "--review-dir", review, "--run",
                               *self.ARGS)
         assert code == 0, out
         assert "run:" in out and "run ID:" in out and "written in the review folder:" in out
@@ -374,20 +419,20 @@ class TestTheRun:
             assert name not in out and name not in err, name
         assert str(review) not in out
 
-    def test_the_run_and_the_dry_run_select_the_same(self, tool, batch):
+    def test_the_run_and_the_dry_run_select_the_same(self, batch):
         source, review, _ = batch
         argv = [str(source), "--review-dir", str(review), "--path-filter", "s9_", *self.ARGS]
-        ran = command.review(tool.config_from_args(argv))
-        dry = command.dry_run(tool.config_from_args(argv))
+        ran = command.review(config_from_args(argv))
+        dry = command.dry_run(config_from_args(argv))
         assert ran["selected"]["units"] == dry["selected"]["units"] == 3
         assert ran["run"]["documents"] == 3 and ran["run"]["errors"] == 2
 
-    def test_not_inside_a_git_checkout(self, tool, batch, capsys):
+    def test_not_inside_a_git_checkout(self, batch, capsys):
         source, _review, _ = batch
-        inside = pathlib.Path(__file__).resolve().parents[1] / "tests" / "tool_run_out"
+        inside = pathlib.Path(__file__).resolve().parents[1] / "tests" / "command_run_out"
         assert not inside.exists()
         try:
-            code, out, _err = _run(tool, capsys, source, "--review-dir", inside, "--run",
+            code, out, _err = _run(source, "--review-dir", inside, "--run",
                                    *self.ARGS)
             assert code == 1 and "review-dir-in-repository" in out and "run:" not in out
             assert "stopped by preflight check(s) review-dir-in-repository" in out
@@ -396,54 +441,54 @@ class TestTheRun:
             if inside.exists():
                 shutil.rmtree(inside)
 
-    def test_an_input_that_is_not_a_folder_stops_the_run(self, tool, tmp_path, capsys):
+    def test_an_input_that_is_not_a_folder_stops_the_run(self, tmp_path, capsys):
         """Without ``--strict`` too: there is nothing to list, so every
         preflight error is what stopped it -- no discovery, no review folder."""
         argv = [str(tmp_path / "nowhere"), "--review-dir", str(tmp_path / "review"), "--run",
                 *self.ARGS]
         try:
-            counts = command.review(tool.config_from_args(argv))
+            counts = command.review(config_from_args(argv))
         except Exception as exc:  # noqa: BLE001 -- the failure this test exists to name
             pytest.fail(f"the run started on an input it cannot list ({type(exc).__name__})")
         assert counts.get("stopped_by") == ["input-not-a-folder"]
         assert "discovery" not in counts and "run" not in counts
-        code, out, _err = _run(tool, capsys, *argv)
+        code, out, _err = _run(*argv)
         assert code == 1 and "discovery:" not in out
         assert "run not started: stopped by preflight check(s) input-not-a-folder" in out
         assert not (tmp_path / "review").exists()
 
-    def test_resume_finishes_the_run_or_names_what_changed(self, tool, batch, capsys):
+    def test_resume_finishes_the_run_or_names_what_changed(self, batch, capsys):
         """5-8: ``--resume <run_id>`` with the same settings is the same run;
         a changed setting is refused by name, exit 1, no traceback."""
         source, review, _ = batch
         argv = [str(source), "--review-dir", str(review), "--run", "--path-filter", "s1_",
                 *self.ARGS]
-        first = command.review(tool.config_from_args(argv))
-        code, out, _err = _run(tool, capsys, *argv, "--resume", first["run_id"])
+        first = command.review(config_from_args(argv))
+        code, out, _err = _run(*argv, "--resume", first["run_id"])
         assert code == 0, out
         assert f"run ID: {first['run_id']}" in out
-        code, out, _err = _run(tool, capsys, *argv[:-1], "100", "--resume", first["run_id"])
+        code, out, _err = _run(*argv[:-1], "100", "--resume", first["run_id"])
         assert code == 1 and "resume refused:" in out and "dpi" in out
 
-    def test_strict_refuses_on_a_preflight_error(self, tool, batch, capsys):
+    def test_strict_refuses_on_a_preflight_error(self, batch, capsys):
         source, review, _ = batch
-        code, out, _err = _run(tool, capsys, source, "--review-dir", review, "--run",
+        code, out, _err = _run(source, "--review-dir", review, "--run",
                                "--strict", "--max-pages-per-document", "0", *self.ARGS)
         assert code == 1 and "invalid-page-limit" in out and "run:" not in out
         assert "run not started: stopped by preflight check(s) invalid-page-limit" in out
         assert not list(review.glob("*_documents.csv"))
 
-    def test_strict_refuses_on_a_census_error(self, tool, batch, capsys):
+    def test_strict_refuses_on_a_census_error(self, batch, capsys):
         source, review, _ = batch
-        code, out, _err = _run(tool, capsys, source, "--review-dir", review, "--run",
+        code, out, _err = _run(source, "--review-dir", review, "--run",
                                "--strict", "--path-filter", "matches_nothing", *self.ARGS)
         assert code == 1 and "run:" not in out
         assert "run not started: stopped by preflight check(s) empty-selection" in out
         assert not list(review.glob("*_documents.csv"))
 
-    def test_without_strict_another_error_does_not_stop_the_run(self, tool, batch, capsys):
+    def test_without_strict_another_error_does_not_stop_the_run(self, batch, capsys):
         source, review, _ = batch
-        code, out, _err = _run(tool, capsys, source, "--review-dir", review, "--run",
+        code, out, _err = _run(source, "--review-dir", review, "--run",
                                "--max-pages-per-document", "0", *self.ARGS)
         assert "invalid-page-limit" in out and "run:" in out and code == 1
         assert "run not started" not in out
@@ -454,10 +499,10 @@ class TestTheRun:
         ("a pattern that does not compile", "pattern-file-unusable"),
     ])
     def test_errors_that_make_clean_meaningless_stop_it_strict_or_not(
-            self, tool, batch, capsys, problem, check):
+            self, batch, capsys, problem, check):
         """Decided 2026-11-02: no PII detector, a pattern file that fails to
         load, an output folder in a git checkout -- each stops ``--run``
-        without ``--strict``, and the tool says which check stopped it."""
+        without ``--strict``, and the command says which check stopped it."""
         source, review, _ = batch
         patterns = review.parent / "patterns.json"
         patterns.write_text({"a pattern file that is not JSON": "{not json",
@@ -469,7 +514,7 @@ class TestTheRun:
             argv.append("--no-builtin-patterns")
         else:
             argv += ["--custom-pii-patterns", patterns]
-        code, out, _err = _run(tool, capsys, *argv)
+        code, out, _err = _run(*argv)
         assert code == 1 and f"[error] {check}" in out
         assert f"run not started: stopped by preflight check(s) {check}" in out
         assert "run:" not in out and not review.exists()
@@ -481,10 +526,10 @@ class TestTheRun:
         assert STOPS_EVERY_RUN == {"review-dir-in-repository", "pattern-file-unusable",
                                    "no-pii-detector"}
 
-    def test_the_flag_is_not_a_setting(self, tool, tmp_path):
+    def test_the_flag_is_not_a_setting(self, tmp_path):
         from deid_lab.pdf.config import PdfReviewConfig
 
-        cfg = tool.config_from_args(["in", "--review-dir", str(tmp_path), "--run"])
+        cfg = config_from_args(["in", "--review-dir", str(tmp_path), "--run"])
         assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")
 
 
@@ -519,18 +564,18 @@ class TestOnS3:
         return FakeS3({f"batch/{name}": (folder / name).read_bytes()
                        for name in ("s1_baseline.pdf", "s3_rotate_flag.pdf", "s8_in.zip")})
 
-    def test_without_census_s3_nothing_is_downloaded(self, tool, client, tmp_path):
-        cfg = tool.config_from_args(["s3://bucket/batch/", "--review-dir",
-                                     str(tmp_path / "review")])
+    def test_without_census_s3_nothing_is_downloaded(self, client, tmp_path):
+        cfg = config_from_args(["s3://bucket/batch/", "--review-dir",
+                                str(tmp_path / "review")])
         counts = command.dry_run(cfg, s3_client=client)
         assert [r for _k, r in client.calls if r is None] == []
         assert "census" not in counts
         assert [f.check for f in counts["report"].findings] == ["census-skipped"]
         assert counts["selected"]["units"] == 3
 
-    def test_with_census_s3_the_pages_are_counted(self, tool, client, tmp_path):
-        cfg = tool.config_from_args(["s3://bucket/batch/", "--review-dir",
-                                     str(tmp_path / "review"), "--census-s3"])
+    def test_with_census_s3_the_pages_are_counted(self, client, tmp_path):
+        cfg = config_from_args(["s3://bucket/batch/", "--review-dir",
+                                str(tmp_path / "review"), "--census-s3"])
         counts = command.dry_run(cfg, s3_client=client)
         assert sorted(k for k, r in client.calls if r is None) == sorted(client.objects)
         assert counts["census"]["documents_opened"] == 3
@@ -539,12 +584,13 @@ class TestOnS3:
 
 
 class TestTheArguments:
-    def test_every_flag_reaches_the_config(self, tool, tmp_path):
-        cfg = tool.config_from_args([
-            "s3://bucket/prefix/", "--review-dir", str(tmp_path), "--exclude-dir", "/x/",
-            "--no-probe", "--io-workers", "8", "--path-filter", "a", "--path-filter", "b",
-            "--any-filter", "--start-index", "1", "--max-files", "2", "--file-indices",
-            "0,1", "--aws-region", "eu-west-1", "--census-s3", "--resume", "r",
+    def test_every_flag_reaches_the_config(self, tmp_path):
+        cfg = config_from_args([
+       "s3://bucket/prefix/", "--review-dir", str(tmp_path), "--exclude-dir", "/x/",
+            "--no-probe-magic", "--io-workers", "8", "--path-filter", "a", "--path-filter", "b",
+            "--require-any-filter", "--start-index", "1", "--max-files", "2", "--file-indices",
+            "0,1", "--aws-access-key-id", "AKIDEXAMPLE", "--aws-secret-access-key", "s3cr3t",
+            "--aws-region", "eu-west-1", "--census-s3", "--resume", "r",
             "--no-image-scan", "--no-text-layer-scan", "--no-metadata-scan",
             "--no-annotation-scan", "--dpi", "300", "--detect-all-text", "--no-lean",
             "--no-gliner", "--no-builtin-patterns", "--custom-pii-patterns", "p.json",
@@ -556,6 +602,7 @@ class TestTheArguments:
         assert (cfg.exclude_dir, cfg.probe_magic, cfg.io_workers) == ("/x/", False, 8)
         assert cfg.selection() == {"terms": ("a", "b"), "require_all": False,
                                    "start_index": 1, "max_files": 2, "indices": "0,1"}
+        assert (cfg.aws_access_key_id, cfg.aws_secret_access_key) == ("AKIDEXAMPLE", "s3cr3t")
         assert (cfg.aws_region, cfg.census_s3, cfg.resume) == ("eu-west-1", True, "r")
         assert cfg.scans() == dict.fromkeys(cfg.scans(), False)
         assert (cfg.dpi, cfg.detect_all_text, cfg.lean, cfg.use_gliner,
@@ -565,8 +612,41 @@ class TestTheArguments:
                 cfg.max_pages_per_document, cfg.max_file_bytes, cfg.write_page_images,
                 cfg.strict) == (2, 4, 3, 5, 1000, True, True)
 
-    def test_the_defaults_are_the_configs(self, tool, tmp_path):
+    def test_the_defaults_are_the_configs(self, tmp_path):
         from deid_lab.pdf.config import PdfReviewConfig
 
-        cfg = tool.config_from_args(["in", "--review-dir", str(tmp_path)])
+        cfg = config_from_args(["in", "--review-dir", str(tmp_path)])
         assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")
+
+    def test_every_switch_turns_back_on(self, tmp_path):
+        """The ``--x`` half of each pair: the default restated explicitly is
+        the default."""
+        from deid_lab.pdf.config import PdfReviewConfig
+
+        cfg = config_from_args([
+            "in", "--review-dir", str(tmp_path), "--probe-magic", "--require-all-filters",
+            "--no-census-s3", "--image-scan", "--text-layer-scan", "--metadata-scan",
+            "--annotation-scan", "--pii-only", "--lean", "--use-gliner",
+            "--use-builtin-patterns", "--no-write-page-images", "--no-strict"])
+        assert cfg == PdfReviewConfig(review_dir=str(tmp_path), input_path="in")
+
+    def test_the_aws_keys_come_from_the_environment(self, tmp_path, monkeypatch):
+        """As DICOM's do: the options read ``AWS_ACCESS_KEY_ID`` and
+        ``AWS_SECRET_ACCESS_KEY`` when not given."""
+        seen = {}
+
+        def capture(cfg, **_kwargs):
+            seen["cfg"] = cfg
+            raise _Built
+
+        monkeypatch.setattr(cli, "dry_run", capture)
+        CliRunner(env={"AWS_ACCESS_KEY_ID": "AKIDENV", "AWS_SECRET_ACCESS_KEY": "envsecret"}
+                  ).invoke(cli.cli, _command(["in", "--review-dir", str(tmp_path)]))
+        assert (seen["cfg"].aws_access_key_id, seen["cfg"].aws_secret_access_key) == (
+            "AKIDENV", "envsecret")
+
+    def test_input_is_an_option_and_review_dir_is_required(self, tmp_path):
+        result = CliRunner(env=NO_AWS).invoke(cli.cli, ["pdf-review", str(tmp_path)])
+        assert result.exit_code == 2
+        result = CliRunner(env=NO_AWS).invoke(cli.cli, ["pdf-review", "--input", str(tmp_path)])
+        assert result.exit_code == 2 and "--review-dir" in result.output

@@ -73,15 +73,12 @@ def cli_options() -> set[str]:
 
 
 def pdf_review_options() -> set[str]:
-    """Every long option of ``tools/pdf_review.py`` -- the PDF review's command
-    line, which the README shows beside deid-lab's -- read from its parser."""
-    import importlib.util
+    """Every long option of ``deid-lab pdf-review`` (6-3; ``tools/pdf_review.py``
+    until then), both halves of each switch, read from the click command."""
+    from deid_lab import cli
 
-    spec = importlib.util.spec_from_file_location(
-        "pdf_review_tool_for_docs", PKG_ROOT / "tools" / "pdf_review.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return {o for o in module._parser()._option_string_actions if o.startswith("--")}
+    return {opt for param in cli.cli.commands["pdf-review"].params
+            for opt in (*param.opts, *param.secondary_opts) if opt.startswith("--")}
 
 
 def readme_flags() -> set[str]:
@@ -89,24 +86,16 @@ def readme_flags() -> set[str]:
 
 
 def cli_commands() -> set[str]:
-    """Command names registered on the group, excluding hidden ones."""
-    tree = ast.parse(CLI.read_text(encoding="utf-8"))
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for dec in node.decorator_list:
-            call = dec if isinstance(dec, ast.Call) else None
-            target = call.func if call else dec
-            if getattr(target, "attr", None) != "command":
-                continue
-            hidden = any(
-                kw.arg == "hidden" and getattr(kw.value, "value", False)
-                for kw in (call.keywords if call else [])
-            )
-            if not hidden:
-                found.add(node.name)
-    return found
+    """Command names registered on the group, excluding hidden ones.
+
+    ⚠️ Click's registered names, asked of the group -- not the Python
+    function's name, which is what this read from the AST until 6-3:
+    ``def pdf_review`` is ``deid-lab pdf-review``, and the README shows the
+    second. ``test_surface_equivalence`` asks the group the same way.
+    """
+    from deid_lab import cli
+
+    return {name for name, command in cli.cli.commands.items() if not command.hidden}
 
 
 # ──────────────────────────────────────────────────────────── the options ──
@@ -144,11 +133,14 @@ class TestEveryOptionIsDocumented:
         section = text[start:text.index("\n## ", start)]
         shown = set(re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]+)", section))
         assert {"--run", "--review-dir"} <= shown
-        assert not shown - options, f"not options of tools/pdf_review.py: {shown - options}"
+        assert not shown - options, f"not options of deid-lab pdf-review: {shown - options}"
+        assert "tools/pdf_review.py" not in section, "the tool is retired (6-3)"
 
     def test_every_command_is_documented(self):
         commands = cli_commands()
         assert commands, "no commands found"
+        assert "pdf-review" in commands and "pdf_review" not in commands, (
+            "commands are click's registered names")
         for command in sorted(commands):
             assert f"deid-lab {command}" in readme(), (
                 f"`deid-lab {command}` is not shown anywhere in the README"

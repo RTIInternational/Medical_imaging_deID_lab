@@ -2,7 +2,8 @@
 
 ``@pytest.mark.models``: runs only with ``DEID_MODEL_TESTS=1``. The full
 synthetic set at scanner resolution goes through the command line
-(``tools/pdf_review.py --run --write-page-images``) in a process of its own,
+(``deid-lab pdf-review --run --write-page-images``, as ``python -m
+deid_lab.cli``; ``tools/pdf_review.py`` until 6-3) in a process of its own,
 so its memory peak is its own:
 
 (a) all eight artifacts exist under one run ID -- the four scan CSVs,
@@ -41,7 +42,6 @@ from deid_lab.pdf.render import iter_page_images  # noqa: E402
 pytestmark = pytest.mark.models
 
 PKG_ROOT = pathlib.Path(__file__).resolve().parents[1]
-TOOL = PKG_ROOT / "tools" / "pdf_review.py"
 LEDGERS = ("documents", "pages", "image_scan", "text_layer", "metadata", "annotations")
 #: The sets whose every planted item must be found (S8 repeats S1, S9 is
 #: locked or broken, S11 is the hidden layer, checked in 4b-H).
@@ -88,8 +88,9 @@ def full_run(tmp_path_factory):
     patterns.write_text(json.dumps(PATTERNS), encoding="utf-8")
     review = root / "review"
     proc = subprocess.run(
-        [sys.executable, str(TOOL), str(source), "--review-dir", str(review), "--run",
-         "--write-page-images", "--custom-pii-patterns", str(patterns)],
+        [sys.executable, "-m", "deid_lab.cli", "pdf-review", "--input", str(source),
+         "--review-dir", str(review), "--run", "--write-page-images",
+         "--custom-pii-patterns", str(patterns)],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         env=dict(os.environ), timeout=3600)
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
@@ -247,5 +248,5 @@ def test_the_memory_estimate_is_reported_and_the_peak_stays_under_it(full_run):
     assert estimate == end["memory_estimate_bytes"] > 0
     assert peak is not None and 0 < peak <= estimate, (peak, estimate)
     shown = re.search(r"memory: estimate ([\d.]+) GB, peak ([\d.]+) GB", full_run["stdout"])
-    assert shown, "the tool reports the estimate and the peak"
+    assert shown, "the command reports the estimate and the peak"
     assert float(shown.group(1)) == round(estimate / 1e9, 1)

@@ -882,6 +882,10 @@ class TestSelectionIsReadInOnePlace:
         "PdfReviewConfig.selection": "the PDF pipeline's one reader (5-1)",
         "PdfReviewConfig.__post_init__": "normalises path_filter to a tuple; "
                                          "does not select",
+        "_pdf_review_options": "deid-lab pdf-review's options read the five "
+                               "fields' class defaults to declare them (6-3: "
+                               "default=PdfReviewConfig.<field>, never a "
+                               "literal); a default is not a selection",
     }
 
     def _readers(self, tree):
