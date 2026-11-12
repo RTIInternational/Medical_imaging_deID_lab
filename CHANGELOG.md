@@ -253,6 +253,38 @@ released yet.
     file.
   - `review_audit.memory_estimate` is removed. Check 14, the audit and
     the result all use `PdfReviewConfig.memory_estimate_bytes()`.
+- **PDF review pipeline: a command, a notebook and a progress bar.**
+  - `deid-lab pdf-review` is the PDF review's command line, and
+    `tools/pdf_review.py` is removed. It is a dry run by default -- the
+    preflight and counts, no model loaded -- and `--run` does the review.
+    Its options are spelled as `scan` and `redact` spell theirs:
+    `--input`, `--x` / `--no-x` pairs, the AWS keys from the environment.
+    The old tool's `--no-probe` is now `--no-probe-magic` and its
+    `--any-filter` is `--require-any-filter`. Every `PdfReviewConfig`
+    field has an option, and every default is read from the dataclass; a
+    test holds both. It prints counts, check IDs, the run ID and the
+    run's own file names, and never echoes `--input` or `--review-dir`.
+  - `examples/review_pdfs.ipynb` is the same review as a notebook: one
+    configuration cell naming every setting, the preflight, the plan with
+    what cannot be clean before a page is scanned, the run, and counts by
+    outcome and reason read back from `documents.csv`. It shows no page
+    image; it prints their file names. A test runs every cell with the
+    real models and checks that nothing printed holds a path, a file name
+    of the input or planted PII.
+  - `TqdmPdfObserver` (`pdf/progress.py`) draws a terminal bar during a
+    run: pages done against the census's page count, and documents.csv
+    rows written. Counts only. `--run` and the notebook use it; before
+    this a corpus run printed nothing for about 45 minutes.
+  - The dry run and the run moved from the tool into `pdf/command.py`, so
+    the command and the notebook call the same code.
+  - The README covers installing the three PDF packages in a secure
+    environment, offline from wheels.
+  - Acceptance: on the 76-page public corpus, the command wrote all six
+    ledgers and all 73 page images byte-identical to Phase 5's
+    reference run. Peak memory was 10.4 GB against an estimate of
+    10.9 GB, with the same settings fingerprint. It took 72 s a page
+    against the reference's 37, on a machine with 0.7 GB of memory free
+    at the start.
 
 ### Fixed
 

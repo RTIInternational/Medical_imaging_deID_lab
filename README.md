@@ -52,6 +52,31 @@ The package automatically installs required dependencies:
 - `opencv-python` - Image processing
 - `click` - CLI framework
 - `pydantic` - Data validation
+- `tqdm` - Progress bars
+- `pypdfium2>=5.7,<6` - PDF rendering, text layer, annotations and forms (PDF review)
+- `pypdf>=6.19,<7` - PDF metadata (XMP and the full document information) (PDF review)
+- `cryptography>=3.1` - what `pypdf` decrypts AES-encrypted PDFs with (PDF review)
+
+#### Installing the PDF review in the secure environment
+
+The three PDF packages above are ordinary runtime dependencies in
+`pyproject.toml`, so `pip install -e .` installs them with everything else.
+A secure environment without internet access gets them as wheels: download
+them on a connected machine of the same platform and Python version with
+`pip download "pypdfium2>=5.7,<6" "pypdf>=6.19,<7" "cryptography>=3.1" -d wheels`,
+carry the `wheels` folder across, and install from it with
+`pip install --no-index --find-links wheels pypdfium2 pypdf cryptography`.
+`pypdfium2` and `cryptography` ship platform wheels (pdfium and OpenSSL are
+bundled), so nothing compiles on the secure machine.
+
+Check it with a dry run, which opens and counts every PDF and loads no
+model: `deid-lab pdf-review --input <folder> --review-dir <review folder>`.
+
+⚠️ **Known, and not ours:** importing PaddleOCR (paddle) prints one warning
+line that contains the virtual environment's path, and so does a
+`huggingface_hub` deprecation warning when GLiNER loads. Both come from the
+libraries, before any document is read, and name only the environment; the
+review's own output never carries a path.
 
 ## Quick Start
 

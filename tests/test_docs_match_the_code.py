@@ -40,6 +40,8 @@ CLI = PKG_ROOT / "deid_lab" / "cli.py"
 FOREIGN_FLAGS = {
     "--upgrade", "--use-local", "--repository", "--types", "--user",
     "--no-deps", "--editable", "--channel", "--name", "--file",
+    # pip's offline install of the PDF review's wheels (6-5)
+    "--no-index", "--find-links",
 }
 
 
@@ -201,6 +203,41 @@ class TestThePdfLedgersAreDocumented:
         for start in ("=", "+", "-", "@"):
             assert f"`{start}`" in section
         assert set(FORMULA_STARTS) == {"=", "+", "-", "@", "\t", "\r"}
+
+
+class TestThePdfInstallNotesAreTheProjects:
+    """PDF pipeline 6-5: the secure environment installs from what the README
+    says, often offline from wheels -- so each PDF runtime requirement is
+    named with ``pyproject.toml``'s own pin, and a pin changed there fails
+    here until the README follows."""
+
+    PACKAGES = ("pypdfium2", "pypdf", "cryptography")
+
+    @classmethod
+    def requirements(cls) -> list[str]:
+        import tomllib
+
+        project = tomllib.loads((PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        return [req for req in project["project"]["dependencies"]
+                if re.split(r"[<>=!~ ;\[]", req, maxsplit=1)[0] in cls.PACKAGES]
+
+    def test_the_three_are_runtime_requirements(self):
+        assert len(self.requirements()) == len(self.PACKAGES)
+
+    def test_each_is_named_with_its_pin(self):
+        start = readme().index("#### Installing the PDF review in the secure environment")
+        section = readme()[readme().index("### Install Dependencies"):]
+        section = section[:section.index("\n## ")]
+        assert start > 0
+        for requirement in self.requirements():
+            assert f"`{requirement}`" in section, requirement
+
+    def test_the_offline_install_and_the_paddle_line_are_explained(self):
+        section = readme()[readme().index(
+            "#### Installing the PDF review in the secure environment"):]
+        section = section[:section.index("\n## ")]
+        assert "--no-index" in section and "--find-links" in section
+        assert "paddle" in section and "path" in section
 
 
 class TestTheDetectionSchemaIsDocumented:
