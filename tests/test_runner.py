@@ -926,13 +926,14 @@ class TestTheCliIsOnlyASurface:
         assert "Nothing to process" in result.output
         assert "Processed" not in result.output, "it stopped before the run"
 
-    def test_the_cli_echoes_the_skipped_count(self, recipe, s3):
+    def test_the_cli_echoes_the_skipped_count(self, recipe, s3, tmp_path, monkeypatch):
         """Reported, never silent -- the difference between an empty prefix
         and 4000 unrecognised names."""
         from click.testing import CliRunner
 
         from deid_lab import cli
 
+        monkeypatch.chdir(tmp_path)     # scan writes detected_text_<run_id>.csv here (7-2)
         s3.put_object(Bucket=BUCKET, Key=PREFIX + "a.dcm", Body=dicom_bytes())
         s3.put_object(Bucket=BUCKET, Key=PREFIX + "notes.txt", Body=b"text")
         s3.put_object(Bucket=BUCKET, Key=PREFIX + "more.txt", Body=b"text")
@@ -945,7 +946,8 @@ class TestTheCliIsOnlyASurface:
 
         assert "Skipped 2 non-DICOM files" in result.output
 
-    def test_the_cli_echoes_what_the_path_filter_matched(self, recipe, s3):
+    def test_the_cli_echoes_what_the_path_filter_matched(self, recipe, s3, tmp_path,
+                                                          monkeypatch):
         """#35: --path-filter is applied at listing, so "Found N" counts only
         matching keys -- the narrowing has to be said, or a filter that
         matched the wrong patients reads as a small prefix."""
@@ -953,6 +955,7 @@ class TestTheCliIsOnlyASurface:
 
         from deid_lab import cli
 
+        monkeypatch.chdir(tmp_path)     # scan writes detected_text_<run_id>.csv here (7-2)
         for name in ("p1/a.dcm", "p2/b.dcm", "p3/c.dcm"):
             s3.put_object(Bucket=BUCKET, Key=PREFIX + name, Body=dicom_bytes())
 

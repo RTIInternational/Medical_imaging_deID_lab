@@ -285,6 +285,37 @@ def _restore_library_logging():
         library.handlers[:] = saved[2]
 
 
+#: What ``deid-lab scan`` writes to the working directory when it is given no
+#: ``--pii-output`` (cli.py: ``detected_text_<run_id>.csv``).
+STRAY_SCAN_CSV = "detected_text_*.csv"
+
+
+@pytest.fixture(autouse=True)
+def _no_scan_csv_left_in_the_working_directory():
+    """A test may not leave ``detected_text_*.csv`` where it started (7-2).
+
+    ``scan`` without ``--pii-output`` writes its CSV to the working directory
+    -- by design, and the command is not changed for it. Six tests invoked it
+    from wherever pytest was started, so each full run left about seven of
+    these in the checkout (21 had piled up by Phase 4a and were recycled by
+    hand). They hold detected text, which on real input is PHI, and nothing
+    told anyone. A test that wants the default name runs in a folder of its
+    own: ``monkeypatch.chdir(tmp_path)`` or click's ``isolated_filesystem``.
+
+    The folder is the one the test **started** in: one that moved into a
+    temporary folder is allowed to write there.
+    """
+    import pathlib
+
+    here = pathlib.Path.cwd()
+    before = set(here.glob(STRAY_SCAN_CSV))
+    yield
+    left = sorted(p.name for p in set(here.glob(STRAY_SCAN_CSV)) - before)
+    assert not left, (
+        f"this test left {len(left)} {STRAY_SCAN_CSV} file(s) in the folder it started "
+        f"in -- run the scan in tmp_path (monkeypatch.chdir, or pass --pii-output)")
+
+
 @pytest.fixture
 def stub_ocr():
     return StubOCR()

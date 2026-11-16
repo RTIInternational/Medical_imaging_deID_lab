@@ -272,13 +272,17 @@ class TestOneRunNamesEverythingAlike:
         ds.InstitutionName = "SOMEWHERE GENERAL"
         write_dataset(ds, source / "a.dcm")
 
-        result = CliRunner().invoke(cli.cli, [
-            "scan", "--recipe", str(recipe), "--input", str(source),
-            "--no-ocr",
-            "--audit", str(tmp_path / "audit"),
-            "--log-dir", str(tmp_path / "logs"),
-            *extra,
-        ])
+        # In a folder of its own: with no --pii-output, scan writes
+        # detected_text_<run_id>.csv to the working directory (7-2).
+        runner = CliRunner()
+        with runner.isolated_filesystem(temp_dir=tmp_path):
+            result = runner.invoke(cli.cli, [
+                "scan", "--recipe", str(recipe), "--input", str(source),
+                "--no-ocr",
+                "--audit", str(tmp_path / "audit"),
+                "--log-dir", str(tmp_path / "logs"),
+                *extra,
+            ])
         assert result.exit_code == 0, result.output
         return result
 
