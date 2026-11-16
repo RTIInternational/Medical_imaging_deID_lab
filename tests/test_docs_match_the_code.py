@@ -209,16 +209,21 @@ class TestThePdfInstallNotesAreTheProjects:
     """PDF pipeline 6-5: the secure environment installs from what the README
     says, often offline from wheels -- so each PDF runtime requirement is
     named with ``pyproject.toml``'s own pin, and a pin changed there fails
-    here until the README follows."""
+    here until the README follows.
+
+    ``dependencies`` is read with a regex rather than ``tomllib``, which is
+    3.11+ -- and 3.10 is a supported interpreter (``test_ci_gates.py`` does the
+    same, for the same reason)."""
 
     PACKAGES = ("pypdfium2", "pypdf", "cryptography")
 
     @classmethod
     def requirements(cls) -> list[str]:
-        import tomllib
-
-        project = tomllib.loads((PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        return [req for req in project["project"]["dependencies"]
+        text = (PKG_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        block = re.search(r"^dependencies\s*=\s*\[(.*?)^\]", text, re.M | re.S)
+        assert block, "dependencies not found in pyproject.toml"
+        declared = re.findall(r'^\s*"([^"]+)"\s*,?\s*$', block.group(1), re.M)
+        return [req for req in declared
                 if re.split(r"[<>=!~ ;\[]", req, maxsplit=1)[0] in cls.PACKAGES]
 
     def test_the_three_are_runtime_requirements(self):
