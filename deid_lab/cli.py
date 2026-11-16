@@ -22,7 +22,10 @@ import click
 from deid_lab import __version__
 from deid_lab.logging_config import configure_logging
 from deid_lab.observer import TqdmObserver
-from deid_lab.pdf.command import dry_run, format_counts, review
+# ⚠️ Not deid_lab.pdf.command: it loads pypdfium2 and pypdf, about a second
+# on every command, DICOM's included (7-1a). pdf_review imports it when it
+# runs. PdfReviewConfig stays -- the options read their defaults from it --
+# and must stay light: tests/test_pdf_review_command.py checks both.
 from deid_lab.pdf.config import PdfReviewConfig
 from deid_lab.pdf.progress import TqdmPdfObserver
 from deid_lab.runner import DeidRunner, RunConfig
@@ -765,12 +768,14 @@ def pdf_review(run, count_attachments, ledgers_dry_run, **settings):
     # ⚠️ Unlike scan and redact, nothing here echoes --input or
     # --review-dir: on this side a path is PHI, and this output gets pasted
     # into tickets. format_counts is the whole of what is printed.
+    from deid_lab.pdf import command    # here, not at the top: see the imports
+
     cfg = PdfReviewConfig(**settings)
     if run:
-        counts = review(cfg, observer=TqdmPdfObserver())
+        counts = command.review(cfg, observer=TqdmPdfObserver())
     else:
-        counts = dry_run(cfg, attachments=count_attachments, ledgers=ledgers_dry_run)
-    click.echo(format_counts(counts))
+        counts = command.dry_run(cfg, attachments=count_attachments, ledgers=ledgers_dry_run)
+    click.echo(command.format_counts(counts))
     if counts["report"].errors or "refused" in counts:
         sys.exit(1)
 

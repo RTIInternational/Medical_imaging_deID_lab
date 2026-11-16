@@ -54,15 +54,11 @@ from typing import Iterable, Iterator, Optional, Tuple, Union
 import numpy as np
 
 from .document import PdfDocumentHandle, PdfErrorKind
-from .geometry import SELF_CHECK_TOLERANCE_PX, PageGeometry, pdfium_disagreement
+from .geometry import DET_LIMIT_MARGIN, SELF_CHECK_TOLERANCE_PX, PageGeometry, \
+    pdfium_disagreement
 from .pages import check_page_numbers
 
 __all__ = ["PageError", "PageImage", "iter_page_images"]
-
-#: Added to the rendered longest side to give PaddleOCR's det_limit_side_len,
-#: as the enhanced OCR path already does: the limit is then never the reason
-#: an image is resized.
-DET_LIMIT_MARGIN = 32
 
 
 @dataclass(frozen=True)

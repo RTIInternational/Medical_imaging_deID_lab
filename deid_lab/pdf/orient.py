@@ -65,9 +65,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from .geometry import DET_LIMIT_MARGIN
 from .memory import on_canvas
 from .ocr_engines import OcrEngineCache
-from .render import DET_LIMIT_MARGIN, PageImage
+from .render import PageImage
 
 __all__ = ["PageOrientation", "orient_page", "upright_pixels"]
 

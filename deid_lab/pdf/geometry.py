@@ -59,6 +59,15 @@ __all__ = ["PageGeometry", "SELF_CHECK_TOLERANCE_PX", "pdfium_disagreement"]
 #: agreement is within half a pixel when the closed form is right.
 SELF_CHECK_TOLERANCE_PX = 1.0
 
+#: Added to the rendered longest side to give PaddleOCR's det_limit_side_len,
+#: as the enhanced OCR path already does: the limit is then never the reason
+#: an image is resized. Used by :mod:`~deid_lab.pdf.render` and
+#: :mod:`~deid_lab.pdf.memory`. ⚠️ Here, not in ``render``, because this module
+#: imports nothing: ``memory`` read it from ``render``, which loads pdfium and
+#: pypdf, and ``pdf.config`` -- imported by every ``deid-lab`` command for the
+#: ``pdf-review`` options' defaults -- imports ``memory`` (7-1a).
+DET_LIMIT_MARGIN = 32
+
 _RIGHT_ANGLES = (0, 90, 180, 270)
 
 

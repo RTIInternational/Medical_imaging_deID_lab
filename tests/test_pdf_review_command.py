@@ -14,10 +14,14 @@ it was the tool's positional argument; the rest are the command's options.
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import pathlib
 import re
 import shutil
+import subprocess
+import sys
 
 import pytest
 
@@ -49,7 +53,10 @@ class _Built(Exception):
 
 def config_from_args(argv):
     """The :class:`PdfReviewConfig` the command builds from *argv* -- caught
-    as it is handed to the dry run or the run, which then do nothing."""
+    as it is handed to the dry run or the run, which then do nothing.
+
+    Patched on :mod:`deid_lab.pdf.command`, where the command looks them up
+    when it runs (7-1a: ``cli`` no longer imports them at import time)."""
     seen = {}
 
     def capture(cfg, **_kwargs):
@@ -57,8 +64,8 @@ def config_from_args(argv):
         raise _Built
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(cli, "dry_run", capture)
-        patch.setattr(cli, "review", capture)
+        patch.setattr(command, "dry_run", capture)
+        patch.setattr(command, "review", capture)
         result = CliRunner(env=NO_AWS).invoke(cli.cli, _command(argv))
     assert isinstance(result.exception, _Built), result.output
     return seen["cfg"]
@@ -191,12 +198,33 @@ class TestTheDryRun:
         for module in (cli, command):
             assert not hasattr(module, "discover") and not hasattr(module, "select")
 
-    def test_the_command_is_only_a_surface(self):
+    def test_the_command_is_only_a_surface(self, tmp_path):
         """6-1/6-3: what each mode does is :mod:`deid_lab.pdf.command`'s --
-        the click command calls the package's functions, not copies."""
-        for name in ("dry_run", "review", "format_counts"):
-            assert getattr(cli, name) is getattr(command, name), name
-        for name in ("predict", "count_attachments", "write_empty_ledgers"):
+        the click command calls the package's functions, not copies. 7-1a:
+        it reaches them through the module when it runs, so ``cli`` holds
+        none of them -- importing it must not load the PDF libraries."""
+        calls = []
+        done = {"report": type("_Report", (), {"errors": ()})()}
+
+        def stand_in(name):
+            def call(*_args, **_kwargs):
+                calls.append(name)
+                return "the counts" if name == "format_counts" else done
+            return call
+
+        with pytest.MonkeyPatch.context() as patch:
+            for name in ("dry_run", "review", "format_counts"):
+                patch.setattr(command, name, stand_in(name))
+            for extra, expected in (([], ["dry_run", "format_counts"]),
+                                    (["--run"], ["review", "format_counts"])):
+                calls.clear()
+                result = CliRunner(env=NO_AWS).invoke(
+                    cli.cli, _command(["in", "--review-dir", tmp_path, *extra]))
+                assert result.exit_code == 0, result.output
+                assert calls == expected, extra
+                assert result.stdout.strip() == "the counts"
+        for name in ("dry_run", "review", "format_counts", "predict", "count_attachments",
+                     "write_empty_ledgers"):
             assert not hasattr(cli, name), name
 
     def test_the_tool_is_retired(self):
@@ -639,7 +667,7 @@ class TestTheArguments:
             seen["cfg"] = cfg
             raise _Built
 
-        monkeypatch.setattr(cli, "dry_run", capture)
+        monkeypatch.setattr(command, "dry_run", capture)
         CliRunner(env={"AWS_ACCESS_KEY_ID": "AKIDENV", "AWS_SECRET_ACCESS_KEY": "envsecret"}
                   ).invoke(cli.cli, _command(["in", "--review-dir", str(tmp_path)]))
         assert (seen["cfg"].aws_access_key_id, seen["cfg"].aws_secret_access_key) == (
@@ -650,3 +678,71 @@ class TestTheArguments:
         assert result.exit_code == 2
         result = CliRunner(env=NO_AWS).invoke(cli.cli, ["pdf-review", "--input", str(tmp_path)])
         assert result.exit_code == 2 and "--review-dir" in result.output
+
+
+class TestTheCommandLineStartsWithoutThePdfLibraries:
+    """7-1a: from Phase 6 until 7-1, ``import deid_lab.cli`` loaded pypdfium2
+    and pypdf -- about a second on every command, DICOM's ``scan`` included.
+    ``pdf-review`` now imports :mod:`deid_lab.pdf.command` when it runs.
+
+    In a process of its own each time: this test module has imported both
+    libraries already, so asking ``sys.modules`` here would prove nothing.
+    """
+
+    PKG_ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+    def _python(self, *argv, cwd):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(self.PKG_ROOT), *filter(None, [os.environ.get("PYTHONPATH")])])
+        env["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run([sys.executable, *argv], cwd=cwd, env=env, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=600)
+
+    def _loaded_after(self, module, tmp_path):
+        probe = (f"import json, pathlib, sys, {module}, deid_lab\n"
+                 "print(json.dumps({'loaded': sorted(m for m in ('pypdfium2', 'pypdf') "
+                 "if m in sys.modules), 'package': str(pathlib.Path(deid_lab.__file__)"
+                 ".resolve().parents[1])}))")
+        proc = self._python("-c", probe, cwd=tmp_path)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        seen = json.loads(proc.stdout.strip().splitlines()[-1])
+        # The guard on the guard: the package under test, not an installed copy.
+        assert pathlib.Path(seen["package"]) == self.PKG_ROOT
+        return seen["loaded"]
+
+    def test_importing_the_cli_loads_neither_pdf_library(self, tmp_path):
+        assert self._loaded_after("deid_lab.cli", tmp_path) == []
+
+    def test_nor_does_the_pdf_config_the_options_read_their_defaults_from(self, tmp_path):
+        """``PdfReviewConfig`` is imported by ``cli`` for the options'
+        defaults, so it must stay light too: it reached pdfium through
+        :mod:`deid_lab.pdf.memory`, which read one constant from ``render``."""
+        assert self._loaded_after("deid_lab.pdf.config", tmp_path) == []
+
+    def test_the_libraries_are_there_to_be_loaded(self, tmp_path):
+        """Otherwise the two tests above would pass on a machine without them."""
+        assert self._loaded_after("deid_lab.pdf.command", tmp_path) == ["pypdf", "pypdfium2"]
+
+    def test_the_dry_run_and_the_run_work_in_a_fresh_process(self, tmp_path):
+        """The command still finds what it imports late -- both branches, from
+        ``python -m deid_lab.cli`` with nothing imported beforehand. The run
+        uses no model: patterns only and no image scan."""
+        from pdf_containers_fixtures import tiny_pdf
+
+        source = tmp_path / "in"
+        source.mkdir()
+        (source / "one.pdf").write_bytes(tiny_pdf())
+        review = tmp_path / "review"
+        dry = self._python("-m", "deid_lab.cli", "pdf-review", "--input", str(source),
+                           "--review-dir", str(review), cwd=tmp_path)
+        assert dry.returncode == 0, dry.stdout[-2000:] + dry.stderr[-2000:]
+        assert "selected:" in dry.stdout and "census:" in dry.stdout
+        run = self._python("-m", "deid_lab.cli", "pdf-review", "--input", str(source),
+                           "--review-dir", str(review), "--run", "--no-gliner",
+                           "--no-image-scan", cwd=tmp_path)
+        assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-2000:]
+        found = re.search(r"^run ID: (\S+)$", run.stdout, re.MULTILINE)
+        assert found, f"--run printed no run ID: {run.stdout[-2000:]}"
+        assert (review / f"{found.group(1)}_documents.csv").is_file()

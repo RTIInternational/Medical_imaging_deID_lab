@@ -97,7 +97,7 @@ import cv2
 import numpy as np
 
 from .ocr_engines import OcrEngineCache
-from .render import DET_LIMIT_MARGIN
+from .geometry import DET_LIMIT_MARGIN     # not from .render: it loads pdfium (7-1a)
 
 __all__ = ["DetectionPlan", "MemoryPolicy", "available_memory", "on_canvas",
            "run_estimate_bytes", "text_scan_bytes"]
