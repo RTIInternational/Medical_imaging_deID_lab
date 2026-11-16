@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 from pathlib import Path
@@ -132,11 +133,52 @@ def _remove_tree(path: Path) -> bool:
         except FileNotFoundError:
             pass
         except OSError:
+            # A read-only folder: rmtree empties it and cannot remove it (7-1b).
+            if _remove_empty_folder(path):
+                break
             if delay is not None:
                 _sleep(delay)
                 continue
         break
     return not path.exists()
+
+
+def _remove_empty_folder(path: Path) -> bool:
+    """Remove *path* if it is an empty folder; ``True`` if it is gone.
+
+    ``os.rmdir`` refuses a folder that holds anything, so nothing is lost --
+    the work folder still holds other runs' folders while they go.
+
+    ⚠️ Windows also refuses a **read-only** folder (WinError 5), and a cloud
+    sync client marks every folder it has synced read-only. A run that outlived a sync
+    therefore left its empty run folder behind -- every corpus run since
+    Phase 5, and a resume of that run ID then failed with FileExistsError
+    (7-1b). An *empty* folder's read-only flag is cleared and the removal
+    tried again; a folder that holds anything is left exactly as it is.
+    """
+    try:
+        os.rmdir(path)
+        return True
+    except FileNotFoundError:
+        return True
+    except PermissionError:
+        if sys.platform != "win32":
+            return False
+    except OSError:
+        return False
+    try:
+        if not os.stat(path).st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+            return False
+        with os.scandir(path) as entries:
+            if next(entries, None) is not None:
+                return False
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        os.rmdir(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def clear_stale(review_dir: StrPath) -> int:
@@ -308,11 +350,10 @@ class WorkDir:
             for name in (MARKER_NAME, LOCK_NAME):
                 clean = self.remove(root / name) and clean
         if clean:
-            try:
-                root.rmdir()
-                root.parent.rmdir()    # only if no other run is using it
-            except OSError:
-                pass
+            if _remove_empty_folder(root):
+                _remove_empty_folder(root.parent)   # only if no other run is using it
+            else:
+                logger.warning("The PDF work folder is empty but could not be removed")
         else:
             logger.warning("%d PDF work file(s) could not be removed; the "
                            "folder is cleared at the next start",

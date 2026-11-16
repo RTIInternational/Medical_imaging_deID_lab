@@ -23,6 +23,7 @@ import io
 import logging
 import os
 import re
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -365,6 +366,128 @@ class TestCleanup:
         with work:
             work.spill(b"x")
         assert work.cleanup() is True
+
+
+# ───────────────────────────────────────── a folder marked read-only (7-1b) ──
+def is_read_only(folder: Path) -> bool:
+    return bool(os.stat(folder).st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+
+
+def mark_read_only(folder: Path) -> None:
+    os.chmod(folder, stat.S_IREAD)
+    assert is_read_only(folder)
+
+
+class SyncedWorkDir(WorkDir):
+    """A run folder as a cloud sync client leaves it once it has synced it: the run
+    folder and ``.deid_pdf_work`` both read-only (attribute ``R``, which
+    Windows' RemoveDirectory refuses with WinError 5). Found 2026-11-16: every
+    corpus run since Phase 5 -- 16 of them -- left its empty run folder, and a
+    run folder held open for 400 s in a synced folder did the same."""
+
+    def __enter__(self) -> "SyncedWorkDir":
+        super().__enter__()
+        for folder in (self.root, self.root.parent):
+            mark_read_only(folder)
+        return self
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' read-only folder attribute")
+class TestAFolderMarkedReadOnly:
+
+    def test_the_empty_run_folder_and_the_work_folder_are_removed(self, review):
+        with SyncedWorkDir(review, "run1") as work:
+            work.remove(work.spill(b"x"))
+            root = work.root
+        assert not root.exists(), "the empty run folder is left behind"
+        assert not (review / WORK_DIRNAME).exists()
+        assert work.cleanup() is True
+
+    def test_a_run_folder_that_still_holds_a_file_is_not_removed(self, review, no_sleep):
+        work = SyncedWorkDir(review, "run1")
+        with work:
+            held = open(work.spill(b"held"), "rb")
+            root = work.root
+        try:
+            assert work.failures == ["000001.bin"]
+            assert sorted(p.name for p in root.iterdir()) == ["000001.bin", MARKER_NAME,
+                                                              workdir.LOCK_NAME]
+            assert is_read_only(root), "a folder that is kept is left as it was"
+        finally:
+            held.close()
+            os.chmod(root, stat.S_IWRITE | stat.S_IREAD)
+
+    def test_the_work_folder_stays_while_another_run_uses_it(self, review):
+        """Each run removes its own folder, and the work folder only once it
+        is empty: the runs still going keep every file, and the folder they
+        are in keeps its read-only flag -- nothing kept is changed."""
+        base = review / WORK_DIRNAME
+
+        def intact(work):
+            return sorted(p.name for p in work.root.iterdir()) == [MARKER_NAME,
+                                                                   workdir.LOCK_NAME]
+
+        with SyncedWorkDir(review, "a") as one:
+            with SyncedWorkDir(review, "b") as two:
+                other = two.root
+                with WorkDir(review, "c"):
+                    pass
+                assert intact(one) and intact(two)
+                assert is_read_only(base) and is_read_only(other)
+            assert not other.exists() and intact(one)
+            assert sorted(p.name for p in base.iterdir()) == ["a"]
+            assert is_read_only(base) and is_read_only(one.root)
+        assert not base.exists()
+
+    def test_nothing_identifying_is_logged(self, review, caplog):
+        caplog.set_level(logging.DEBUG, logger="deid_lab")
+        with SyncedWorkDir(review, "Patient_Jane_Doe"):
+            pass
+        assert "Jane" not in caplog.text and str(review) not in caplog.text
+
+    def test_a_crashed_runs_folder_is_cleared_at_the_next_start(self, review):
+        """A process that died left its marked folder, and the sync marked it
+        read-only. ``shutil.rmtree`` emptied it -- marker included -- and then
+        could not remove it, which left an empty, unmarked folder that
+        ``clear_stale`` never looks at again (and that a resume of the run
+        then trips on)."""
+        stale = review / WORK_DIRNAME / "crashed"
+        stale.mkdir(parents=True)
+        (stale / MARKER_NAME).write_bytes(workdir.MARKER_TEXT)
+        (stale / workdir.LOCK_NAME).write_bytes(b"")
+        (stale / "000001.bin").write_bytes(b"left by a process that died")
+        for folder in (stale, stale.parent):
+            mark_read_only(folder)
+        assert clear_stale(review) == 1
+        assert not stale.exists()
+        assert sorted(p.name for p in (review / WORK_DIRNAME).iterdir()) == []
+
+    def test_a_read_only_folder_that_is_not_ours_is_left_alone(self, review):
+        other = review / WORK_DIRNAME / "not_ours"
+        other.mkdir(parents=True)
+        (other / "000001.bin").write_bytes(b"someone else's")
+        for folder in (other, other.parent):
+            mark_read_only(folder)
+        assert clear_stale(review) == 0
+        assert (other / "000001.bin").read_bytes() == b"someone else's"
+        assert is_read_only(other)
+
+
+class TestAnEmptyFolderThatWillNotGo:
+    """Whatever the reason, an empty run folder left behind is said -- once,
+    by count, never by name."""
+
+    def test_it_is_reported_without_naming_it(self, review, caplog, monkeypatch):
+        caplog.set_level(logging.DEBUG, logger="deid_lab")
+        monkeypatch.setattr(workdir, "_remove_empty_folder", lambda _path: False)
+        work = WorkDir(review, "Patient_Jane_Doe")
+        with work:
+            root = work.root
+        assert root.is_dir() and not any(root.iterdir())
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert warnings == ["The PDF work folder is empty but could not be removed"]
+        assert "Jane" not in caplog.text and str(review) not in caplog.text
+        assert work.failures == []
 
 
 # ──────────────────────────────────────────────────────── stale folders ──

@@ -14,6 +14,7 @@ import dataclasses
 import json
 import pathlib
 import shutil
+import sys
 
 import pytest
 
@@ -263,6 +264,66 @@ class TestResumeIsTheSameRun:
         (stale / "000001.bin").write_bytes(b"left by a process that died")
         resumed_run(cfg, run_id)
         assert not (tmp_path / "review" / WORK_DIRNAME).exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' read-only folder attribute")
+class TestAWorkFolderMarkedReadOnly:
+    """7-1b: a review folder a cloud sync client syncs gets its folders marked read-only,
+    and Windows will not remove a read-only folder -- so every corpus run left
+    an empty ``.deid_pdf_work/<run_id>``. Resume needs nothing in it (the
+    ledgers, the audit and the page images are all it reads), but it opens a
+    work folder under the same run ID, and an empty one left behind made that
+    fail with FileExistsError."""
+
+    @pytest.fixture(autouse=True)
+    def synced(self, monkeypatch):
+        from test_pdf_workdir import SyncedWorkDir
+
+        from deid_lab.pdf import runner as runner_module
+
+        monkeypatch.setattr(runner_module, "WorkDir", SyncedWorkDir)
+
+    def test_a_run_leaves_no_work_folder(self, batch, tmp_path):
+        result = complete_run(config(batch, tmp_path / "review"))
+        assert result.documents
+        assert not (tmp_path / "review" / WORK_DIRNAME).exists()
+
+    def test_a_crashed_run_resumes_as_before(self, batch, tmp_path):
+        whole = complete_run(config(batch, tmp_path / "whole"))
+        cfg = config(batch, tmp_path / "cut")
+        run_id = crashed_run(cfg, 9)
+        assert not (tmp_path / "cut" / WORK_DIRNAME / run_id).exists()
+        try:
+            result, _scanner = resumed_run(cfg, run_id)
+        except FileExistsError:
+            assert False, "the resume tripped on the work folder the crashed run left"
+        assert result.run_id == run_id
+        assert same_ledgers(tmp_path / "whole", whole.run_id, tmp_path / "cut", run_id)
+        assert not (tmp_path / "cut" / WORK_DIRNAME).exists()
+
+    def test_after_a_power_cut_the_resume_clears_the_folder_and_finishes(self, batch,
+                                                                        tmp_path):
+        """A process that died left its marked folder, read-only by now:
+        ``clear_stale`` must remove it, not just empty it, or the resume's own
+        work folder cannot be made under the same run ID."""
+        from test_pdf_workdir import mark_read_only
+
+        whole = complete_run(config(batch, tmp_path / "whole"))
+        cfg = config(batch, tmp_path / "cut")
+        run_id = crashed_run(cfg, 9)
+        stale = tmp_path / "cut" / WORK_DIRNAME / run_id
+        stale.mkdir(parents=True, exist_ok=True)   # what the dead process left behind
+        (stale / MARKER_NAME).write_bytes(MARKER_TEXT)
+        (stale / LOCK_NAME).write_bytes(b"")
+        (stale / "000001.bin").write_bytes(b"left by a process that died")
+        for folder in (stale, stale.parent):
+            mark_read_only(folder)
+        try:
+            resumed_run(cfg, run_id)
+        except FileExistsError:
+            assert False, "the resume tripped on the folder the dead process left"
+        assert same_ledgers(tmp_path / "whole", whole.run_id, tmp_path / "cut", run_id)
+        assert not (tmp_path / "cut" / WORK_DIRNAME).exists()
 
 
 class TestWhatIsThrownAway:
