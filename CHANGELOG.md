@@ -285,8 +285,43 @@ released yet.
     10.9 GB, with the same settings fingerprint. It took 72 s a page
     against the reference's 37, on a machine with 0.7 GB of memory free
     at the start.
+- **PDF review pipeline: checked before release.**
+  - The README's secure-environment section now installs the package from
+    this repository pinned to a commit
+    (`pip install "deid-lab @ git+https://…@<commit>"`), into a new
+    virtual environment beside any existing copy, replacing the offline
+    wheel route. It sets out a dry run, then a run limited with
+    `--max-files` and `--max-pages-per-document`, then the full run; what
+    holds PHI (everything under `--review-dir`) and what may be sent back
+    (the counts and check IDs the command prints). Tests hold each part.
+  - `deid-lab scan`, `redact` and `report` no longer import the PDF
+    libraries; only `pdf-review` does. `import deid_lab.cli` loads 1,103
+    modules instead of 1,268, and `--help` starts about 0.25 s sooner.
+  - The full suite now runs on Python 3.10 and 3.12 as well as 3.11.
+    On 3.12, PaddleOCR's own source carries an invalid escape sequence, and
+    an install that was never compiled prints a `SyntaxWarning` naming the
+    file; `pip install` compiles, so it does not. The README says so.
+  - Timing: on the 76-page public corpus, the second of two runs took
+    35.7 s a page against Phase 5's 37.0, with 4.9 GB of memory free at
+    the start. All six ledgers and all 73 page images were byte-identical
+    to Phase 5's reference run.
 
 ### Fixed
+
+- **A PDF review left an empty folder behind on a cloud-synced disk, and a
+  resume then failed.** The run removed its work folder, but a sync client
+  marks a folder read-only once it has synced it, and Windows refuses to
+  remove a read-only folder; the failure was ignored. A resumed run creates
+  a folder under the same run ID, so the leftover made it fail with
+  `FileExistsError`. A folder is now removed when it is empty, clearing the
+  read-only flag only then; one that still holds anything is left as it is.
+- **The test suite no longer leaves `detected_text_*.csv` files in the
+  folder it runs from.** Six tests ran `scan` without `--pii-output` from
+  the repository; they now run in a temporary folder, and a guard fails any
+  test that leaves one behind.
+- **Two documentation tests imported `tomllib`**, which Python 3.10 lacks,
+  so the public CI's 3.10 jobs would have failed. They read
+  `pyproject.toml` with a regex, as the CI tests already did.
 
 - **A caller asking to outline PII had the pixels destroyed instead.**
   `BatchPipeline` gave the capability axes concrete defaults and forwarded them

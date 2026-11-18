@@ -59,24 +59,55 @@ The package automatically installs required dependencies:
 
 #### Installing the PDF review in the secure environment
 
-The three PDF packages above are ordinary runtime dependencies in
-`pyproject.toml`, so `pip install -e .` installs them with everything else.
-A secure environment without internet access gets them as wheels: download
-them on a connected machine of the same platform and Python version with
-`pip download "pypdfium2>=5.7,<6" "pypdf>=6.19,<7" "cryptography>=3.1" -d wheels`,
-carry the `wheels` folder across, and install from it with
-`pip install --no-index --find-links wheels pypdfium2 pypdf cryptography`.
-`pypdfium2` and `cryptography` ship platform wheels (pdfium and OpenSSL are
-bundled), so nothing compiles on the secure machine.
+Install it straight from this repository, pinned to the commit you have
+validated, into a **new** virtual environment beside any copy you already
+have. The existing copy and its environment are not touched, and keep
+working:
 
-Check it with a dry run, which opens and counts every PDF and loads no
-model: `deid-lab pdf-review --input <folder> --review-dir <review folder>`.
+```bash
+python -m venv deid-lab-pdf
+deid-lab-pdf\Scripts\activate          # on Linux or macOS: source deid-lab-pdf/bin/activate
+pip install "deid-lab @ git+https://github.com/RTIInternational/Medical_imaging_deID_lab.git@<commit>"
+```
+
+`<commit>` is the full commit SHA. A branch name would install whatever the
+branch holds on the day; the SHA installs exactly what was tested. The three
+PDF packages above are ordinary runtime dependencies in `pyproject.toml`,
+so they install with everything else, from PyPI. Use plain `pip install`,
+which compiles every package as it installs (see the warnings below).
+
+Then, in this order:
+
+1. **A dry run.** It opens and counts every PDF, prints the preflight
+   checks, loads no model and writes no ledger:
+   `deid-lab pdf-review --input <folder> --review-dir <review folder>`.
+2. **A first real run, limited.** A few documents, the first pages of each:
+   `deid-lab pdf-review --input <folder> --review-dir <review folder> --run --max-files 5 --max-pages-per-document 2`.
+   A document cut short is recorded as never clean.
+3. **The full run:**
+   `deid-lab pdf-review --input <folder> --review-dir <review folder> --run --write-page-images`.
+   A run that stops can be finished with `--resume <run_id>`.
+
+**What holds PHI.** Everything written under `--review-dir`: the six
+ledgers, the audit, the page images and, while a run is going, its work
+folder. It stays in the secure environment, in a local folder outside every
+git checkout (a run is refused inside one) and outside cloud-synced folders.
+**What can be sent back** is what the command prints: counts, check IDs,
+the run ID and the names of the files the run wrote. It never prints a
+path, an input file name or anything read from a document. Nothing from
+inside the review folder leaves.
 
 ⚠️ **Known, and not ours:** importing PaddleOCR (paddle) prints one warning
 line that contains the virtual environment's path, and so does a
-`huggingface_hub` deprecation warning when GLiNER loads. Both come from the
-libraries, before any document is read, and name only the environment; the
-review's own output never carries a path.
+`huggingface_hub` deprecation warning when GLiNER loads. On Python 3.12,
+PaddleOCR's own source also has an invalid escape sequence, and a copy that
+was never compiled prints a `SyntaxWarning` naming its file when it is
+first imported (on every run, if `PYTHONDONTWRITEBYTECODE` is set).
+`pip install` compiles at install time, so this one does not appear; an
+installer that skips that step (`uv pip install`, by default) brings it
+back. All of these come from the libraries,
+before any document is read, and name only the environment; the review's
+own output never carries a path.
 
 ## Quick Start
 

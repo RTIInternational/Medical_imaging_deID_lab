@@ -207,7 +207,8 @@ class TestThePdfLedgersAreDocumented:
 
 class TestThePdfInstallNotesAreTheProjects:
     """PDF pipeline 6-5: the secure environment installs from what the README
-    says, often offline from wheels -- so each PDF runtime requirement is
+    says (since 7-6, from this repository at a pinned commit) -- so each PDF
+    runtime requirement is
     named with ``pyproject.toml``'s own pin, and a pin changed there fails
     here until the README follows.
 
@@ -237,12 +238,48 @@ class TestThePdfInstallNotesAreTheProjects:
         for requirement in self.requirements():
             assert f"`{requirement}`" in section, requirement
 
-    def test_the_offline_install_and_the_paddle_line_are_explained(self):
+    def secure_section(self) -> str:
         section = readme()[readme().index(
             "#### Installing the PDF review in the secure environment"):]
-        section = section[:section.index("\n## ")]
-        assert "--no-index" in section and "--find-links" in section
+        return section[:section.index("\n## ")]
+
+    def test_the_install_is_from_this_repository_at_a_pinned_commit(self):
+        """Phase 7-6: a URL without ``@<commit>`` installs whatever main is
+        that day; the validated commit is the point."""
+        section = self.secure_section()
+        installs = re.findall(r'pip install "([^"\n]*git\+https://[^"\n]*)"', section)
+        assert installs, "no pip install from git in the section"
+        for requirement in installs:
+            assert requirement == ("deid-lab @ git+https://github.com/RTIInternational/"
+                                   "Medical_imaging_deID_lab.git@<commit>"), requirement
+        assert "--no-index" not in section, "the offline-wheel route is retired"
+
+    def test_it_goes_beside_an_existing_copy(self):
+        section = self.secure_section()
+        assert "python -m venv" in section and "beside" in section
+
+    def test_the_first_runs_are_a_dry_run_then_a_limited_one(self):
+        from deid_lab.cli import cli
+
+        section = self.secure_section()
+        command = cli.commands["pdf-review"]
+        options = {opt for p in command.params for opt in getattr(p, "opts", [])}
+        dry = section.index("dry run")
+        limited = section.index("--max-files")
+        assert dry < limited < section.index("--write-page-images")
+        for flag in ("--max-files", "--max-pages-per-document", "--write-page-images", "--run"):
+            assert flag in options, flag
+            assert f"{flag}" in section, flag
+
+    def test_what_holds_phi_and_what_may_leave_are_said(self):
+        section = self.secure_section()
+        assert "PHI" in section and "--review-dir" in section
+        assert "counts" in section and "check IDs" in section
+
+    def test_the_paddle_line_and_the_312_warning_are_explained(self):
+        section = self.secure_section()
         assert "paddle" in section and "path" in section
+        assert "SyntaxWarning" in section and "3.12" in section
 
 
 class TestTheDetectionSchemaIsDocumented:
