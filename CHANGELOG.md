@@ -14,7 +14,7 @@ released yet.
 ### Added
 
 - **`RunConfig` — one configuration schema** behind the CLI, the notebook and
-  the Python API, with a `validate()` preflight returning twenty-two checks as
+  the Python API, with a `validate()` preflight returning twenty-three checks as
   a report rather than raising. `--strict` refuses to start on an error.
 - **`DeidRunner`** — discovery, selection and processing as three steps.
 - **Four capability axes**: `--header-mode`, `--pixel-mode`, `--pixel-scope`
@@ -305,6 +305,17 @@ released yet.
     35.7 s a page against Phase 5's 37.0, with 4.9 GB of memory free at
     the start. All six ledgers and all 73 page images were byte-identical
     to Phase 5's reference run.
+- **`--torch-threads` for `scan` and `redact`** (`RunConfig.torch_threads`,
+  default 6), the DICOM counterpart of the PDF review's option. PaddleOCR
+  leaves torch at one thread after every OCR call, so GLiNER classified every
+  burned-in string on one thread. The count is now set again before each
+  classification. Measured on the 30-file corpus, second of two runs each: a
+  redact run went from 2,458 s to 855 s (2.9× faster), GLiNER from 2,052 s
+  to 535 s across the same 1,402 calls (3.8× faster). All 51 output files
+  (1.5 GB) were byte-identical, the detection CSV was identical, and every
+  audit field matched except `processing_time_sec`. The count is logged once
+  per run, on the line that reports the PII detector's settings. Preflight
+  refuses anything but a whole number of 1 or more (check 23).
 
 ### Fixed
 

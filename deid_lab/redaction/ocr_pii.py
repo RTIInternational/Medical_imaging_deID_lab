@@ -996,7 +996,8 @@ def set_torch_threads(n: int) -> Optional[int]:
     a time measured 0.30 s before PaddleOCR, 1.63 s after it and 0.43 s with 6
     threads set again (Plan Rev. 12). A count set once is undone by the next
     page's OCR, so :class:`PIIDetector` (``torch_threads=``) sets it
-    immediately before every GLiNER batch.
+    immediately before every GLiNER batch, and before every single-string
+    :meth:`PIIDetector.detect_pii` call the DICOM pipeline makes.
 
     *n* must be a positive whole number (``ValueError`` otherwise, checked
     before torch is touched).
@@ -1117,11 +1118,12 @@ class PIIDetector:
                 either by supplying a pattern under the same name, or set
                 this False to start from nothing.
             torch_threads: Set torch to this many threads immediately before
-                every GLiNER batch in :meth:`find_pii_many` / :meth:`find_pii`
-                -- see :func:`set_torch_threads` for why once is not enough
-                after PaddleOCR. None (the default) never touches torch's
-                count. :meth:`detect_pii` never sets it either way: the DICOM
-                pipeline's thread count is a separate decision (2026-10-13).
+                every GLiNER call -- each batch in :meth:`find_pii_many` /
+                :meth:`find_pii`, and each :meth:`detect_pii` (the DICOM
+                pipeline's call, since 2026-11-20) -- see
+                :func:`set_torch_threads` for why once is not enough after
+                PaddleOCR. None (the default here) never touches torch's
+                count; the PDF review and the DICOM pipeline both pass 6.
         """
         self.use_gliner = False
         self.model = None
@@ -1335,12 +1337,21 @@ class PIIDetector:
         ERROR and returns None, as before 1b. #40 is the GLiNER path only
         (operator, 2026-10-06). Patterns loaded through ``__init__`` are
         compiled at load, so this needs a pattern that skipped that check.
+
+        With ``torch_threads`` set on the detector, torch's thread count is
+        set immediately before every ``predict_entities`` call (operator,
+        2026-11-20). A full DICOM redact run measured 83.5% of its time in
+        this call, all 1,402 calls on the one thread PaddleOCR leaves behind.
         """
         if not text or not text.strip():
             return None
 
         if self.use_gliner and self.model:
             entities = list(GLINER_LABELS)
+            # Immediately before the call, every call: the DICOM pipeline
+            # OCRs between calls and PaddleOCR leaves torch at one thread each
+            # time (see set_torch_threads). A no-op with torch_threads=None.
+            self._set_threads()
             try:
                 predictions = self.model.predict_entities(text, entities, threshold=0.5)
                 if predictions:

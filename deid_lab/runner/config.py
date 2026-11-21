@@ -56,6 +56,7 @@ PIPELINE_FIELDS: Tuple[str, ...] = (
     "skip_unmatched", "replace_header_ids", "enhanced_small_text",
     "ocr_enhanced_config", "use_gliner", "use_builtin_patterns", "fill_color",
     "header_mode", "pixel_mode", "pixel_scope", "frame_sampling",
+    "torch_threads",
 )
 
 #: Keys ``_detect_layout_transitions`` accepts. ``smart_sampling_config`` is
@@ -145,6 +146,12 @@ class RunConfig:
     custom_pii_patterns: Optional[str] = None
     bounding_box_rules: Optional[str] = None
     fill_color: FillColor = FillColor.WHITE
+    #: Threads torch gives GLiNER, set before every classification call --
+    #: PaddleOCR leaves torch at one thread after each OCR call. A full redact
+    #: run over the 30-file corpus measured GLiNER at 83.5% of the run, every
+    #: call on one thread, before this existed (2026-11-20). ``validate()``
+    #: refuses anything but a whole number of 1 or more.
+    torch_threads: int = 6
 
     # ── the two axes (7d) ─────────────────────────────────────────────────
     # What this run does to headers, and what it does to pixels, asked
@@ -558,6 +565,27 @@ def _io_workers_is_a_usable_thread_count(cfg: RunConfig):
     return []
 
 
+def _torch_threads_is_a_usable_thread_count(cfg: RunConfig):
+    """Row 23. GLiNER's thread count (2026-11-20).
+
+    An error, because the detector raises ``ValueError`` on a bad count when
+    it is built -- after preflight, during the model load. ⚠️ ``True`` is an
+    ``int`` to Python and would mean one thread, so a bool is refused
+    explicitly; so is ``None``, which the CLI cannot express (every notebook
+    run must be one command).
+    """
+    n = cfg.torch_threads
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        return [Finding(
+            "invalid-torch-threads", ERROR,
+            f"torch_threads={n!r} is not a thread count of 1 or more, and the "
+            f"PII detector refuses it when the models load",
+            remedy="Set torch_threads to a whole number of 1 or more; the "
+                   "default is 6.",
+        )]
+    return []
+
+
 def _redacting_all_text_obscures_the_image(cfg: RunConfig):
     """Row 19 (7d-ii). ``redact`` + ``all_text`` blanks every text region.
 
@@ -912,4 +940,5 @@ _CHECKS = (
     _audit_goes_somewhere_writable,                 # 20 -- defect #27
     _audit_is_not_inside_the_output,                # 21 -- defect #27
     _io_workers_is_a_usable_thread_count,           # 22 -- io_workers
+    _torch_threads_is_a_usable_thread_count,        # 23 -- torch_threads
 )

@@ -279,6 +279,14 @@ def _shared_options(fn):
                            "these are defaults in it, not a separate class of "
                            "pattern. Turn off for ultrasound, where the "
                            "examples over-match measurements (default: on)"),
+        # Default read from RunConfig, as --io-workers does.
+        click.option("--torch-threads", type=int,
+                      default=RunConfig.torch_threads,
+                      show_default=True,
+                      help="Threads GLiNER may use, set again before every "
+                           "classification because OCR leaves torch at one "
+                           "thread each time it runs. Changes speed only, "
+                           "never which text is found"),
         # ── the two axes (7d) ───────────────────────────────
         # The subcommand is a preset: `scan` means --pixel-mode review and
         # `redact` means --pixel-mode redact, both with --header-mode redact.
@@ -336,7 +344,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   smart_sampling_config, enhanced_small_text,
                   ocr_enhanced_config, use_gliner, use_builtin_patterns,
                   fill_color, header_mode, pixel_mode, pixel_scope,
-                  frame_sampling, io_workers,
+                  frame_sampling, io_workers, torch_threads,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     # perf_counter: time.time() is 15.6 ms on Windows and adjustable, so
@@ -417,6 +425,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         ocr_enhanced_config=ocr_enhanced_config,
         use_gliner=use_gliner,
         use_builtin_patterns=use_builtin_patterns,
+        torch_threads=torch_threads,
         fill_color=FillColor(fill_color),
         # None means 'derive from the subcommand'; RunConfig does that.
         header_mode=HeaderMode(header_mode) if header_mode else None,

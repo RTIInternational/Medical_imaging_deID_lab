@@ -95,6 +95,7 @@ class DICOMProcessor:
         pixel_mode: Optional[PixelMode] = None,
         pixel_scope: Optional[PixelScope] = None,
         frame_sampling: Optional[FrameSampling] = None,
+        torch_threads: Optional[int] = 6,
     ):
         """
         Initialize DICOM processor.
@@ -180,8 +181,16 @@ class DICOMProcessor:
                 number, which is broad on burned-in overlays -- narrow either
                 by supplying a pattern of the same name, or set this False to
                 start from nothing.
+            torch_threads: Threads torch gives GLiNER, set immediately before
+                every classification call -- PaddleOCR leaves torch at one
+                thread after each OCR call, so a count set once does not
+                stick. Default 6, as the PDF review uses. A full redact run
+                over the 30-file corpus measured GLiNER at 83.5% of the run,
+                every call on one thread, before this existed. None leaves
+                torch's count alone. Logged once, when the detector is built.
         """
         self.recipe = recipe
+        self.torch_threads = torch_threads
         self.fill_color = FillColor(fill_color)
         self.header_mode = HeaderMode(header_mode)
 
@@ -269,14 +278,18 @@ class DICOMProcessor:
                 custom_patterns_path=custom_pii_patterns,
                 use_gliner=use_gliner,
                 use_builtin_patterns=use_builtin_patterns,
+                torch_threads=torch_threads,
             )
             # One pattern count, because there is one dictionary. Reporting
             # "custom patterns: 8" when none were supplied -- which is what
             # this said once the two dicts merged -- reads as a loaded file.
+            # The thread count is here, once per run, rather than in every
+            # audit record (operator, 2026-11-20).
             logger.info(
-                "✓ PII detector initialized (GLiNER: %s, %d PII regex "
-                "pattern(s), default examples: %s)",
+                "✓ PII detector initialized (GLiNER: %s, GLiNER torch "
+                "threads: %s, %d PII regex pattern(s), default examples: %s)",
                 self.pii_detector.use_gliner,
+                "not set" if torch_threads is None else torch_threads,
                 len(self.pii_detector.custom_pii_patterns),
                 self.pii_detector.use_builtin_patterns,
             )

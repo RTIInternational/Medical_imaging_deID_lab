@@ -267,6 +267,7 @@ derived from it — so setting both is not a conflict, it is redundancy.
 |--------|------|---------|-------------|
 | `--use-gliner` / `--no-gliner` | Flag | `--use-gliner` | Use the GLiNER model to classify OCR text. The regex patterns run after it. |
 | `--use-builtin-patterns` / `--no-builtin-patterns` | Flag | `--use-builtin-patterns` | Seed the PII pattern dictionary with the built-in example set. There is **one** dictionary — these are defaults in it, not a separate class. Turn off for ultrasound, where the examples over-match measurements. |
+| `--torch-threads N` | Integer | `6` | Threads GLiNER may use. Set again before every classification, because each OCR call leaves torch at one thread. Changes speed only, never which text is found. Preflight refuses less than 1; the count is logged once per run. |
 | `--match-patient-tags` / `--no-match-patient-tags` | Flag | `--no-match-patient-tags` | Fuzzy-match OCR text against `PatientName` / `PatientID` to detect PII. |
 | `--enhanced-small-text` / `--no-enhanced-small-text` | Flag | `--no-enhanced-small-text` | Slower OCR pass that finds smaller text. |
 | `--ocr-enhanced-config JSON` | Inline JSON | — | Tuning for the enhanced pass. Ignored unless `--enhanced-small-text`. |

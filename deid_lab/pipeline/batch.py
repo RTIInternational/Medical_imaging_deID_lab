@@ -90,6 +90,7 @@ class BatchPipeline:
         pixel_mode: Optional[PixelMode] = None,
         pixel_scope: Optional[PixelScope] = None,
         frame_sampling: Optional[FrameSampling] = None,
+        torch_threads: Optional[int] = 6,
     ):
         """
         Initialize batch pipeline.
@@ -141,6 +142,10 @@ class BatchPipeline:
             skip_unmatched: If True, skip files whose PatientID is not
                 found in the lookup table.  Skipped files will not be
                 pixel-processed or written to output.
+            torch_threads: Threads torch gives GLiNER, set before every
+                classification call because PaddleOCR leaves torch at one
+                thread after each OCR call. Default 6. None leaves torch
+                alone. See DICOMProcessor.
         """
         self.recipe_path = recipe_path
         self.enable_ocr = enable_ocr
@@ -205,6 +210,7 @@ class BatchPipeline:
             header_mode=header_mode,
             pixel_mode=pixel_mode,
             pixel_scope=pixel_scope,
+            torch_threads=torch_threads,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         

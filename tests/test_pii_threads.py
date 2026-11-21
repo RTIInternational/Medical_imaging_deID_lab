@@ -9,7 +9,8 @@ before PaddleOCR, 1.63 s after it, 0.43 s with 6 threads set again. So a
 detector given ``torch_threads`` sets it immediately before **every** GLiNER
 batch, the one-at-a-time retry after a failed batch included; the default
 (``None``) never touches torch. ``detect_pii`` -- the DICOM pipeline's call --
-never sets threads: that is a separate decision (operator, 2026-10-13).
+sets it before every call too (operator, 2026-11-20; it never did before,
+by the 2026-10-13 decision that the DICOM thread count was a separate one).
 
 The fake torch here has the property that matters: its fake model leaves the
 count at 1 after every inference, as PaddleOCR does to the process, so a
@@ -191,18 +192,57 @@ class TestTheDefaultNeverTouchesThreads:
         assert calls == [] and fake_torch.set_calls == []
 
 
-class TestDetectPiiNeverSetsThreads:
-    """DICOM's call: its slowdown after OCR is a separate, later decision."""
+class TestDetectPiiSetsThreadsToo:
+    """DICOM's call (decided 2026-11-20, replacing 2026-10-13's "never").
 
-    def test_not_even_on_a_detector_that_sets_them_for_find_pii(self, fake_torch, monkeypatch):
+    Step 0 measured a full DICOM redact run: GLiNER was 83.5% of it, 1,402
+    ``predict_entities`` calls, every one on 1 thread -- the PDF slowdown,
+    unfixed. ``detect_pii`` now sets the detector's ``torch_threads`` before
+    every call, exactly as the batched path does; ``None`` still never
+    touches torch.
+    """
+
+    def test_every_call_sees_the_count_though_each_one_resets_it(self, fake_torch):
         model = PaddleLikeGliner(fake_torch, names=["Maria Lopez"])
         d = _detector(model, torch_threads=6)
+        fake_torch.threads = 1                    # OCR ran after the detector was built
+        assert d.detect_pii("Maria Lopez") == "name"
+        assert d.detect_pii("MRN 22618841") == "MRN"
+        assert d.detect_pii("Seen in Durham") is None
+        assert model.threads_seen == [6, 6, 6]
+        assert fake_torch.set_calls == [6, 6, 6]
+
+    def test_the_default_still_never_touches_torch(self, fake_torch, monkeypatch):
+        model = PaddleLikeGliner(fake_torch, names=["Maria Lopez"])
+        d = _detector(model)
         fake_torch.threads = 1
         calls = _no_setting(monkeypatch)
         assert d.detect_pii("Maria Lopez") == "name"
         assert d.detect_pii("MRN 22618841") == "MRN"
         assert calls == [] and fake_torch.set_calls == []
         assert model.threads_seen == [1, 1]
+
+    def test_no_model_call_means_no_setting(self, fake_torch):
+        model = PaddleLikeGliner(fake_torch)
+        d = _detector(model, torch_threads=6)
+        assert d.detect_pii("") is None and d.detect_pii("   ") is None
+        assert fake_torch.set_calls == []
+        patterns_only = PIIDetector(use_gliner=False, torch_threads=6)
+        assert patterns_only.detect_pii("MRN 22618841") == "MRN"
+        assert fake_torch.set_calls == [] and model.calls == []
+
+    def test_a_failing_model_still_falls_back_to_the_patterns(self, fake_torch):
+        """#40's rule holds with threads set: the count is set, GLiNER
+        raises, the patterns answer."""
+        model = PaddleLikeGliner(fake_torch, raises=RuntimeError("stub"))
+        d = _detector(model, torch_threads=6)
+        assert d.detect_pii("MRN 22618841") == "MRN"
+        assert model.threads_seen == [6]
+
+    def test_without_torch_gliner_still_answers(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "torch", None)
+        d = _detector(StubGliner(names=["Ana Wu"]), torch_threads=6)
+        assert d.detect_pii("Ana Wu") == "name"
 
     def test_nor_the_constructor(self, fake_torch):
         PIIDetector(use_gliner=False, torch_threads=6)
@@ -423,6 +463,26 @@ class TestWithTheRealModels:
             for hook in hooks:
                 hook.remove()
         assert seen and set(seen) == {6}              # ... and 6 again for GLiNER
+
+    def test_the_dicom_path_reads_with_six_threads_after_paddleocr(self, ocr_then_gliner):
+        """``classify_boxes`` -> ``detect_pii`` -> ``predict_entities``, one
+        box at a time, straight after OCR -- the call step 0 found at 1."""
+        import torch
+
+        engine, detector = ocr_then_gliner
+        boxes = engine.extract_text_boxes(_ocr_page())
+        assert len(boxes) >= 3
+        assert torch.get_num_threads() == 1, "precondition: PaddleOCR leaves torch at 1"
+        seen = []
+        hooks = [m.register_forward_pre_hook(lambda *_a: seen.append(torch.get_num_threads()))
+                 for m in detector.model.modules()]
+        try:
+            ocr_pii.PixelRedactor.classify_boxes(boxes, detector)
+        finally:
+            for hook in hooks:
+                hook.remove()
+        assert seen and set(seen) == {6}
+        assert any(b.pii_type for b in boxes)
 
     def test_the_lean_rule_changes_no_other_decision_on_the_numeric_table(self, ocr_then_gliner):
         _engine, detector = ocr_then_gliner
