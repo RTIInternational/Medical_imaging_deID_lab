@@ -175,10 +175,11 @@ class TestEveryLiveNotebookIsThin:
         )
 
 
-#: The twelve the list covered, archived in 7j. Named so that the outcome is
-#: pinned rather than implied by an empty dict -- two of the tests below are
-#: parametrized over ``ALLOWED_FOR_NOW`` and now generate nothing at all, and
-#: "no tests ran" is indistinguishable from "all tests passed".
+#: The twelve the list covered, archived in 7j -- less the one deleted since
+#: (below). Named so that the outcome is pinned rather than implied by an empty
+#: dict -- two of the tests below are parametrized over ``ALLOWED_FOR_NOW`` and
+#: now generate nothing at all, and "no tests ran" is indistinguishable from
+#: "all tests passed".
 RETIRED_IN_7J = (
     "cloud_parallel_example.ipynb",
     "count_deid_dicoms.ipynb",
@@ -190,8 +191,14 @@ RETIRED_IN_7J = (
     "Testing_agentic_ai_deid_lab_pixel_complete.ipynb",
     "Testing_agentic_ai_deID_lab_redaction_archives.ipynb",
     "Testing_agentic_ai_deID_lab_redaction_direct_dicom.ipynb",
-    "Testing_agentic_ai_deID_lab_scanning_archives.ipynb",
     "Testing_agentic_ai_deID_lab_scanning_direct_dicom.ipynb",
+)
+
+#: Archived in 7j, then deleted outright on 2026-11-30: it was the one
+#: notebook that still carried saved outputs from a run. Gone from the archive
+#: and from the live set alike, and purged from public history.
+DELETED_AFTER_7J = (
+    "Testing_agentic_ai_deID_lab_scanning_archives.ipynb",
 )
 
 
@@ -210,9 +217,16 @@ class TestTheListIsEmpty:
         """Moved, not removed: several are the origin of recorded defects."""
         assert (EXAMPLES / "archive" / name).exists()
 
-    @pytest.mark.parametrize("name", RETIRED_IN_7J)
+    @pytest.mark.parametrize("name", RETIRED_IN_7J + DELETED_AFTER_7J)
     def test_no_retired_notebook_is_live_again(self, name):
         assert name not in {p.name for p in live_notebooks()}
+
+    @pytest.mark.parametrize("name", DELETED_AFTER_7J)
+    def test_the_deleted_notebook_is_not_kept_in_the_archive(self, name):
+        assert not (EXAMPLES / "archive" / name).exists()
+
+    def test_twelve_were_retired(self):
+        assert len(RETIRED_IN_7J) + len(DELETED_AFTER_7J) == 12
 
     def test_the_replacement_is_live(self):
         assert "configure_and_run.ipynb" in {p.name for p in live_notebooks()}
