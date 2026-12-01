@@ -405,6 +405,11 @@ released yet.
 
 ### Changed
 
+- **The README says what the built-in patterns do not cover**: number-only
+  dates, spaced SSNs and OCR letter-for-digit swaps belong in a batch's
+  custom patterns, and a field OCR splits into pieces (a date of birth read
+  as `04`, `20`, `1996`) belongs in a bounding-box rule. Documentation only;
+  detection is unchanged.
 - **PaddleOCR no longer prints its settings**, which included model folder
   paths under the user's home folder, each time an OCR engine starts
   (`show_log=False`), and paddle's "No ccache found" import warning, which

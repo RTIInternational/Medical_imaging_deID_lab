@@ -432,6 +432,29 @@ deid-lab scan \
 
 The CSV includes: `filename`, `filepath`, `frame`, `is_pii`, `pii_type`, `detected_text`, `x`, `y`, `width`, `height`.
 
+### What the built-in patterns do not cover
+
+The built-in patterns are deliberately narrow. Widened to catch every format,
+they would also redact measurements and labels in batches that never needed
+it. Two kinds of burned-in text are handled per batch instead:
+
+- **A batch's own date and ID formats, and its OCR quirks.** The built-in
+  patterns do not match dates written with numbers only and no leading zeros
+  (`4/5/1966`, `4-5-66`), SSNs written with spaces (`123 45 6789`), or OCR
+  reading letters for digits (`04/O5/1966`, `l23-45-6789`), and GLiNER does
+  not reliably catch them either. Write a pattern for the forms a batch
+  actually shows and pass it with `--custom-pii-patterns`.
+- **A field that OCR reads as separate pieces.** Each OCR box is classified on
+  its own. A date of birth read as three boxes, `04`, `20` and `1996`, matches
+  nothing, and a pattern for bare two-digit numbers would also blank every
+  measurement on the screen. When a layout keeps PHI in a fixed place, cover
+  it with `--bounding-box-rules`. `tools/inspect_batch.py` groups a batch by
+  layout and proposes boxes; `tools/check_box_rules.py` shows where a rule's
+  boxes land on sample files before you rely on them.
+
+Patterns and bounding boxes are written for each batch. The examples in this
+repository show the format; they are not a starting point for production.
+
 ## Recipe File Format
 
 Recipe files follow the pydicom de-identification format:
