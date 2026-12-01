@@ -455,8 +455,9 @@ released yet.
   interpreter with no traceback, which is what `_ENCODE_LOCK` guards.
 - `recipes/cardiology_boxes.json`, which came from a real redaction run.
 - `examples/archive/Testing_agentic_ai_deID_lab_scanning_archives.ipynb`,
-  which carried saved output from a real scan run. The other archived
-  notebooks have no saved output.
+  which carried saved output from a real scan run, and the three other
+  archived `Testing_agentic_ai_deID_lab_*` notebooks for redaction and
+  scanning, which named paths in a private workspace.
 
 ## [0.1.0] - 2026-03-01
 

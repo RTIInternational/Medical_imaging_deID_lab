@@ -12,9 +12,10 @@ can too; that equivalence is enforced by `tests/test_cli_gap_register.py`.
 
 ## The retired notebooks
 
-Twelve were retired together in 7j; eleven are kept here. The twelfth,
-`Testing_agentic_ai_deID_lab_scanning_archives.ipynb` (a scan over archives),
-was deleted on 2026-11-30. The reason is the same for all of them: **each carried
+Twelve were retired together in 7j; eight are kept here. The four
+`Testing_agentic_ai_deID_lab_*` notebooks for redaction and scanning, over a
+directory and over archives, were deleted later (2026-11-30 and 2026-12-01).
+The reason is the same for all of them: **each carried
 its own copy of the pipeline**, and the copies had drifted from each other and
 from the library. Between them they held **46 violations** of
 `tests/test_notebook_thinness.py` — their own S3 listing, their own
@@ -27,9 +28,6 @@ phases 4 through 7 closed.
 
 | notebook | what it was |
 |---|---|
-| `Testing_agentic_ai_deID_lab_redaction_direct_dicom.ipynb` | redaction over a directory |
-| `Testing_agentic_ai_deID_lab_redaction_archives.ipynb` | redaction over archives |
-| `Testing_agentic_ai_deID_lab_scanning_direct_dicom.ipynb` | scan over a directory |
 | `Testing_agentic_ai_deid_lab_pixel_complete.ipynb` | the 188-line config cell with 45 globals that `RunConfig` replaced |
 | `cloud_parallel_example.ipynb` | S3 + multiprocessing, on top of `s3_integration.py` and `parallel_processing.py` |
 | `dicom_header_review.ipynb` | superseded by `survey_headers` + `values_by_tag`, and by the notebook's header-review step |
@@ -45,13 +43,6 @@ so the key list depended on which range request returned first — and selection
 slices that list **by index**. A resumable "process files 200–400 today"
 workflow therefore processed a different 200 every run. The library returns
 `sorted(loose)` for exactly this reason.
-
-⚠️ **The scanning notebook says `OUTPUT_DIR = './scan_output'  # temporary;
-files are scanned, not saved`.** That comment is the belief **defect #24**
-created — `scan --output` really does write marked-up files, and the runner
-layer used to discard them. That notebook has its own loop and never
-reached that code, but do not read the comment as a statement about the
-library.
 
 ## Why each script was retired
 

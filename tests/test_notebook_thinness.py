@@ -189,16 +189,17 @@ RETIRED_IN_7J = (
     "MDS_PDF_scanning.ipynb",
     "single_frame_manual_redaction.ipynb",
     "Testing_agentic_ai_deid_lab_pixel_complete.ipynb",
-    "Testing_agentic_ai_deID_lab_redaction_archives.ipynb",
-    "Testing_agentic_ai_deID_lab_redaction_direct_dicom.ipynb",
-    "Testing_agentic_ai_deID_lab_scanning_direct_dicom.ipynb",
 )
 
-#: Archived in 7j, then deleted outright on 2026-11-30: it was the one
-#: notebook that still carried saved outputs from a run. Gone from the archive
-#: and from the live set alike, and purged from public history.
+#: Archived in 7j, then deleted outright and purged from public history:
+#: ``scanning_archives`` (2026-11-30) carried saved output from a run; the
+#: other three (2026-12-01) named the secure workspace's paths and a study's
+#: ID lookup table. Gone from the archive and from the live set alike.
 DELETED_AFTER_7J = (
+    "Testing_agentic_ai_deID_lab_redaction_archives.ipynb",
+    "Testing_agentic_ai_deID_lab_redaction_direct_dicom.ipynb",
     "Testing_agentic_ai_deID_lab_scanning_archives.ipynb",
+    "Testing_agentic_ai_deID_lab_scanning_direct_dicom.ipynb",
 )
 
 
