@@ -8,10 +8,12 @@ import os
 import re
 import time
 from difflib import SequenceMatcher
-from typing import Optional, Tuple
+from typing import Mapping, Optional, Tuple
 
 import pydicom
-from pydicom.dataset import Dataset
+from pydicom.dataset import Dataset, FileMetaDataset, validate_file_meta
+from pydicom.multival import MultiValue
+from pydicom.uid import ExplicitVRBigEndian, ImplicitVRLittleEndian
 import numpy as np
 
 from deid_lab.types import (
@@ -48,6 +50,11 @@ from deid_lab.redaction.tag_based_boxes import (
     draw_boxes,
     evaluate_rules,
     load_rules_from_json as load_box_rules_from_json,
+)
+from deid_lab.uid_lookup import (
+    FILE_META_FOLLOWERS,
+    NO_UID_LOOKUP,
+    load_uid_tables,
 )
 from deid_lab.utils.dicom_detection import has_dicom_magic
 
@@ -100,6 +107,8 @@ class DICOMProcessor:
         torch_threads: Optional[int] = 6,
         gliner_labels: Tuple[str, ...] = GLINER_LABELS,
         gliner_threshold: float = GLINER_THRESHOLD,
+        uid_lookup: Mapping[str, str] = NO_UID_LOOKUP,
+        uid_lookup_tables: Optional[Mapping[str, Mapping[str, str]]] = None,
     ):
         """
         Initialize DICOM processor.
@@ -199,6 +208,26 @@ class DICOMProcessor:
                 non-string label, or a repeated one (``ValueError``).
             gliner_threshold: GLiNER's score threshold, ``0 < t <= 1``.
                 Default 0.5. Both are logged once, beside the thread count.
+            uid_lookup: One lookup table per UID tag, ``{tag: table path}``;
+                the tag a keyword (``StudyInstanceUID``) or hex
+                (``0020000D``). Each table is two columns, original UID and
+                masked UID, CSV or TSV, read by the patient-ID table's parser.
+                Only tags given a table are touched; a value with no row in
+                its tag's table is **blanked** and counted, and the file is
+                processed as normal. ``SOPInstanceUID`` takes the file meta's
+                ``MediaStorageSOPInstanceUID`` with it. **Top-level elements
+                only** -- a UID inside a sequence is not looked at. Runs
+                before the recipe, under ``header_mode=redact``; ``review``
+                records what it would do. Refused here, with ``ValueError``,
+                on anything preflight check 26 reports. See
+                :mod:`deid_lab.uid_lookup`.
+            uid_lookup_tables: The same, already loaded --
+                ``{keyword: {original: masked}}``, as ``BatchPipeline`` hands
+                over so the files are read once. Wins over ``uid_lookup``.
+
+                ⚠️ ``compression`` re-encodes through pydicom's
+                ``compress()``, which assigns a fresh ``SOPInstanceUID``, so a
+                masked ``SOPInstanceUID`` does not survive a compressed run.
         """
         self.recipe = recipe
         self.torch_threads = torch_threads
@@ -270,6 +299,18 @@ class DICOMProcessor:
             # Checked here rather than inside the loader, which returns early
             # on some malformed files without reaching its own tail.
             require_usable_table(self.lookup_table_dict, lookup_table)
+
+        # UID tables, one per tag -- pre-loaded when the pipeline built us,
+        # read here otherwise. Copied either way, so the caller's dicts are
+        # never the ones consulted.
+        if uid_lookup_tables is not None:
+            self.uid_lookup_tables = {
+                keyword: dict(table)
+                for keyword, table in uid_lookup_tables.items()}
+        else:
+            self.uid_lookup_tables = load_uid_tables(uid_lookup)
+        for keyword, table in self.uid_lookup_tables.items():
+            logger.info("✓ UID lookup: %d entries for %s", len(table), keyword)
 
         # --- Bounding-box rules (tag-based) --------------------------------
         if bounding_box_rules is not None:
@@ -539,7 +580,7 @@ class DICOMProcessor:
             parent = os.path.dirname(output_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            dcm.save_as(output_path, enforce_file_format=True)
+            self._save(dcm, output_path, audit)
             audit.output_hash = self._compute_file_hash(output_path)
             audit.success = True
 
@@ -642,7 +683,7 @@ class DICOMProcessor:
 
             # Serialise processed DICOM to bytes
             buf = io.BytesIO()
-            dcm.save_as(buf, enforce_file_format=True)
+            self._save(dcm, buf, audit)
             output_bytes = buf.getvalue()
 
             # Optionally persist to disk as well
@@ -798,6 +839,106 @@ class DICOMProcessor:
             else:
                 audit.header_values[name] = None   # absent, not empty
 
+    def _apply_uid_lookup(self, dcm: Dataset, audit: FileAuditLog) -> None:
+        """Mask each UID tag that has a table, from that table.
+
+        ``header_mode=redact``: a value in the table is replaced by its masked
+        UID; a value with **no row is blanked**, counted in
+        ``audit.uids_blanked``, logged, and the file carries on -- it is never
+        skipped for this (operator: "it shouldn't occur, but if it does it
+        shouldn't stop the processing of the file"). A multi-valued element
+        is masked only if every value has a row; otherwise the whole element
+        is blanked, so no original value survives beside masked ones.
+
+        ``SOPInstanceUID`` takes ``MediaStorageSOPInstanceUID`` with it, or
+        the file meta contradicts the dataset. A dataset with no
+        ``file_meta`` at all is masked without one.
+
+        ``review`` changes nothing and records ``mask`` / ``blank`` /
+        ``absent`` per tag in ``audit.uid_lookup_review``; ``off`` does
+        nothing. **Top-level elements only**: a UID inside a sequence is not
+        looked at, by the operator's decision.
+
+        No UID is logged or audited -- tag keywords and counts only.
+        """
+        if not self.uid_lookup_tables or self.header_mode is HeaderMode.OFF:
+            return
+        reviewing = self.header_mode is HeaderMode.REVIEW
+        for keyword, table in self.uid_lookup_tables.items():
+            if keyword not in dcm or dcm.data_element(keyword).is_empty:
+                if reviewing:
+                    audit.uid_lookup_review[keyword] = "absent"
+                continue
+            value = dcm.data_element(keyword).value
+            values = list(value) if isinstance(value, MultiValue) else [value]
+            masked = [table.get(str(v).strip()) for v in values]
+            matched = all(m is not None for m in masked)
+
+            if reviewing:
+                audit.uid_lookup_review[keyword] = "mask" if matched else "blank"
+                continue
+
+            if matched:
+                new_value = masked if isinstance(value, MultiValue) else masked[0]
+                counts = audit.uids_masked
+            else:
+                new_value = None
+                counts = audit.uids_blanked
+                logger.warning(
+                    "%s: %s has no row in its UID lookup table, so it is "
+                    "blanked; the rest of the file is processed as normal",
+                    audit.file_path, keyword,
+                )
+            setattr(dcm, keyword, new_value)
+            counts[keyword] = counts.get(keyword, 0) + 1
+
+            follower = FILE_META_FOLLOWERS.get(keyword)
+            file_meta = getattr(dcm, "file_meta", None)
+            if follower and file_meta is not None:
+                setattr(file_meta, follower, new_value if matched else "")
+
+    def _save(self, dcm: Dataset, target, audit: FileAuditLog) -> None:
+        """Write *dcm* as a Part 10 file -- the one save both entry points use.
+
+        Always ``enforce_file_format=True``, as before, except in the one case
+        it cannot be: ``SOPInstanceUID`` was blanked by UID masking and is
+        still empty. pydicom refuses an empty ``MediaStorageSOPInstanceUID``
+        under that flag, which would turn "blank it and carry on" into a
+        failed file. That case takes the same steps the flag takes -- transfer
+        syntax, class UID, version and implementation elements, group length,
+        a preamble and ``DICM`` -- minus that single refusal.
+        """
+        if not (audit.uids_blanked.get("SOPInstanceUID")
+                and not dcm.get("SOPInstanceUID")):
+            dcm.save_as(target, enforce_file_format=True)
+            return
+
+        meta = getattr(dcm, "file_meta", None)
+        if meta is None:
+            meta = dcm.file_meta = FileMetaDataset()
+        if "TransferSyntaxUID" not in meta:
+            # What dcmwrite infers, and no more.
+            encoding = getattr(dcm, "original_encoding", (None, None))
+            if encoding == (True, True):
+                meta.TransferSyntaxUID = ImplicitVRLittleEndian
+            elif encoding == (False, False):
+                meta.TransferSyntaxUID = ExplicitVRBigEndian
+        sop_class = dcm.get("SOPClassUID")
+        if "MediaStorageSOPClassUID" not in meta or (
+                sop_class and sop_class != meta.MediaStorageSOPClassUID):
+            meta.MediaStorageSOPClassUID = sop_class
+        # validate_file_meta adds the version and implementation elements and
+        # checks the rest are present; given a stand-in so its one refusal --
+        # the empty instance UID -- is the only check skipped.
+        meta.MediaStorageSOPInstanceUID = "1"
+        validate_file_meta(meta, enforce_standard=True)
+        meta.MediaStorageSOPInstanceUID = ""
+        if "FileMetaInformationGroupLength" not in meta:
+            meta.FileMetaInformationGroupLength = 0     # set on write
+        if not getattr(dcm, "preamble", None):
+            dcm.preamble = b"\x00" * 128
+        dcm.save_as(target, enforce_file_format=False)
+
     def _apply_header_actions(
         self,
         dcm: Dataset,
@@ -820,6 +961,9 @@ class DICOMProcessor:
         gated. Doing otherwise would make ``header_mode`` quietly change which
         files a run processes and where they land.
 
+        UID masking (:meth:`_apply_uid_lookup`) comes next, before any recipe
+        action, so a recipe that blanks a masked tag still wins.
+
         Returns:
             True if processing should continue, False if the file should be
             skipped.  On False the reason is already in ``audit.errors``.
@@ -828,6 +972,11 @@ class DICOMProcessor:
         if self._apply_id_resolution(
                 dcm, audit, source_path, rewrite_header=redacting).skip:
             return False
+
+        # UID masking first, before any recipe action -- as the operator's
+        # original pipeline ordered it -- so a recipe that blanks the same
+        # tag still wins. Governs itself by header_mode.
+        self._apply_uid_lookup(dcm, audit)
 
         if self.header_mode is HeaderMode.REVIEW:
             self._record_header_values(dcm, audit)

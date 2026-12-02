@@ -14,7 +14,7 @@ released yet.
 ### Added
 
 - **`RunConfig` — one configuration schema** behind the CLI, the notebook and
-  the Python API, with a `validate()` preflight returning twenty-five checks as
+  the Python API, with a `validate()` preflight returning twenty-six checks as
   a report rather than raising. `--strict` refuses to start on an error.
 - **`DeidRunner`** — discovery, selection and processing as three steps.
 - **Four capability axes**: `--header-mode`, `--pixel-mode`, `--pixel-scope`
@@ -331,6 +331,25 @@ released yet.
   label count and the threshold are logged once per run, on the PII
   detector's settings line. The configuration notebook writes all 27 labels
   out, one per line, to edit.
+- **UID masking from lookup tables, one table per UID tag** (`--uid-lookup
+  TAG=FILE`, repeatable; `RunConfig.uid_lookup`, default `{}`). Until now
+  nothing remapped `StudyInstanceUID`, `SeriesInstanceUID` or
+  `SOPInstanceUID`. Each table is CSV or TSV, original UID then masked UID,
+  read by the patient-ID table's parser; TAG is a keyword or hex. Only tags
+  given a table are touched, and with none the output is byte-identical. A
+  UID with no row is blanked, counted in the audit (`uids_blanked`, beside
+  `uids_masked`), and the file processed as normal — never skipped.
+  `SOPInstanceUID` takes `MediaStorageSOPInstanceUID` with it; when it is
+  blanked the file is still written as Part 10, with that file meta element
+  empty. Top-level elements only. Runs before the recipe, so a recipe `BLANK`
+  still wins; `--header-mode review` records `mask`/`blank`/`absent` per tag
+  in `uid_lookup_review` and changes nothing. Preflight check 26 refuses a
+  tag that is not a UID attribute, a type UID (`SOPClassUID`,
+  `TransferSyntaxUID`, any `*ClassUID`, coding-scheme UIDs),
+  `MediaStorageSOPInstanceUID` named directly, a missing or empty table, a
+  masked value that is not a valid UID, and an original listed twice with
+  different masked values; the loader refuses the same. No UID is written to
+  the audit or the preflight report.
 
 ### Fixed
 

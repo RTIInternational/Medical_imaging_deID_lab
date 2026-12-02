@@ -141,6 +141,10 @@ class AuditLogger:
             "detected_pii": audit.detected_pii,
             "detected_text": audit.detected_text,
             "transitions_dropped": audit.transitions_dropped,
+            # Counts per tag keyword; never a UID.
+            "uids_masked": audit.uids_masked,
+            "uids_blanked": audit.uids_blanked,
+            "uid_lookup_review": audit.uid_lookup_review,
             # ⚠️ PHI when non-empty: original header values, recorded only
             # under header_mode=review. Empty on every ordinary run.
             "header_values": audit.header_values,
@@ -314,6 +318,10 @@ class ReportGenerator:
             # without a report having to parse error strings.
             "id_rules": {},
             "files_with_id_conflict": 0,
+            # UID masking totals by tag keyword. A non-zero uids_blanked means
+            # some file carried a UID its tag's table had no row for.
+            "uids_masked": {},
+            "uids_blanked": {},
             "file_types": {},
         }
 
@@ -355,6 +363,10 @@ class ReportGenerator:
                     )
                 if resolution.get("conflict"):
                     summary["files_with_id_conflict"] += 1
+
+                for key in ("uids_masked", "uids_blanked"):
+                    for tag, count in (data.get(key) or {}).items():
+                        summary[key][tag] = summary[key].get(tag, 0) + count
 
                 file_type = data.get("file_type", "unknown")
                 summary["file_types"][file_type] = (

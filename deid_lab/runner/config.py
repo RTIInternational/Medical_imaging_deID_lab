@@ -40,6 +40,7 @@ from deid_lab.redaction.ocr_pii import (GLINER_LABELS, GLINER_THRESHOLD,
 from deid_lab.runner.discovery import path_is_excluded
 from deid_lab.types import (FillColor, FrameSampling, HeaderMode,
                             PixelMode, PixelScope)
+from deid_lab.uid_lookup import normalise_uid_lookup, uid_lookup_problems
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +60,7 @@ PIPELINE_FIELDS: Tuple[str, ...] = (
     "skip_unmatched", "replace_header_ids", "enhanced_small_text",
     "ocr_enhanced_config", "use_gliner", "use_builtin_patterns", "fill_color",
     "header_mode", "pixel_mode", "pixel_scope", "frame_sampling",
-    "torch_threads", "gliner_labels", "gliner_threshold",
+    "torch_threads", "gliner_labels", "gliner_threshold", "uid_lookup",
 )
 
 #: Keys ``_detect_layout_transitions`` accepts. ``smart_sampling_config`` is
@@ -134,6 +135,13 @@ class RunConfig:
     replace_header_ids: bool = True
     replace_path_ids: bool = False
     match_patient_tags: bool = False
+    #: One lookup table per UID tag: ``{"StudyInstanceUID": "study.csv"}``.
+    #: Keys may be keywords or hex (``"0020000D"``, ``"(0020,000D)"``) and are
+    #: normalised to keywords on construction, into a copy. Each table is two
+    #: columns, original UID and masked UID. Only these tags are masked; a
+    #: value with no row is blanked and counted, never skipped. Empty (the
+    #: default) leaves every UID as it is. ``validate()`` check 26.
+    uid_lookup: Dict[str, str] = field(default_factory=dict)
 
     # ── pixel de-identification ───────────────────────────────────────────
     enable_ocr: bool = True
@@ -195,6 +203,9 @@ class RunConfig:
         # other shape is left as given for validate() to name.
         if isinstance(self.gliner_labels, list):
             self.gliner_labels = tuple(self.gliner_labels)
+        # Hex keys become keywords, so the CLI, the notebook and validate()
+        # all see the same spelling. A copy: the caller's dict is not ours.
+        self.uid_lookup = normalise_uid_lookup(self.uid_lookup)
         self._resolve_axes()
 
     # ── the two axes ──────────────────────────────────────────────────────
@@ -643,6 +654,25 @@ def _gliner_threshold_is_a_usable_score(cfg: RunConfig):
                    "the default is 0.5.",
         )]
     return []
+def _uid_lookup_tables_are_usable(cfg: RunConfig):
+    """Row 26. The UID tables, one per tag (2026-12-01).
+
+    Every finding is an error, because the processor refuses the same things
+    with ``ValueError`` when the tables load -- after preflight, and before
+    any file. Refused: a tag that is not a DICOM UID attribute (VR UI); a
+    *type* UID -- ``SOPClassUID``, ``TransferSyntaxUID`` and the like, which
+    say what kind of file it is rather than whose; ``MediaStorageSOPInstanceUID``
+    named directly, which follows ``SOPInstanceUID`` on its own; a missing,
+    unreadable or empty table; a masked value that is not a valid UID; an
+    original listed twice with different masked values. The rules live in
+    :mod:`deid_lab.uid_lookup` so the loader and this cannot disagree.
+
+    Messages name the tag, the file and a row number -- never a UID.
+    """
+    if not cfg.uid_lookup:
+        return []
+    return [Finding(check, ERROR, message, remedy=remedy)
+            for check, message, remedy in uid_lookup_problems(cfg.uid_lookup)]
 
 
 def _redacting_all_text_obscures_the_image(cfg: RunConfig):
@@ -1002,4 +1032,5 @@ _CHECKS = (
     _torch_threads_is_a_usable_thread_count,        # 23 -- torch_threads
     _gliner_labels_are_a_usable_list,               # 24 -- gliner_labels
     _gliner_threshold_is_a_usable_score,            # 25 -- gliner_threshold
+    _uid_lookup_tables_are_usable,                  # 26 -- uid_lookup
 )

@@ -32,6 +32,7 @@ from deid_lab.runner import DeidRunner, RunConfig
 from deid_lab.audit.logger import ReportGenerator
 from deid_lab.utils.run_stamp import new_run_id
 from deid_lab.types import FillColor, HeaderMode, PixelMode, PixelScope
+from deid_lab.uid_lookup import normalise_uid_tag
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +178,43 @@ class CommaSeparated(click.ParamType):
 
 
 COMMA_SEPARATED = CommaSeparated()
+class UidLookupPair(click.ParamType):
+    """``TAG=FILE`` for ``--uid-lookup``: a UID tag and its lookup table.
+
+    TAG is a keyword (``StudyInstanceUID``) or hex (``0020000D``,
+    ``(0020,000D)``), normalised to the keyword here. Only the shape is a
+    usage error, plus a missing file -- as ``click.Path(exists=True)`` makes
+    it for ``--lookup-table``. Whether the tag may carry a table, and whether
+    the table's rows are valid, is preflight's check 26, with the other
+    findings.
+    """
+
+    name = "TAG=FILE"
+
+    def convert(self, value, param, ctx):
+        if isinstance(value, tuple):
+            return value
+        tag, sep, path = str(value).partition("=")
+        tag, path = tag.strip(), path.strip()
+        if not sep or not tag or not path:
+            self.fail(
+                "expected TAG=FILE, e.g. StudyInstanceUID=study_uids.csv",
+                param, ctx)
+        if not os.path.exists(path):
+            self.fail(f"File {path!r} does not exist.", param, ctx)
+        return normalise_uid_tag(tag), path
+
+
+def _uid_lookup_dict(ctx, param, pairs):
+    """The repeated ``--uid-lookup`` pairs as RunConfig's ``{keyword: path}``."""
+    out = {}
+    for keyword, path in pairs or ():
+        if keyword in out:
+            raise click.BadParameter(
+                f"{keyword} is given more than once; one table per tag",
+                ctx=ctx, param=param)
+        out[keyword] = path
+    return out
 
 
 def _shared_options(fn):
@@ -235,6 +273,15 @@ def _shared_options(fn):
                       help="Enable partial/substring matching for lookup table PatientID replacement (default: off)"),
         click.option("--skip-unmatched/--no-skip-unmatched", default=False,
                       help="Skip files whose PatientID is not found in the lookup table (default: off)"),
+        click.option("--uid-lookup", type=UidLookupPair(), multiple=True,
+                      callback=_uid_lookup_dict,
+                      help="Mask a UID tag from its own lookup table, "
+                           "TAG=FILE (repeatable, one table per tag); TAG is "
+                           "a keyword or hex, e.g. StudyInstanceUID or "
+                           "0020000D. The table is CSV/TSV: original UID, "
+                           "masked UID. A UID with no row is blanked and the "
+                           "file still processed. Top-level elements only; "
+                           "runs before the recipe (default: no UIDs masked)"),
         click.option("--probe-magic/--no-probe-magic", default=True,
                       help="Range-request unrecognised S3 keys for DICM magic bytes "
                            "(default: on; one 132-byte request per unrecognised key)"),
@@ -387,7 +434,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   ocr_enhanced_config, use_gliner, use_builtin_patterns,
                   fill_color, header_mode, pixel_mode, pixel_scope,
                   frame_sampling, io_workers, torch_threads,
-                  gliner_labels, gliner_threshold,
+                  gliner_labels, gliner_threshold, uid_lookup,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     # perf_counter: time.time() is 15.6 ms on Windows and adjustable, so
@@ -457,6 +504,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         match_patient_tags=match_patient_tags,
         fuzzy_lookup=fuzzy_lookup,
         skip_unmatched=skip_unmatched,
+        uid_lookup=uid_lookup,
         strict_recipe=strict,
         # The nine the CLI could not reach until 7b.
         replace_header_ids=replace_header_ids,

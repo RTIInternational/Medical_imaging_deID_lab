@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import BinaryIO, Dict, List, Optional, Tuple, Union
+from typing import BinaryIO, Dict, List, Mapping, Optional, Tuple, Union
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +18,8 @@ from deid_lab.ids import (
     resolve_ids,
     rewrite_for,
 )
+from deid_lab.uid_lookup import (NO_UID_LOOKUP, load_uid_tables,
+                                 normalise_uid_lookup)
 from deid_lab.observer import RunProgress, resolve as resolve_observer
 from deid_lab.processors.detections import (
     DETECTION_FIELDNAMES,
@@ -94,6 +96,7 @@ class BatchPipeline:
         torch_threads: Optional[int] = 6,
         gliner_labels: Tuple[str, ...] = GLINER_LABELS,
         gliner_threshold: float = GLINER_THRESHOLD,
+        uid_lookup: Mapping[str, str] = NO_UID_LOOKUP,
     ):
         """
         Initialize batch pipeline.
@@ -153,6 +156,12 @@ class BatchPipeline:
                 Default the 27 ``ocr_pii.GLINER_LABELS``. DICOM only.
             gliner_threshold: GLiNER's score threshold, ``0 < t <= 1``.
                 Default 0.5. See DICOMProcessor for both.
+            uid_lookup: One lookup table per UID tag, ``{tag: table path}``,
+                the tag a keyword or hex. Loaded here, once, and handed to
+                DICOMProcessor as ``uid_lookup_tables``; ``ValueError`` on
+                anything preflight check 26 reports. Empty (the default)
+                leaves every UID as it is. See DICOMProcessor and
+                deid_lab.uid_lookup.
         """
         self.recipe_path = recipe_path
         self.enable_ocr = enable_ocr
@@ -181,6 +190,10 @@ class BatchPipeline:
             # A supplied-but-empty table would otherwise be indistinguishable
             # from no table, and every ID would pass through unblinded.
             require_usable_table(self.lookup_table_dict, lookup_table)
+
+        # UID tables, one per tag: read once here, as the patient-ID table is.
+        self.uid_lookup = normalise_uid_lookup(uid_lookup)
+        self.uid_lookup_tables = load_uid_tables(self.uid_lookup)
 
         # Parse recipe
         parser = RecipeParser()
@@ -220,6 +233,7 @@ class BatchPipeline:
             torch_threads=torch_threads,
             gliner_labels=gliner_labels,
             gliner_threshold=gliner_threshold,
+            uid_lookup_tables=self.uid_lookup_tables,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         

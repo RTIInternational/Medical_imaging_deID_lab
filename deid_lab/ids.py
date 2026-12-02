@@ -87,6 +87,7 @@ __all__ = [
     "UNIDENTIFIABLE_ERROR",
     "conflict_error",
     "load_lookup_table",
+    "read_lookup_rows",
     "require_usable_table",
     "lookup",
     "split_path",
@@ -151,6 +152,27 @@ def load_lookup_table(path: str) -> Tuple[Dict[str, str], List[str]]:
     before Phase 5b, and ``RunConfig.validate`` reached the second one by
     building a ``BatchPipeline.__new__`` shell to call it unbound.
     """
+    rows, fieldnames = read_lookup_rows(path)
+    if len(fieldnames) < 2:
+        return {}, fieldnames
+    # Later rows win, as they always have; read_lookup_rows keeps the
+    # duplicates for a caller that must refuse them (the UID tables).
+    return {original: replacement for _n, original, replacement in rows}, \
+        fieldnames
+
+
+def read_lookup_rows(
+    path: str,
+) -> Tuple[List[Tuple[int, str, str]], List[str]]:
+    """The parser behind :func:`load_lookup_table`, with every row kept.
+
+    Returns ``(rows, fieldnames)``: one ``(data_row_number, original,
+    replacement)`` per data row whose first column is not empty, in file
+    order and **duplicates included** -- which a dict cannot say, and which
+    is how :mod:`deid_lab.uid_lookup` refuses an original listed twice with
+    different values. Numbers count data rows from 1, so a message can point
+    at a row without quoting it. Empty when there are fewer than two columns.
+    """
     with open(path, "r", encoding="utf-8-sig") as handle:
         sample = handle.read(4096)
 
@@ -168,17 +190,17 @@ def load_lookup_table(path: str) -> Tuple[Dict[str, str], List[str]]:
 
         fieldnames = list(reader.fieldnames or [])
         if len(fieldnames) < 2:
-            return {}, fieldnames
+            return [], fieldnames
 
         id_col, mapped_col = fieldnames[0], fieldnames[1]
-        mapping: Dict[str, str] = {}
-        for row in reader:
+        rows: List[Tuple[int, str, str]] = []
+        for number, row in enumerate(reader, start=1):
             original = (row.get(id_col) or "").strip()
             replacement = (row.get(mapped_col) or "").strip()
             if original:
-                mapping[original] = replacement
+                rows.append((number, original, replacement))
 
-    return mapping, fieldnames
+    return rows, fieldnames
 
 
 def require_usable_table(

@@ -344,9 +344,13 @@ class TestPreflightChecksThem:
         assert finding.remedy and finding.remedy.endswith(".") and name in finding.remedy
 
     def test_both_checks_are_registered(self):
+        # Rows 24 and 25, straight after row 23 (torch_threads). Row numbers
+        # are not tuple positions: row 3 is a comment, rows 10 and 14 share one
+        # function, and later rows (26, uid_lookup) follow these two.
         names = [c.__name__ for c in config_mod._CHECKS]
-        assert names[-2:] == ["_gliner_labels_are_a_usable_list",
-                              "_gliner_threshold_is_a_usable_score"]
+        i = names.index("_torch_threads_is_a_usable_thread_count")
+        assert names[i + 1:i + 3] == ["_gliner_labels_are_a_usable_list",
+                                      "_gliner_threshold_is_a_usable_score"]
 
 
 # ──────────────────────────────────────────────────────── the command line ──
