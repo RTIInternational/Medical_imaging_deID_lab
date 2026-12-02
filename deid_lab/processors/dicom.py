@@ -41,7 +41,8 @@ from deid_lab.recipe.replacements import (
     set_year,
 )
 from deid_lab.redaction.fill import image_fill_context, resolve_fill
-from deid_lab.redaction.ocr_pii import PixelRedactor, OCREngine, PIIDetector
+from deid_lab.redaction.ocr_pii import (GLINER_LABELS, GLINER_THRESHOLD,
+                                        PixelRedactor, OCREngine, PIIDetector)
 from deid_lab.redaction.tag_based_boxes import (
     box_audit_entries,
     draw_boxes,
@@ -97,6 +98,8 @@ class DICOMProcessor:
         pixel_scope: Optional[PixelScope] = None,
         frame_sampling: Optional[FrameSampling] = None,
         torch_threads: Optional[int] = 6,
+        gliner_labels: Tuple[str, ...] = GLINER_LABELS,
+        gliner_threshold: float = GLINER_THRESHOLD,
     ):
         """
         Initialize DICOM processor.
@@ -189,9 +192,18 @@ class DICOMProcessor:
                 over the 30-file corpus measured GLiNER at 83.5% of the run,
                 every call on one thread, before this existed. None leaves
                 torch's count alone. Logged once, when the detector is built.
+            gliner_labels: What GLiNER is asked to find in each OCR'd string.
+                Default :data:`~deid_lab.redaction.ocr_pii.GLINER_LABELS`, the
+                27 it was always asked for. DICOM only: the PDF review keeps
+                the constant. The detector refuses an empty list, a blank or
+                non-string label, or a repeated one (``ValueError``).
+            gliner_threshold: GLiNER's score threshold, ``0 < t <= 1``.
+                Default 0.5. Both are logged once, beside the thread count.
         """
         self.recipe = recipe
         self.torch_threads = torch_threads
+        self.gliner_labels = gliner_labels
+        self.gliner_threshold = gliner_threshold
         self.fill_color = FillColor(fill_color)
         self.header_mode = HeaderMode(header_mode)
 
@@ -280,17 +292,23 @@ class DICOMProcessor:
                 use_gliner=use_gliner,
                 use_builtin_patterns=use_builtin_patterns,
                 torch_threads=torch_threads,
+                gliner_labels=gliner_labels,
+                gliner_threshold=gliner_threshold,
             )
             # One pattern count, because there is one dictionary. Reporting
             # "custom patterns: 8" when none were supplied -- which is what
             # this said once the two dicts merged -- reads as a loaded file.
             # The thread count is here, once per run, rather than in every
-            # audit record (operator, 2026-11-20).
+            # audit record (operator, 2026-11-20); so are the label count and
+            # the threshold (2026-12-01).
             logger.info(
                 "✓ PII detector initialized (GLiNER: %s, GLiNER torch "
-                "threads: %s, %d PII regex pattern(s), default examples: %s)",
+                "threads: %s, GLiNER labels: %d, GLiNER threshold: %s, "
+                "%d PII regex pattern(s), default examples: %s)",
                 self.pii_detector.use_gliner,
                 "not set" if torch_threads is None else torch_threads,
+                len(gliner_labels),
+                gliner_threshold,
                 len(self.pii_detector.custom_pii_patterns),
                 self.pii_detector.use_builtin_patterns,
             )

@@ -155,6 +155,30 @@ class JsonObject(click.ParamType):
 JSON_OBJECT = JsonObject()
 
 
+class CommaSeparated(click.ParamType):
+    """A comma-separated list given inline, as a tuple of stripped items.
+
+    ``--gliner-labels "name, date ,date of birth"`` is
+    ``("name", "date", "date of birth")``. Labels contain spaces, so commas
+    separate them and only the spaces around each one are dropped. An empty
+    item -- a stray comma -- is kept, so preflight names it rather than the
+    parser quietly losing it. A tuple or list (the default, or a caller
+    invoking the command from Python) passes through as a tuple.
+    """
+
+    name = "list"
+
+    def convert(self, value, param, ctx):
+        if value is None:
+            return value
+        if isinstance(value, (tuple, list)):
+            return tuple(value)
+        return tuple(item.strip() for item in value.split(","))
+
+
+COMMA_SEPARATED = CommaSeparated()
+
+
 def _shared_options(fn):
     """Options common to both scan and redact commands."""
     decorators = [
@@ -287,6 +311,24 @@ def _shared_options(fn):
                            "classification because OCR leaves torch at one "
                            "thread each time it runs. Changes speed only, "
                            "never which text is found"),
+        # Defaults read from RunConfig too. DICOM only: pdf-review keeps
+        # ocr_pii's constants and has no such options (operator, 2026-12-01).
+        click.option("--gliner-labels", type=COMMA_SEPARATED,
+                      default=RunConfig.gliner_labels,
+                      metavar="LABELS",
+                      show_default=(f"the {len(RunConfig.gliner_labels)} "
+                                    f"built-in labels"),
+                      help="What GLiNER is asked to find in OCR'd DICOM "
+                           "text, comma-separated, e.g. \"name,date,date of "
+                           "birth\". Spaces around each label are dropped. "
+                           "Preflight refuses an empty list and a blank or "
+                           "repeated label"),
+        click.option("--gliner-threshold", type=float,
+                      default=RunConfig.gliner_threshold,
+                      show_default=True,
+                      help="GLiNER's score threshold for DICOM text: above "
+                           "0 and at most 1. Lower finds more, and more "
+                           "that is not PII"),
         # ── the two axes (7d) ───────────────────────────────
         # The subcommand is a preset: `scan` means --pixel-mode review and
         # `redact` means --pixel-mode redact, both with --header-mode redact.
@@ -345,6 +387,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   ocr_enhanced_config, use_gliner, use_builtin_patterns,
                   fill_color, header_mode, pixel_mode, pixel_scope,
                   frame_sampling, io_workers, torch_threads,
+                  gliner_labels, gliner_threshold,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     # perf_counter: time.time() is 15.6 ms on Windows and adjustable, so
@@ -426,6 +469,8 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         use_gliner=use_gliner,
         use_builtin_patterns=use_builtin_patterns,
         torch_threads=torch_threads,
+        gliner_labels=gliner_labels,
+        gliner_threshold=gliner_threshold,
         fill_color=FillColor(fill_color),
         # None means 'derive from the subcommand'; RunConfig does that.
         header_mode=HeaderMode(header_mode) if header_mode else None,

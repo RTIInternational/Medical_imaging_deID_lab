@@ -14,7 +14,7 @@ released yet.
 ### Added
 
 - **`RunConfig` — one configuration schema** behind the CLI, the notebook and
-  the Python API, with a `validate()` preflight returning twenty-three checks as
+  the Python API, with a `validate()` preflight returning twenty-five checks as
   a report rather than raising. `--strict` refuses to start on an error.
 - **`DeidRunner`** — discovery, selection and processing as three steps.
 - **Four capability axes**: `--header-mode`, `--pixel-mode`, `--pixel-scope`
@@ -316,6 +316,21 @@ released yet.
   audit field matched except `processing_time_sec`. The count is logged once
   per run, on the line that reports the PII detector's settings. Preflight
   refuses anything but a whole number of 1 or more (check 23).
+- **`--gliner-labels` and `--gliner-threshold` for `scan` and `redact`**
+  (`RunConfig.gliner_labels`, `RunConfig.gliner_threshold`;
+  `PIIDetector(gliner_labels=, gliner_threshold=)`). What GLiNER is asked to
+  find in OCR'd DICOM text, and the score it must reach, were written into
+  the call; they are now run settings, given on the command line as
+  `--gliner-labels "name,date,date of birth"` and `--gliner-threshold 0.4`.
+  **The defaults are unchanged** — the same 27 labels at 0.5 — so a run that
+  sets neither asks GLiNER exactly what it asked before. **DICOM only**: the
+  PDF review keeps the 27 labels and 0.5 and has no such options. Preflight
+  refuses an empty label list or a blank, non-string or repeated label
+  (check 24) and a threshold that is not a number above 0 and at most 1
+  (check 25); the detector refuses the same values when it is built. The
+  label count and the threshold are logged once per run, on the PII
+  detector's settings line. The configuration notebook writes all 27 labels
+  out, one per line, to edit.
 
 ### Fixed
 

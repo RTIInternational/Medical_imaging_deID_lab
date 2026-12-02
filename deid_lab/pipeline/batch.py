@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import BinaryIO, Dict, List, Optional, Union
+from typing import BinaryIO, Dict, List, Optional, Tuple, Union
 from datetime import datetime
 from pathlib import Path
 
@@ -24,6 +24,7 @@ from deid_lab.processors.detections import (
     detection_rows,
 )
 from deid_lab.processors.dicom import DICOMProcessor
+from deid_lab.redaction.ocr_pii import GLINER_LABELS, GLINER_THRESHOLD
 from deid_lab.processors.nifti import NIfTIProcessor
 from deid_lab.audit.logger import (AuditLogger, ReportGenerator,
                                    audit_files)
@@ -91,6 +92,8 @@ class BatchPipeline:
         pixel_scope: Optional[PixelScope] = None,
         frame_sampling: Optional[FrameSampling] = None,
         torch_threads: Optional[int] = 6,
+        gliner_labels: Tuple[str, ...] = GLINER_LABELS,
+        gliner_threshold: float = GLINER_THRESHOLD,
     ):
         """
         Initialize batch pipeline.
@@ -146,6 +149,10 @@ class BatchPipeline:
                 classification call because PaddleOCR leaves torch at one
                 thread after each OCR call. Default 6. None leaves torch
                 alone. See DICOMProcessor.
+            gliner_labels: What GLiNER is asked to find in OCR'd text.
+                Default the 27 ``ocr_pii.GLINER_LABELS``. DICOM only.
+            gliner_threshold: GLiNER's score threshold, ``0 < t <= 1``.
+                Default 0.5. See DICOMProcessor for both.
         """
         self.recipe_path = recipe_path
         self.enable_ocr = enable_ocr
@@ -211,6 +218,8 @@ class BatchPipeline:
             pixel_mode=pixel_mode,
             pixel_scope=pixel_scope,
             torch_threads=torch_threads,
+            gliner_labels=gliner_labels,
+            gliner_threshold=gliner_threshold,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         

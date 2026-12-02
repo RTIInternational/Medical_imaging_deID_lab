@@ -34,6 +34,9 @@ from typing import Any, Dict, Optional, Tuple
 
 from deid_lab.findings import ERROR, INFO, WARN, Finding, Report
 from deid_lab.recipe.conformance import check_recipe
+from deid_lab.redaction.ocr_pii import (GLINER_LABELS, GLINER_THRESHOLD,
+                                        check_gliner_labels,
+                                        check_gliner_threshold)
 from deid_lab.runner.discovery import path_is_excluded
 from deid_lab.types import (FillColor, FrameSampling, HeaderMode,
                             PixelMode, PixelScope)
@@ -56,7 +59,7 @@ PIPELINE_FIELDS: Tuple[str, ...] = (
     "skip_unmatched", "replace_header_ids", "enhanced_small_text",
     "ocr_enhanced_config", "use_gliner", "use_builtin_patterns", "fill_color",
     "header_mode", "pixel_mode", "pixel_scope", "frame_sampling",
-    "torch_threads",
+    "torch_threads", "gliner_labels", "gliner_threshold",
 )
 
 #: Keys ``_detect_layout_transitions`` accepts. ``smart_sampling_config`` is
@@ -152,6 +155,14 @@ class RunConfig:
     #: call on one thread, before this existed (2026-11-20). ``validate()``
     #: refuses anything but a whole number of 1 or more.
     torch_threads: int = 6
+    #: What GLiNER is asked to find in each OCR'd string, and the score it
+    #: must reach (2026-12-01). The defaults are the 27 labels and the 0.5
+    #: GLiNER was always asked for, so a run that sets neither is unchanged.
+    #: DICOM only: the PDF review keeps the constants. ``validate()`` refuses
+    #: an empty list, a blank, non-string or repeated label (check 24), and a
+    #: threshold that is not a number above 0 and at most 1 (check 25).
+    gliner_labels: Tuple[str, ...] = GLINER_LABELS
+    gliner_threshold: float = GLINER_THRESHOLD
 
     # ── the two axes (7d) ─────────────────────────────────────────────────
     # What this run does to headers, and what it does to pixels, asked
@@ -180,6 +191,10 @@ class RunConfig:
             self.path_filter = (self.path_filter,)
         else:
             self.path_filter = tuple(self.path_filter)
+        # click gives a tuple, a notebook a list: one run, so one type. Any
+        # other shape is left as given for validate() to name.
+        if isinstance(self.gliner_labels, list):
+            self.gliner_labels = tuple(self.gliner_labels)
         self._resolve_axes()
 
     # ── the two axes ──────────────────────────────────────────────────────
@@ -586,6 +601,50 @@ def _torch_threads_is_a_usable_thread_count(cfg: RunConfig):
     return []
 
 
+def _gliner_labels_are_a_usable_list(cfg: RunConfig):
+    """Row 24. GLiNER's labels for the DICOM path (2026-12-01).
+
+    An error, because the detector raises ``ValueError`` on the same values
+    when it is built -- after preflight, during the model load. The rule is
+    :func:`~deid_lab.redaction.ocr_pii.check_gliner_labels`, shared with the
+    detector: one or more non-blank strings, none repeated. An empty list
+    would ask GLiNER for nothing, and the run would look like it had looked.
+    """
+    try:
+        check_gliner_labels(cfg.gliner_labels)
+    except ValueError as exc:
+        return [Finding(
+            "invalid-gliner-labels", ERROR,
+            f"gliner_labels is not a usable label list ({exc}), and the PII "
+            f"detector refuses it when the models load",
+            remedy="Set gliner_labels to one or more distinct, non-blank "
+                   "labels, e.g. --gliner-labels \"name,date,date of "
+                   "birth\"; the default is the 27 built-in labels.",
+        )]
+    return []
+
+
+def _gliner_threshold_is_a_usable_score(cfg: RunConfig):
+    """Row 25. GLiNER's score threshold for the DICOM path (2026-12-01).
+
+    An error, for the reason row 24 is. ⚠️ ``True`` is ``1`` to Python and
+    would pass a range test, so a bool is refused explicitly (in
+    :func:`~deid_lab.redaction.ocr_pii.check_gliner_threshold`).
+    """
+    try:
+        check_gliner_threshold(cfg.gliner_threshold)
+    except ValueError as exc:
+        return [Finding(
+            "invalid-gliner-threshold", ERROR,
+            f"gliner_threshold={cfg.gliner_threshold!r} is not a usable "
+            f"score threshold ({exc}), and the PII detector refuses it when "
+            f"the models load",
+            remedy="Set gliner_threshold to a number above 0 and at most 1; "
+                   "the default is 0.5.",
+        )]
+    return []
+
+
 def _redacting_all_text_obscures_the_image(cfg: RunConfig):
     """Row 19 (7d-ii). ``redact`` + ``all_text`` blanks every text region.
 
@@ -941,4 +1000,6 @@ _CHECKS = (
     _audit_is_not_inside_the_output,                # 21 -- defect #27
     _io_workers_is_a_usable_thread_count,           # 22 -- io_workers
     _torch_threads_is_a_usable_thread_count,        # 23 -- torch_threads
+    _gliner_labels_are_a_usable_list,               # 24 -- gliner_labels
+    _gliner_threshold_is_a_usable_score,            # 25 -- gliner_threshold
 )

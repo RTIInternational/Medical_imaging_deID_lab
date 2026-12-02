@@ -823,6 +823,7 @@ DEFAULT_PII_PATTERNS: Dict[str, str] = {
 # ── Every entity, every match: the PDF review's question (Phase 4a-2) ──────
 # Imported here, not at the top, so this block is self-contained: Phase 3
 # edits OCREngine in this file in parallel.
+import numbers  # noqa: E402
 import operator  # noqa: E402
 from typing import Sequence  # noqa: E402
 
@@ -859,6 +860,54 @@ GLINER_LABELS: Tuple[str, ...] = (
 )
 #: ``detect_pii``'s threshold, which ``find_pii`` shares.
 GLINER_THRESHOLD = 0.5
+#: Since 2026-12-01 both are the **defaults** of ``detect_pii`` -- the DICOM
+#: pipeline's call -- which takes its own through ``PIIDetector(gliner_labels=,
+#: gliner_threshold=)`` (``--gliner-labels`` / ``--gliner-threshold``). The PDF
+#: review's ``find_pii`` / ``find_pii_many`` always use these constants
+#: (operator: DICOM only).
+
+
+def check_gliner_labels(labels) -> Tuple[str, ...]:
+    """*labels* as a tuple, or ``ValueError`` saying what is wrong with it.
+
+    One rule for preflight (``RunConfig.validate``, check 24) and for
+    :class:`PIIDetector`, which refuses the same values when it is built --
+    without ``--strict`` a run starts despite a preflight error. A label list
+    is a list (or tuple) of one or more non-blank strings, no two the same
+    once case and surrounding spaces are ignored. A bare string is refused: it
+    would be read one character at a time. The labels are kept as given.
+    """
+    if isinstance(labels, (str, bytes)) or not isinstance(labels, (list, tuple)):
+        raise ValueError(
+            f"a list of label strings is needed, not {type(labels).__name__}")
+    labels = tuple(labels)
+    if not labels:
+        raise ValueError("the label list is empty, so GLiNER would find nothing")
+    seen = set()
+    for label in labels:
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError(f"{label!r} is not a label: each must be non-blank text")
+        key = label.strip().casefold()
+        if key in seen:
+            raise ValueError(f"{label!r} is in the list twice")
+        seen.add(key)
+    return labels
+
+
+def check_gliner_threshold(threshold) -> float:
+    """*threshold* as a float, or ``ValueError``: a number with 0 < t <= 1.
+
+    Preflight's check 25 and :class:`PIIDetector` share it. ⚠️ ``True`` is an
+    ``int`` to Python and would read as 1, so a bool is refused explicitly;
+    NaN fails the range test by itself.
+    """
+    if isinstance(threshold, bool) or not isinstance(threshold, numbers.Real):
+        raise ValueError(
+            f"a number is needed, not {type(threshold).__name__}")
+    if not 0 < threshold <= 1:
+        raise ValueError(f"{threshold!r} is not above 0 and at most 1")
+    return float(threshold)
+
 #: GLiNER reads at most this many **words, by its own splitter** -- not
 #: subword tokens -- and silently drops the rest (a Python warning only).
 #: Measured by the planner: a planted name found at word 378, lost at 383.
@@ -1089,6 +1138,8 @@ class PIIDetector:
         use_gliner: bool = True,
         use_builtin_patterns: bool = True,
         torch_threads: Optional[int] = None,
+        gliner_labels: Optional[Sequence[str]] = None,
+        gliner_threshold: Optional[float] = None,
     ):
         """Initialize the PII detector.
 
@@ -1124,12 +1175,29 @@ class PIIDetector:
                 :func:`set_torch_threads` for why once is not enough after
                 PaddleOCR. None (the default here) never touches torch's
                 count; the PDF review and the DICOM pipeline both pass 6.
+            gliner_labels: What :meth:`detect_pii` -- the DICOM pipeline's
+                call -- asks GLiNER to find. None (the default) means
+                :data:`GLINER_LABELS`, today's 27. :meth:`find_pii` and
+                :meth:`find_pii_many`, the PDF review's calls, ignore it and
+                always ask for :data:`GLINER_LABELS` (operator: DICOM only).
+                ``ValueError`` from :func:`check_gliner_labels` for an empty
+                list, a blank or non-string label, or a repeated one.
+            gliner_threshold: :meth:`detect_pii`'s GLiNER score threshold,
+                ``0 < t <= 1``; None means :data:`GLINER_THRESHOLD` (0.5).
+                DICOM only, as ``gliner_labels`` is. ``ValueError`` from
+                :func:`check_gliner_threshold` otherwise.
         """
         self.use_gliner = False
         self.model = None
         self.use_builtin_patterns = bool(use_builtin_patterns)
         self.torch_threads: Optional[int] = (
             None if torch_threads is None else _thread_count(torch_threads))
+        # Read from the module at call time, not bound as defaults, so the
+        # constants stay the one place the defaults are written.
+        self.gliner_labels: Tuple[str, ...] = check_gliner_labels(
+            GLINER_LABELS if gliner_labels is None else gliner_labels)
+        self.gliner_threshold: float = check_gliner_threshold(
+            GLINER_THRESHOLD if gliner_threshold is None else gliner_threshold)
 
         # One dictionary. Supplied patterns go in first, then the examples
         # fill whatever names are left.
@@ -1342,18 +1410,24 @@ class PIIDetector:
         set immediately before every ``predict_entities`` call (operator,
         2026-11-20). A full DICOM redact run measured 83.5% of its time in
         this call, all 1,402 calls on the one thread PaddleOCR leaves behind.
+
+        GLiNER is asked for the detector's ``gliner_labels`` at its
+        ``gliner_threshold`` (2026-12-01) -- by default :data:`GLINER_LABELS`
+        at :data:`GLINER_THRESHOLD`, the call this made before they were
+        settings.
         """
         if not text or not text.strip():
             return None
 
         if self.use_gliner and self.model:
-            entities = list(GLINER_LABELS)
+            entities = list(self.gliner_labels)
             # Immediately before the call, every call: the DICOM pipeline
             # OCRs between calls and PaddleOCR leaves torch at one thread each
             # time (see set_torch_threads). A no-op with torch_threads=None.
             self._set_threads()
             try:
-                predictions = self.model.predict_entities(text, entities, threshold=0.5)
+                predictions = self.model.predict_entities(
+                    text, entities, threshold=self.gliner_threshold)
                 if predictions:
                     return predictions[0]["label"]
             except Exception as e:
@@ -1499,6 +1573,9 @@ class PIIDetector:
         # Immediately before the call, every call: PaddleOCR resets torch to
         # one thread each time it runs (see set_torch_threads).
         threads = self._set_threads()
+        # The module constants, never self.gliner_labels / gliner_threshold:
+        # those are the DICOM pipeline's settings, and the PDF review's labels
+        # and threshold do not change (operator, 2026-12-01).
         answers = self.model.inference(flat, list(GLINER_LABELS), threshold=GLINER_THRESHOLD,
                                        batch_size=batch_size)
         if not isinstance(answers, list) or len(answers) != len(flat):
