@@ -206,7 +206,7 @@ def _shared_options(fn):
         click.option("--ocr-all-frames/--ocr-first-frame", default=False,
                       help="OCR every frame of multi-frame images in redact mode (default: first frame only)"),
         click.option("--match-patient-tags/--no-match-patient-tags", default=False,
-                      help="Fuzzy-match OCR text against PatientName/PatientID tags to detect PII (default: off)"),
+                      help="Fuzzy-match each OCR box, whole and word by word, against PatientName/PatientID to detect PII (default: off)"),
         click.option("--fuzzy-lookup/--no-fuzzy-lookup", default=False,
                       help="Enable partial/substring matching for lookup table PatientID replacement (default: off)"),
         click.option("--skip-unmatched/--no-skip-unmatched", default=False,

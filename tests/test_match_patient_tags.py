@@ -8,13 +8,46 @@ PatientName and PatientID before the PII detector runs, using
 Tokens are captured *before* header de-identification, so lookup-table
 replacement does not hide the original identifiers from the matcher.
 
-Measured ratios used below:
+Two checks, either of which flags a box:
+
+1. **Whole box.** The box text, stripped and lowercased, against each token.
+   This is the original check and is kept exactly, so nothing it caught is
+   lost and the label it gives is unchanged.
+2. **Any word.** The lowercased box text split on anything outside a-z and
+   0-9 (``[^0-9a-z]+``), words under two characters dropped -- the same
+   minimum the tokens have -- and each word against each token. The first
+   token, in token order, that any word matches gives the label.
+
+The second check exists because the whole-box ratio falls as OCR reads more
+of the name: for PatientName ``FALL TEST^JOHN``, a box reading ``FALL TEST``
+scores 0.615 against 'fall' and 0.571 against 'test' and was missed, so the
+surname stayed on the image.  Over-redacting a label that shares a word with
+the name (``TEST PATTERN`` when the surname is TEST) is accepted.
+
+Measured ratios used below, whole box:
     'doe'      vs 'doe'      1.000  match
     'doe.'     vs 'doe'      0.857  match
     'pt0O1234' vs 'pt001234' 0.875  match   (OCR misread 0 as O)
     'pt00123'  vs 'pt001234' 0.933  match
+    'text'     vs 'test'     0.750  match   (exactly at the threshold)
+    'pt001234 doe' vs 'pt001234' 0.800  match   (so it stays PATIENT_ID)
     'd0e'      vs 'doe'      0.667  no match
     'hr 72'    vs 'pt001234' 0.154  no match
+    'fall test'       vs 'fall' 0.615, vs 'test' 0.571  no match
+    'name: fall test' vs 'fall' 0.421                    no match
+    'fall test john'  vs 'john' 0.444                    no match
+    'doe, jane'       vs 'jane' 0.615                    no match
+    'patient id: pt001234' vs 'pt001234' 0.571           no match
+    'id pt001234 doe' vs 'pt001234' 0.696                no match
+
+and best single word against any token:
+    'fall', 'test', 'john', 'doe', 'pt001234'  1.000  match
+    'text'    vs 'test'  0.750  match
+    'johnson' vs 'john'  0.727  no match
+    'first'   vs 'test'  0.444  no match
+    'middle'  vs 'test'  0.200  no match
+    a one-character word vs a two-character token: at most 0.667, so it
+    could never reach 0.75 -- dropping such words only matters below that
 """
 from __future__ import annotations
 
@@ -137,6 +170,162 @@ class TestMatching:
         audit, _ = processor.process_bytes(dataset_bytes(ds), "u.dcm")
 
         assert audit.detected_pii == [], "stub PII only flags month tokens"
+
+
+NAME, ID = "PATIENT_NAME", "PATIENT_ID"
+FALL_TEST_JOHN = {"fall": NAME, "test": NAME, "john": NAME}
+
+
+def match(texts, tokens, **kwargs):
+    """Run the matcher on fresh boxes; return each box's pii_type."""
+    found = boxes(*texts)
+    DICOMProcessor._apply_patient_tag_matching(found, tokens, **kwargs)
+    return [b.pii_type for b in found]
+
+
+class TestAnyWordMatching:
+    """A box is flagged if the whole box, or any one word of it, matches.
+
+    Calls ``_apply_patient_tag_matching`` directly, with the name tokens of
+    ``FALL TEST^JOHN``. The ratios are in the module docstring.
+    """
+
+    @pytest.mark.parametrize("text, expected", [
+        ("JOHN", NAME),
+        ("123789", None),
+        ("First Name", None),
+        ("Middle", None),
+        ("FALL TEST", NAME),            # missed by the whole-box check
+        ("04", None),
+        ("20", None),
+        ("1996", None),
+        ("Name: FALL TEST", NAME),
+        ("FALL TEST JOHN", NAME),
+        ("JOHN FALL TEST", NAME),
+        ("TEST PATTERN", NAME),         # over-redaction, accepted
+        ("Text", NAME),                 # 0.75 vs 'test', whole box and word
+        ("Fall Risk", NAME),            # over-redaction, accepted
+        ("Johnson", None),              # 0.727 vs 'john'
+    ])
+    def test_name_strings(self, text, expected):
+        assert match([text], FALL_TEST_JOHN) == [expected]
+
+    def test_a_surname_read_as_two_words_is_caught(self):
+        """The case the whole-box check missed: 0.615 and 0.571."""
+        assert match(["FALL TEST"], FALL_TEST_JOHN) == [NAME]
+
+    def test_an_id_after_its_label_is_caught(self):
+        """'Patient ID: PT001234' scores 0.571 whole; the word is 1.0."""
+        assert match(["Patient ID: PT001234"], {"pt001234": ID}) == [ID]
+
+    def test_an_id_misread_inside_a_longer_box_is_caught(self):
+        """The word check uses the same fuzzy threshold as the whole box."""
+        assert match(["ID: PT0O1234"], {"pt001234": ID}) == [ID]
+
+    def test_a_comma_separates_words(self):
+        """'DOE, JANE' scores 0.615 against 'jane' whole."""
+        assert match(["DOE, JANE"], {"doe": NAME, "jane": NAME}) == [NAME]
+
+    def test_punctuation_with_no_space_separates_words(self):
+        """Split on any non-alphanumeric, not on whitespace alone.
+
+        'doe,jane' as one word is 0.545 against 'doe' and 0.667 against
+        'jane'; 'name:doe' is 0.545 against 'doe'.
+        """
+        tokens = {"doe": NAME, "jane": NAME}
+        assert match(["DOE,JANE", "Name:DOE"], tokens) == [NAME, NAME]
+
+    def test_a_word_exactly_at_the_threshold_matches(self):
+        """'jahn' vs 'john' is 0.75; the whole box 'name: jahn' is 0.43."""
+        assert match(["Name: JAHN"], FALL_TEST_JOHN) == [NAME]
+
+    def test_trailing_punctuation_still_matches(self):
+        assert match(["DOE."], {"doe": NAME, "jane": NAME}) == [NAME]
+
+    def test_both_labels_are_matched_by_word(self):
+        tokens = {"doe": NAME, "jane": NAME, "pt001234": ID}
+        assert match(["Name: DOE", "Pt. ID: PT001234"], tokens) == [NAME, ID]
+
+    def test_a_box_already_typed_is_left_alone(self):
+        """Whole-box and word matches alike: an existing label is kept."""
+        found = boxes("JOHN", "FALL TEST")
+        for box in found:
+            box.pii_type = "DATE_TEXT"
+
+        DICOMProcessor._apply_patient_tag_matching(found, FALL_TEST_JOHN)
+
+        assert [b.pii_type for b in found] == ["DATE_TEXT", "DATE_TEXT"]
+
+    def test_two_character_words_are_compared(self):
+        """Two characters is the token minimum, so it is the word minimum."""
+        assert match(["JO SMITH"], {"jo": NAME}) == [NAME]
+
+    def test_one_character_words_are_ignored(self):
+        """Visible only below 0.75: 'x' vs 'xz' is 0.667.
+
+        At the default threshold no one-character word can reach a
+        two-character token, so the threshold is lowered to show the word
+        is dropped rather than merely failing to score. The whole box,
+        'x q' vs 'xz', is 0.4.
+        """
+        assert match(["X Q"], {"xz": NAME}, threshold=0.6) == [None]
+
+    def test_the_whole_box_label_is_kept(self):
+        """'PT001234 DOE' matched PATIENT_ID as a whole box (0.8) before.
+
+        Word matching would have found 'doe' first, in token order; the
+        whole-box check runs first so the label it gave is unchanged.
+        """
+        tokens = {"doe": NAME, "jane": NAME, "pt001234": ID}
+        assert match(["PT001234 DOE"], tokens) == [ID]
+
+    def test_word_matches_take_the_first_token_in_token_order(self):
+        """'ID PT001234 DOE' is 0.696 whole; 'doe' precedes 'pt001234'.
+
+        Not the first word in the box: the label is deterministic in the
+        token order, as the whole-box loop is.
+        """
+        tokens = {"doe": NAME, "jane": NAME, "pt001234": ID}
+        assert match(["ID PT001234 DOE"], tokens) == [NAME]
+
+    def test_unrelated_multi_word_text_is_untouched(self):
+        tokens = {"doe": NAME, "jane": NAME, "pt001234": ID}
+        assert match(["HR 72", "MI 1.2", "TIS 0.4", "05 NOV 03"], tokens) == [
+            None, None, None, None]
+
+    def test_empty_and_one_character_boxes_are_skipped(self):
+        assert match(["", " ", "J"], {"jo": NAME}) == [None, None, None]
+
+    def test_no_tokens_matches_nothing(self):
+        assert match(["FALL TEST"], {}) == [None]
+
+
+class TestAnyWordMatchingEndToEnd:
+    def test_multi_word_boxes_are_labelled_and_filled(self):
+        """Through process_bytes: the surname box is redacted on the image."""
+        processor = build_processor(
+            ocr=StubOCR(boxes=boxes(
+                "FALL TEST", "Patient ID: PT001234", "Johnson", "HR 72")),
+            pii=StubPII(),
+            match_patient_tags=True,
+        )
+        ds = make_dataset(frame_fill=lambda i: 10,
+                          patient_name="FALL TEST^JOHN", patient_id="PT001234")
+
+        audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "u.dcm")
+
+        assert labels(audit) == {
+            ("FALL TEST", "PATIENT_NAME"),
+            ("Patient ID: PT001234", "PATIENT_ID"),
+        }
+
+        import io
+
+        arr = pydicom.dcmread(io.BytesIO(out_bytes), force=True).pixel_array
+        assert np.all(arr[8:20, 4:44] == 255), "'FALL TEST' box redacted"
+        assert np.all(arr[22:34, 4:44] == 255), "ID box redacted"
+        assert np.all(arr[36:48, 4:44] == 10), "'Johnson' box untouched"
+        assert np.all(arr[50:62, 4:44] == 10), "'HR 72' box untouched"
 
 
 class TestPrecedence:

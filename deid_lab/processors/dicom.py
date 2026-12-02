@@ -5,6 +5,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 import time
 from difflib import SequenceMatcher
 from typing import Optional, Tuple
@@ -1033,7 +1034,21 @@ class DICOMProcessor:
     ) -> None:
         """Pre-set ``pii_type`` on text boxes that fuzzy-match patient tokens.
 
-        Only boxes whose ``pii_type`` is still ``None`` are considered.
+        Only boxes whose ``pii_type`` is still ``None`` are considered. A box
+        is flagged by either of two checks, each at ``threshold``:
+
+        1. the whole box text against each token -- the original check, run
+           first and unchanged, so whatever it caught keeps its label;
+        2. failing that, each word of the box against each token. Words are
+           the lowercased text split on anything outside a-z and 0-9, kept
+           when two characters or longer (the token minimum). The first token,
+           in token order, that any word matches gives the label.
+
+        The word check is there because the whole-box ratio falls the more
+        of the name OCR reads: for PatientName ``FALL TEST^JOHN`` a box
+        reading ``FALL TEST`` scores 0.615 against "fall" and 0.571 against
+        "test", so the surname was left on the image. Labels that share a
+        word with the name (``TEST PATTERN``) are over-redacted; accepted.
         """
         if not patient_tokens:
             return
@@ -1048,6 +1063,14 @@ class DICOMProcessor:
                 if ratio >= threshold:
                     box.pii_type = label
                     break
+            else:
+                words = [w for w in re.split(r"[^0-9a-z]+", box_text)
+                         if len(w) >= 2]
+                for token, label in patient_tokens.items():
+                    if any(SequenceMatcher(None, word, token).ratio()
+                           >= threshold for word in words):
+                        box.pii_type = label
+                        break
 
     def _ocr_frame(
         self,

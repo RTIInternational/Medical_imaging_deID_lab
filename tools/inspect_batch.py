@@ -60,10 +60,8 @@ USE_GPU = False
 ENHANCED_SMALL_TEXT = False
 ENHANCED_CONFIG = None       # None uses the library default when enhanced
 
-# Fuzzy-match OCR text against PatientName/PatientID from the same file.
-# ⚠️ Known not to fire on a multi-word box -- defect #20 -- so a name read as
-# one box scores below threshold and stays amber. Left available so the effect
-# is visible rather than assumed.
+# Fuzzy-match OCR text against PatientName/PatientID from the same file: a box
+# is flagged when the whole box, or any one word of it, matches.
 MATCH_PATIENT_TAGS = False
 
 CUSTOM_PII_PATTERNS_PATH = None
