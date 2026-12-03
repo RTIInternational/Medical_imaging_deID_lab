@@ -217,6 +217,36 @@ def _uid_lookup_dict(ctx, param, pairs):
     return out
 
 
+class TagList(CommaSeparated):
+    """A comma-separated list of DICOM tags: a comma inside parentheses is
+    part of a tag, not a separator.
+
+    ``--header-gliner-add-tags "SoftwareVersions,(0018,1020),00181030"`` is
+    ``("SoftwareVersions", "(0018,1020)", "00181030")``. Each item is stripped;
+    an empty one is kept for preflight to name, as :class:`CommaSeparated`
+    does. Whether each is a tag is preflight's question (checks 27 and 28).
+    """
+
+    name = "tags"
+
+    def convert(self, value, param, ctx):
+        if value is None or isinstance(value, (tuple, list)):
+            return super().convert(value, param, ctx)
+        items, depth, current = [], 0, []
+        for char in value:
+            if char == "," and depth == 0:
+                items.append("".join(current).strip())
+                current = []
+                continue
+            depth += {"(": 1, ")": -1}.get(char, 0)
+            current.append(char)
+        items.append("".join(current).strip())
+        return tuple(items)
+
+
+TAG_LIST = TagList()
+
+
 def _shared_options(fn):
     """Options common to both scan and redact commands."""
     decorators = [
@@ -378,6 +408,30 @@ def _shared_options(fn):
                       help="GLiNER's score threshold for DICOM text: above "
                            "0 and at most 1. Lower finds more, and more "
                            "that is not PII"),
+        # The GLiNER header scan (2026-12-02). Defaults read from RunConfig.
+        click.option("--header-gliner/--no-header-gliner",
+                      default=RunConfig.header_gliner,
+                      help="Scan the free text left in the DICOM header "
+                           "after the recipe with GLiNER (the same labels and "
+                           "threshold) and replace each entity with its "
+                           "label in brackets, e.g. \"[name] seen on "
+                           "[date]\". Under --header-mode review the "
+                           "findings are recorded and nothing is changed. "
+                           "294 listed tags; PatientID and PatientName are "
+                           "never scanned (default: off)"),
+        click.option("--header-gliner-add-tags", type=TAG_LIST,
+                      default=RunConfig.header_gliner_add_tags,
+                      metavar="TAGS",
+                      help="Tags to scan beyond the list, comma-separated, "
+                           "each a keyword, (gggg,eeee) or ggggeeee, e.g. "
+                           "\"SoftwareVersions,(0018,1020)\". "
+                           "PatientID and PatientName are refused: the ID "
+                           "lookup writes the masked ID there"),
+        click.option("--header-gliner-skip-tags", type=TAG_LIST,
+                      default=RunConfig.header_gliner_skip_tags,
+                      metavar="TAGS",
+                      help="Listed tags not to scan, comma-separated, in the "
+                           "same forms. A skip wins over an add"),
         # ── the two axes (7d) ───────────────────────────────
         # The subcommand is a preset: `scan` means --pixel-mode review and
         # `redact` means --pixel-mode redact, both with --header-mode redact.
@@ -437,6 +491,8 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
                   fill_color, header_mode, pixel_mode, pixel_scope,
                   frame_sampling, io_workers, torch_threads,
                   gliner_labels, gliner_threshold, uid_lookup,
+                  header_gliner, header_gliner_add_tags,
+                  header_gliner_skip_tags,
                   probe_magic=True, strict=False, allow_overwrite=False):
     """Shared implementation for scan and redact commands."""
     # perf_counter: time.time() is 15.6 ms on Windows and adjustable, so
@@ -521,6 +577,9 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
         torch_threads=torch_threads,
         gliner_labels=gliner_labels,
         gliner_threshold=gliner_threshold,
+        header_gliner=header_gliner,
+        header_gliner_add_tags=header_gliner_add_tags,
+        header_gliner_skip_tags=header_gliner_skip_tags,
         fill_color=FillColor(fill_color),
         # None means 'derive from the subcommand'; RunConfig does that.
         header_mode=HeaderMode(header_mode) if header_mode else None,

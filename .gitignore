@@ -150,6 +150,10 @@ input_files/
 !recipes/*.dicom
 !examples/
 !examples/*.json
+# The GLiNER header scan's tag list: generic DICOM dictionary data (PS3.15
+# Table E.1-1), shipped with the package. One exact path, so *.csv stays
+# ignored everywhere else -- a run's CSVs are patient data.
+!deid_lab/data/header_scan_tags.csv
 
 # ── Run output ──────────────────────────────────────────────────────────
 # Everything a scan, redaction, survey or triage run produces on this

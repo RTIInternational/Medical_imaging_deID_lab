@@ -382,6 +382,13 @@ class FileAuditLog:
     #: values *before* de-identification, which is the point of a review run.
     #: Empty under ``redact`` and ``off``, so an ordinary run never carries it.
     header_values: Dict[str, Any] = field(default_factory=dict)
+    #: What the GLiNER header scan found (``header_gliner``, 2026-12-02):
+    #: ``mode``, ``values_scanned``, ``values_with_findings``,
+    #: ``values_rewritten``, ``findings`` (tag, keyword, label, count),
+    #: ``truncated`` (tag, keyword, vr, max_length, count) and ``skipped``
+    #: (reason: count). **Tags, labels and counts only -- never a value or the
+    #: text of a span.** Empty when the scan did not run.
+    header_gliner: Dict[str, Any] = field(default_factory=dict)
     id_resolution: Dict[str, Any] = field(default_factory=dict)
     processing_time_sec: float = 0.0
     errors: List[str] = field(default_factory=list)

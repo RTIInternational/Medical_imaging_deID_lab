@@ -97,6 +97,9 @@ class BatchPipeline:
         gliner_labels: Tuple[str, ...] = GLINER_LABELS,
         gliner_threshold: float = GLINER_THRESHOLD,
         uid_lookup: Mapping[str, str] = NO_UID_LOOKUP,
+        header_gliner: bool = False,
+        header_gliner_add_tags: Tuple[str, ...] = (),
+        header_gliner_skip_tags: Tuple[str, ...] = (),
     ):
         """
         Initialize batch pipeline.
@@ -162,6 +165,13 @@ class BatchPipeline:
                 anything preflight check 26 reports. Empty (the default)
                 leaves every UID as it is. See DICOMProcessor and
                 deid_lab.uid_lookup.
+            header_gliner: Scan the header's free text with GLiNER after
+                the recipe, replacing each entity with ``[label]``. Default
+                off. DICOM only.
+            header_gliner_add_tags: Tags scanned beyond the shipped list.
+                PatientID and PatientName are refused.
+            header_gliner_skip_tags: Listed tags not to scan. See
+                DICOMProcessor for all three.
         """
         self.recipe_path = recipe_path
         self.enable_ocr = enable_ocr
@@ -234,6 +244,9 @@ class BatchPipeline:
             gliner_labels=gliner_labels,
             gliner_threshold=gliner_threshold,
             uid_lookup_tables=self.uid_lookup_tables,
+            header_gliner=header_gliner,
+            header_gliner_add_tags=header_gliner_add_tags,
+            header_gliner_skip_tags=header_gliner_skip_tags,
         )
         self.nifti_processor = NIfTIProcessor(self.recipe)
         

@@ -1568,16 +1568,55 @@ class PIIDetector:
                 )
             return out
 
-    def _gliner_answer(self, pieces: Dict[str, List[Tuple[int, str]]], batch_size: int):
+    def gliner_entities(self, texts: Sequence[str], *,
+                        batch_size: int = 16) -> List[Tuple[PiiSpan, ...]]:
+        """GLiNER's entities in each of *texts*: the DICOM header scan's call.
+
+        ``header_gliner`` (2026-12-02; :mod:`deid_lab.processors.header_gliner`).
+        GLiNER only -- no regex patterns -- asked for **this detector's**
+        ``gliner_labels`` at its ``gliner_threshold``, the run's settings, as
+        :meth:`detect_pii` is. Every chunk of every text goes to
+        ``model.inference`` in **one call** (a file's values together); a
+        text longer than GLiNER's window is chunked as :meth:`find_pii` does
+        and the offsets are mapped back. Identical texts are sent once; blank
+        ones are not sent and have no entities.
+
+        ⚠️ **Raises** where :meth:`find_pii_many` falls back to patterns: a
+        header value GLiNER did not read is not a value it found nothing in,
+        and the caller fails the file. ``RuntimeError`` when GLiNER is not
+        loaded; :class:`MalformedPrediction` for an answer that is not a list
+        of entities; anything the model raises, as raised.
+        """
+        if not (self.use_gliner and self.model):
+            raise RuntimeError("GLiNER is not loaded, so the header cannot be scanned")
+        texts = list(texts)
+        for text in texts:
+            if not isinstance(text, str):
+                raise TypeError(f"gliner_entities takes text, not {type(text).__name__}")
+        unique = [t for t in dict.fromkeys(texts) if t.strip()]
+        if not unique:
+            return [() for _ in texts]
+        pieces = {text: _gliner_chunks(self.model, text) for text in unique}
+        answered = self._gliner_answer(pieces, batch_size, labels=self.gliner_labels,
+                                       threshold=self.gliner_threshold)
+        return [tuple(answered[t][0]) if t in answered else () for t in texts]
+
+    def _gliner_answer(self, pieces: Dict[str, List[Tuple[int, str]]], batch_size: int,
+                       *, labels: Optional[Sequence[str]] = None,
+                       threshold: Optional[float] = None):
         flat = [piece for chunks in pieces.values() for _offset, piece in chunks]
         # Immediately before the call, every call: PaddleOCR resets torch to
         # one thread each time it runs (see set_torch_threads).
         threads = self._set_threads()
-        # The module constants, never self.gliner_labels / gliner_threshold:
-        # those are the DICOM pipeline's settings, and the PDF review's labels
-        # and threshold do not change (operator, 2026-12-01).
-        answers = self.model.inference(flat, list(GLINER_LABELS), threshold=GLINER_THRESHOLD,
-                                       batch_size=batch_size)
+        # By default the module constants, never self.gliner_labels /
+        # gliner_threshold: those are the DICOM pipeline's settings, and the
+        # PDF review's labels and threshold do not change (operator,
+        # 2026-12-01). Only gliner_entities -- the DICOM header scan -- passes
+        # the detector's own.
+        answers = self.model.inference(
+            flat, list(GLINER_LABELS if labels is None else labels),
+            threshold=GLINER_THRESHOLD if threshold is None else threshold,
+            batch_size=batch_size)
         if not isinstance(answers, list) or len(answers) != len(flat):
             raise MalformedPrediction("one answer per text was expected")
         out, at = {}, 0

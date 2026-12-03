@@ -62,9 +62,6 @@ ARCHIVE = "examples/archive/"
 #: This list may only shrink. Adding to it needs the same justification as any
 #: of these: a caller exists, it is simply not one the AST can see.
 ALLOWED: dict[str, str] = {
-    "convert": (
-        "click's ParamType.convert, called by click when parsing an option"
-    ),
     "RunObserver": (
         "a typing.Protocol. Structural, not nominal -- a notebook cell "
         "satisfies it by having the methods, with no import and no base "

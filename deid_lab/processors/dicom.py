@@ -36,6 +36,8 @@ from deid_lab.ids import (
 )
 from deid_lab.processors import compression, frames, pixels
 from deid_lab.processors.detections import DetectionLog
+from deid_lab.processors.header_gliner import (HeaderTagSet, preview_dataset,
+                                               scan_dataset)
 from deid_lab.recipe.tag_patterns import compile_tag_pattern
 from deid_lab.recipe.replacements import (
     implemented_values,
@@ -110,6 +112,9 @@ class DICOMProcessor:
         gliner_threshold: float = GLINER_THRESHOLD,
         uid_lookup: Mapping[str, str] = NO_UID_LOOKUP,
         uid_lookup_tables: Optional[Mapping[str, Mapping[str, str]]] = None,
+        header_gliner: bool = False,
+        header_gliner_add_tags: Tuple[str, ...] = (),
+        header_gliner_skip_tags: Tuple[str, ...] = (),
     ):
         """
         Initialize DICOM processor.
@@ -231,11 +236,34 @@ class DICOMProcessor:
                 ⚠️ ``compression`` re-encodes through pydicom's
                 ``compress()``, which assigns a fresh ``SOPInstanceUID``, so a
                 masked ``SOPInstanceUID`` does not survive a compressed run.
+            header_gliner: Scan the free text left in the header with GLiNER,
+                after the recipe, and replace each entity with ``[label]``
+                (``header_mode=redact``) or record it only
+                (``header_mode=review``). Default off. The run's own
+                ``gliner_labels`` and ``gliner_threshold``; GLiNER is loaded
+                for it even with ``use_gliner=False``, which is about OCR
+                text. See :mod:`deid_lab.processors.header_gliner`.
+            header_gliner_add_tags: Tags scanned beyond the shipped list, as
+                keywords, ``(gggg,eeee)`` or ``ggggeeee``.
+                PatientID and PatientName are refused (``ValueError``): the ID
+                lookup writes the masked ID there, and they are never scanned.
+            header_gliner_skip_tags: Tags of the list not to scan, same forms.
+                Both lists are checked here whether or not the scan is on.
         """
         self.recipe = recipe
         self.torch_threads = torch_threads
         self.gliner_labels = gliner_labels
         self.gliner_threshold = gliner_threshold
+        self.header_gliner = bool(header_gliner)
+        # Built -- and so checked -- whether or not the scan is on: adding
+        # PatientID is refused here as well as in preflight, because without
+        # --strict a run starts despite a preflight error. Checked as given
+        # (a bare string is refused, not read one character at a time).
+        self.header_tags = HeaderTagSet(
+            add=() if header_gliner_add_tags is None else header_gliner_add_tags,
+            skip=() if header_gliner_skip_tags is None else header_gliner_skip_tags)
+        self.header_gliner_add_tags = tuple(header_gliner_add_tags or ())
+        self.header_gliner_skip_tags = tuple(header_gliner_skip_tags or ())
         self.fill_color = FillColor(fill_color)
         self.header_mode = HeaderMode(header_mode)
 
@@ -370,7 +398,44 @@ class DICOMProcessor:
             self.ocr_engine = None
             self.pii_detector = None
 
-    
+        self.header_detector = self._header_detector()
+
+    def _header_detector(self) -> Optional[PIIDetector]:
+        """The detector the GLiNER header scan asks, or None when it is off.
+
+        The OCR path's own detector when it has GLiNER loaded -- one model,
+        the same labels and threshold -- else one built for the header alone
+        (``use_gliner=False`` is about OCR text, not the header). A scan that
+        was asked for and cannot run refuses to start rather than letting
+        every file through unscanned. None under ``header_mode=off``: no
+        header work at all.
+        """
+        if not self.header_gliner or self.header_mode is HeaderMode.OFF:
+            return None
+        detector = self.pii_detector
+        if detector is None or not (detector.use_gliner and detector.model):
+            detector = PIIDetector(
+                use_gliner=True,
+                use_builtin_patterns=False,
+                torch_threads=self.torch_threads,
+                gliner_labels=self.gliner_labels,
+                gliner_threshold=self.gliner_threshold,
+            )
+        if not (detector.use_gliner and detector.model):
+            raise RuntimeError(
+                "header_gliner is on but GLiNER did not load (see the log), so "
+                "the header's free text cannot be scanned; turn header_gliner "
+                "off or fix the GLiNER install")
+        logger.info(
+            "✓ GLiNER header scan on (header_mode=%s): %d listed tag(s), %d "
+            "added, %d skipped, GLiNER labels: %d, GLiNER threshold: %s",
+            self.header_mode.value, len(self.header_tags.listed),
+            len(self.header_tags.add), len(self.header_tags.skip),
+            len(detector.gliner_labels), detector.gliner_threshold,
+        )
+        return detector
+
+
     # ---- pixel codec: aliases, not reimplementations (Phase 5c) --------
     # Bodies live in processors/pixels.py and processors/compression.py.
     # These names stay bound because tools/audit_layout_coverage.py and
@@ -945,6 +1010,13 @@ class DICOMProcessor:
         UID masking (:meth:`_apply_uid_lookup`) comes next, before any recipe
         action, so a recipe that blanks a masked tag still wins.
 
+        With ``header_gliner`` on, the GLiNER header scan runs **after** the
+        recipe (redact: findings are rewritten as ``[label]``) or over a copy
+        of the scanned tags with the recipe applied to it (review: findings
+        are recorded, nothing is written). Its failure raises and fails the
+        file. It never reads ``PatientID``/``PatientName``, so the ID write
+        above is the whole of what happens to them.
+
         Returns:
             True if processing should continue, False if the file should be
             skipped.  On False the reason is already in ``audit.errors``.
@@ -961,9 +1033,52 @@ class DICOMProcessor:
 
         if self.header_mode is HeaderMode.REVIEW:
             self._record_header_values(dcm, audit)
+            if self.header_detector is not None:
+                # What a redact run would find: the recipe applied to copies
+                # of the scanned tags, never to the file, and nothing written.
+                preview = preview_dataset(dcm, self.header_tags)
+                self._apply_recipe(preview, FileAuditLog(
+                    file_path=audit.file_path, file_type=audit.file_type,
+                    input_hash=""))
+                self._scan_header_text(preview, audit, rewrite=False)
         if not redacting:
             return True
 
+        self._apply_recipe(dcm, audit)
+        # After the recipe, so a tag it blanked or removed is never read.
+        if self.header_detector is not None:
+            self._scan_header_text(dcm, audit, rewrite=True)
+        return True
+
+    def _scan_header_text(self, dcm: Dataset, audit: FileAuditLog, *,
+                          rewrite: bool) -> None:
+        """The GLiNER header scan over *dcm*, recorded in ``audit.header_gliner``.
+
+        Raises :class:`~deid_lab.processors.header_gliner.HeaderScanError` when
+        GLiNER fails, which fails the file: it is not written unscanned.
+        """
+        record = scan_dataset(dcm, self.header_detector, self.header_tags,
+                              rewrite=rewrite, mode=self.header_mode.value)
+        audit.header_gliner = record
+        if record["findings"]:
+            # Tags and counts only: the values are what is being removed.
+            logger.info(
+                "GLiNER header scan (%s): %d finding(s) in %d of %d value(s) -- "
+                "%s%s", record["mode"],
+                sum(f["count"] for f in record["findings"]),
+                record["values_with_findings"], record["values_scanned"],
+                ", ".join(sorted({f["keyword"] or f["tag"] for f in record["findings"]})),
+                "" if rewrite else "; nothing rewritten",
+            )
+        for cut in record["truncated"]:
+            logger.warning(
+                "GLiNER header scan: %d masked value(s) of %s cut to %s's "
+                "%d-character limit", cut["count"], cut["keyword"] or cut["tag"],
+                cut["vr"], cut["max_length"],
+            )
+
+    def _apply_recipe(self, dcm: Dataset, audit: FileAuditLog) -> None:
+        """The recipe's BLANK, REPLACE and REMOVE actions, applied to *dcm*."""
         # Apply BLANK and REPLACE actions
         for action in self.recipe.header_actions:
             try:
@@ -1017,8 +1132,6 @@ class DICOMProcessor:
 
             except Exception as e:
                 logger.warning(f"Error applying regex removal '{removal.pattern}': {e}")
-
-        return True
 
     def _commit_pixels(self, dcm: Dataset, array, *, changed: bool) -> bool:
         """Write *array* back to the dataset -- unless this run only reports.

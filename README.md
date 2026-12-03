@@ -270,6 +270,9 @@ derived from it — so setting both is not a conflict, it is redundancy.
 | `--torch-threads N` | Integer | `6` | Threads GLiNER may use. Set again before every classification, because each OCR call leaves torch at one thread. Changes speed only, never which text is found. Preflight refuses less than 1; the count is logged once per run. |
 | `--gliner-labels LABELS` | Comma-separated text | the 27 built-in labels | What GLiNER is asked to find in OCR'd DICOM text, e.g. `--gliner-labels "name,date,date of birth"`; spaces around each label are dropped. The defaults are `name`, `address`, `social security number`, `phone number`, `email address`, `medical record number`, `vehicle identification number`, `vin`, `license plate number`, `url`, `ip address`, `health plan id`, `insurance id`, `account id`, `certificate number`, `license number`, `date`, `date of birth`, `zip code`, `postal code`, `zip`, `id`, `city`, `state`, `country`, `province`, `nationality`. DICOM only — `pdf-review` always uses these 27. Preflight refuses an empty list and a blank or repeated label; the label count is logged once per run. (`RunConfig.gliner_labels`) |
 | `--gliner-threshold T` | Number | `0.5` | GLiNER's score threshold for DICOM text, above 0 and at most 1. Lower finds more, and more that is not PII. DICOM only, as above; preflight refuses anything outside the range, and the value is logged once per run. (`RunConfig.gliner_threshold`) |
+| `--header-gliner` / `--no-header-gliner` | Flag | `--no-header-gliner` | Scan the free text left in the header **after the recipe** with GLiNER — the same labels and threshold as above — and replace each entity with its label in brackets: `John Smith came to the office on 12/11/2026` becomes `[name] came to the office on [date]`. Other occurrences of the same text in the value go too; where two entities overlap the longer wins. Only the 294 tags of [`deid_lab/data/header_scan_tags.csv`](deid_lab/data/header_scan_tags.csv) are read (DICOM PS3.15 2026e Table E.1-1: the Clean Descriptors Option, the Basic Profile's free-text identifying attributes, and 37 more), top level only — no sequence items, no private tags. A value with no finding is left exactly as read; each value of a multi-valued tag is read on its own; UN only if it decodes as text and is at most 10,000 bytes; one GLiNER call per file. A masked value longer than its VR allows (SH 16, LO 64, ST 1,024, LT 10,240) is cut to the limit. Under `--header-mode review` the findings are recorded and nothing is changed. The audit's `header_gliner` records tags, labels and counts — never the text. ⚠️ **`PatientID` and `PatientName` are never scanned**: the ID lookup writes the masked ID into exactly those two. DICOM only. (`RunConfig.header_gliner`) |
+| `--header-gliner-add-tags TAGS` | Comma-separated tags | — | Tags to scan beyond the list, each a keyword, `(gggg,eeee)` or `ggggeeee`; a repeating group is written `ggXX`, e.g. `(60XX,0022)`. A comma inside parentheses belongs to the tag. Preflight refuses `PatientID` and `PatientName` in any form, an unknown keyword, a private tag and a tag whose VR is not free text (check 27); the processor refuses the same. (`RunConfig.header_gliner_add_tags`) |
+| `--header-gliner-skip-tags TAGS` | Comma-separated tags | — | Listed tags not to scan, in the same forms. A skip wins over an add. Preflight refuses what is not a tag (check 28), and warns when either list is given with the scan off, or the scan is on with `--header-mode off` (check 29). (`RunConfig.header_gliner_skip_tags`) |
 | `--match-patient-tags` / `--no-match-patient-tags` | Flag | `--no-match-patient-tags` | Fuzzy-match OCR text against the file's original `PatientName` / `PatientID`. A box is flagged when the whole box, or any one word of it, matches a part of the name or the ID — so `FALL TEST` is caught for `FALL TEST^JOHN`. Labels sharing a word with the name (`TEST PATTERN`) are redacted too. |
 | `--enhanced-small-text` / `--no-enhanced-small-text` | Flag | `--no-enhanced-small-text` | Slower OCR pass that finds smaller text. |
 | `--ocr-enhanced-config JSON` | Inline JSON | — | Tuning for the enhanced pass. Ignored unless `--enhanced-small-text`. |
@@ -581,6 +584,24 @@ were given a newly generated UID instead — counts only, never a UID.
 `generate`, `blank` or `absent` per tag, with nothing changed. `deid-lab
 report`'s summary totals the three counts per tag.
 
+`header_gliner` is filled when `--header-gliner` ran (empty otherwise):
+
+```json
+"header_gliner": {
+  "mode": "redact",
+  "values_scanned": 13, "values_with_findings": 1, "values_rewritten": 1,
+  "findings": [{"tag": "(0008,1030)", "keyword": "StudyDescription",
+                "label": "name", "count": 1}],
+  "truncated": [],
+  "skipped": {}
+}
+```
+
+It holds tags, labels and counts, **never** a header value or the text that was
+masked. `truncated` lists values cut to their VR's length after masking;
+`skipped` counts UN values not read (`un_too_large`, `un_not_text`) and listed
+tags whose VR in the file is not free text (`not_free_text_vr`).
+
 ### Detected Text / PII Columns
 
 `--pii-output` (and `RunResult.write_csv`) writes one row per detected region:
@@ -885,6 +906,7 @@ deid_lab/processors/frames.py        which frames to examine
 deid_lab/processors/pixels.py        pixel decode and encode
 deid_lab/processors/compression.py   output codecs, and the encode lock
 deid_lab/processors/detections.py    one shape for detection records
+deid_lab/processors/header_gliner.py GLiNER over the header's free text
 
 deid_lab/redaction/ocr_pii.py        PaddleOCR + GLiNER integration
 deid_lab/redaction/fill.py           photometric-aware fill resolution
@@ -939,6 +961,8 @@ deid_lab/utils/dicom_detection.py    is this a DICOM?
 deid_lab/utils/date_text.py          date criteria, strict and loose
 deid_lab/utils/output_guard.py       refuse to write into a git repository
 deid_lab/utils/run_stamp.py          one identifier per run
+
+deid_lab/data/header_scan_tags.csv   the header scan's tag list (PS3.15 Table E.1-1)
 ```
 
 ## Usage Examples

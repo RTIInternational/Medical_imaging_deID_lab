@@ -37,6 +37,7 @@ from deid_lab.recipe.conformance import check_recipe
 from deid_lab.redaction.ocr_pii import (GLINER_LABELS, GLINER_THRESHOLD,
                                         check_gliner_labels,
                                         check_gliner_threshold)
+from deid_lab.processors.header_gliner import check_header_tags
 from deid_lab.runner.discovery import path_is_excluded
 from deid_lab.types import (FillColor, FrameSampling, HeaderMode,
                             PixelMode, PixelScope)
@@ -61,6 +62,7 @@ PIPELINE_FIELDS: Tuple[str, ...] = (
     "ocr_enhanced_config", "use_gliner", "use_builtin_patterns", "fill_color",
     "header_mode", "pixel_mode", "pixel_scope", "frame_sampling",
     "torch_threads", "gliner_labels", "gliner_threshold", "uid_lookup",
+    "header_gliner", "header_gliner_add_tags", "header_gliner_skip_tags",
 )
 
 #: Keys ``_detect_layout_transitions`` accepts. ``smart_sampling_config`` is
@@ -172,6 +174,20 @@ class RunConfig:
     #: threshold that is not a number above 0 and at most 1 (check 25).
     gliner_labels: Tuple[str, ...] = GLINER_LABELS
     gliner_threshold: float = GLINER_THRESHOLD
+    #: GLiNER over the free text the header still holds after the recipe
+    #: (2026-12-02): every entity in a listed tag's value becomes ``[label]``
+    #: under ``header_mode=redact`` and is only recorded under ``review``.
+    #: Off by default. The run's own labels and threshold. The list is the
+    #: shipped 294 tags (``deid_lab/data/header_scan_tags.csv``) plus
+    #: ``header_gliner_add_tags`` minus ``header_gliner_skip_tags``, each a
+    #: keyword, ``(gggg,eeee)`` or ``ggggeeee``.
+    #: ``validate()`` refuses adding PatientID or PatientName (never scanned:
+    #: the ID lookup writes the masked ID there), an unknown keyword, a
+    #: private or non-text tag (checks 27, 28), and warns when they would do
+    #: nothing (check 29).
+    header_gliner: bool = False
+    header_gliner_add_tags: Tuple[str, ...] = ()
+    header_gliner_skip_tags: Tuple[str, ...] = ()
 
     # ── the two axes (7d) ─────────────────────────────────────────────────
     # What this run does to headers, and what it does to pixels, asked
@@ -207,6 +223,10 @@ class RunConfig:
         # Hex keys become keywords, so the CLI, the notebook and validate()
         # all see the same spelling. A copy: the caller's dict is not ours.
         self.uid_lookup = normalise_uid_lookup(self.uid_lookup)
+        if isinstance(self.header_gliner_add_tags, list):
+            self.header_gliner_add_tags = tuple(self.header_gliner_add_tags)
+        if isinstance(self.header_gliner_skip_tags, list):
+            self.header_gliner_skip_tags = tuple(self.header_gliner_skip_tags)
         self._resolve_axes()
 
     # ── the two axes ──────────────────────────────────────────────────────
@@ -676,6 +696,76 @@ def _uid_lookup_tables_are_usable(cfg: RunConfig):
             for check, message, remedy in uid_lookup_problems(cfg.uid_lookup)]
 
 
+def _header_gliner_add_tags_are_usable(cfg: RunConfig):
+    """Row 27. Tags added to the GLiNER header scan's list (2026-12-02).
+
+    An error, because the processor refuses the same values when it is built
+    -- after preflight. ⚠️ **PatientID and PatientName are refused** in every
+    spelling: the ID lookup writes the masked ID into exactly those two, and
+    a scan rewriting them would change that write (operator). So are an
+    unknown keyword, a private tag and a tag whose VR is not free text. The
+    rule is :func:`~deid_lab.processors.header_gliner.check_header_tags`.
+    """
+    try:
+        check_header_tags(cfg.header_gliner_add_tags, adding=True)
+    except ValueError as exc:
+        return [Finding(
+            "invalid-header-gliner-add-tags", ERROR,
+            f"header_gliner_add_tags cannot be used ({exc}), and the DICOM "
+            f"processor refuses it when the pipeline is built",
+            remedy="List free-text tags as keywords or (gggg,eeee), never "
+                   "PatientID or PatientName, e.g. --header-gliner-add-tags "
+                   "\"SoftwareVersions,(0018,1020)\".",
+        )]
+    return []
+
+
+def _header_gliner_skip_tags_are_usable(cfg: RunConfig):
+    """Row 28. Tags taken off the GLiNER header scan's list (2026-12-02).
+
+    An error for the reason row 27 is: a keyword pydicom does not know, or a
+    malformed number, would otherwise be refused mid-construction -- and a
+    typo here means a tag the operator meant to skip is scanned after all.
+    """
+    try:
+        check_header_tags(cfg.header_gliner_skip_tags, adding=False)
+    except ValueError as exc:
+        return [Finding(
+            "invalid-header-gliner-skip-tags", ERROR,
+            f"header_gliner_skip_tags cannot be used ({exc}), and the DICOM "
+            f"processor refuses it when the pipeline is built",
+            remedy="List tags as keywords or (gggg,eeee), e.g. "
+                   "--header-gliner-skip-tags \"StudyDescription\".",
+        )]
+    return []
+
+
+def _header_gliner_settings_take_effect(cfg: RunConfig):
+    """Row 29. GLiNER header-scan settings that would do nothing (2026-12-02).
+
+    Warnings, in row 17's spirit: tags given while the scan is off, and the
+    scan asked for with ``header_mode=off``, which does no header work at all.
+    Neither is wrong to run; each is likely not what was meant.
+    """
+    found = []
+    if not cfg.header_gliner and (cfg.header_gliner_add_tags or cfg.header_gliner_skip_tags):
+        found.append(Finding(
+            "header-gliner-tags-ignored", WARN,
+            "header_gliner_add_tags / header_gliner_skip_tags are set but "
+            "header_gliner is off, so no header text is scanned",
+            remedy="Set header_gliner (--header-gliner), or clear the tag lists.",
+        ))
+    if cfg.header_gliner and cfg.header_mode is HeaderMode.OFF:
+        found.append(Finding(
+            "header-gliner-without-header-work", WARN,
+            "header_gliner is on but header_mode=off does no header work, so "
+            "the scan does not run",
+            remedy="Set header_mode to 'redact' to mask what it finds, or "
+                   "'review' to record it without changing anything.",
+        ))
+    return found
+
+
 def _redacting_all_text_obscures_the_image(cfg: RunConfig):
     """Row 19 (7d-ii). ``redact`` + ``all_text`` blanks every text region.
 
@@ -1034,4 +1124,7 @@ _CHECKS = (
     _gliner_labels_are_a_usable_list,               # 24 -- gliner_labels
     _gliner_threshold_is_a_usable_score,            # 25 -- gliner_threshold
     _uid_lookup_tables_are_usable,                  # 26 -- uid_lookup
+    _header_gliner_add_tags_are_usable,             # 27 -- header_gliner_add_tags
+    _header_gliner_skip_tags_are_usable,            # 28 -- header_gliner_skip_tags
+    _header_gliner_settings_take_effect,            # 29 -- header_gliner
 )

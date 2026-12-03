@@ -1,0 +1,317 @@
+# The DICOM header tags deid_lab's GLiNER header scan reads (--header-gliner).
+# Generic DICOM dictionary data, nothing else.
+#
+# Source: DICOM PS3.15 2026e, Table E.1-1 (Application Level Confidentiality
+# Profile Attributes), crossed with pydicom 3.0.2's data dictionary:
+#   * "descriptive: PS3.15 Clean Descriptors" -- attributes marked C in the
+#     table's Clean Descriptors Option column: the standard's own list of
+#     free-text descriptions that may hold identifying information;
+#   * "descriptive: PS3.15 Clean Descriptors (newer tag)" -- the same, for
+#     attributes newer than pydicom 3.0.2's dictionary (no keyword, no vr);
+#   * "identifying: PS3.15 Basic Profile (backstop to the recipe)" --
+#     attributes the Basic Profile removes or replaces, with a free-text VR
+#     (LO, LT, SH, ST, UC, UT, UN); the recipe should already have dealt with
+#     them, so the scan is a backstop;
+#   * "descriptive: added on review" -- free-text comments, reasons, notes and
+#     labels found on a manual review of the dictionary.
+#
+# PatientID (0010,0020) and PatientName (0010,0010) are never scanned and are
+# not listed: the ID lookup writes the masked ID into exactly those two.
+# A group written ggXX, as in (60XX,0022), is a repeating group: it matches
+# every even group from gg00 to ggFE. An empty vr means the tag is newer than
+# pydicom's dictionary; the VR in the file decides whether it is text.
+tag,keyword,name,vr,group
+"(0008,1030)",StudyDescription,Study Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0008,103E)",SeriesDescription,Series Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0008,1080)",AdmittingDiagnosesDescription,Admitting Diagnoses Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0008,1088)",PyramidDescription,Pyramid Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0008,2111)",DerivationDescription,Derivation Description,ST,descriptive: PS3.15 Clean Descriptors
+"(0008,4000)",IdentifyingComments,Identifying Comments,LT,descriptive: PS3.15 Clean Descriptors
+"(0010,2000)",MedicalAlerts,Medical Alerts,LO,descriptive: PS3.15 Clean Descriptors
+"(0010,2110)",Allergies,Allergies,LO,descriptive: PS3.15 Clean Descriptors
+"(0010,2180)",Occupation,Occupation,SH,descriptive: PS3.15 Clean Descriptors
+"(0010,21B0)",AdditionalPatientHistory,Additional Patient History,LT,descriptive: PS3.15 Clean Descriptors
+"(0010,4000)",PatientComments,Patient Comments,LT,descriptive: PS3.15 Clean Descriptors
+"(0012,0051)",ClinicalTrialTimePointDescription,Clinical Trial Time Point Description,ST,descriptive: PS3.15 Clean Descriptors
+"(0012,0072)",ClinicalTrialSeriesDescription,Clinical Trial Series Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0018,0010)",ContrastBolusAgent,Contrast/Bolus Agent,LO,descriptive: PS3.15 Clean Descriptors
+"(0018,1030)",ProtocolName,Protocol Name,LO,descriptive: PS3.15 Clean Descriptors
+"(0018,11BB)",AcquisitionFieldOfViewLabel,Acquisition Field of View Label,LO,descriptive: PS3.15 Clean Descriptors
+"(0018,1400)",AcquisitionDeviceProcessingDescription,Acquisition Device Processing Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0018,4000)",AcquisitionComments,Acquisition Comments,LT,descriptive: PS3.15 Clean Descriptors
+"(0018,9185)",RespiratoryMotionCompensationTechniqueDescription,Respiratory Motion Compensation Technique Description,ST,descriptive: PS3.15 Clean Descriptors
+"(0018,937B)",MultienergyAcquisitionDescription,Multi-energy Acquisition Description,UT,descriptive: PS3.15 Clean Descriptors
+"(0018,937F)",DecompositionDescription,Decomposition Description,UT,descriptive: PS3.15 Clean Descriptors
+"(0018,9424)",AcquisitionProtocolDescription,Acquisition Protocol Description,LT,descriptive: PS3.15 Clean Descriptors
+"(0018,9937)",RequestedSeriesDescription,Requested Series Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0018,A003)",ContributionDescription,Contribution Description,ST,descriptive: PS3.15 Clean Descriptors
+"(0020,0027)",PyramidLabel,Pyramid Label,LO,descriptive: PS3.15 Clean Descriptors
+"(0020,4000)",ImageComments,Image Comments,LT,descriptive: PS3.15 Clean Descriptors
+"(0020,9158)",FrameComments,Frame Comments,LT,descriptive: PS3.15 Clean Descriptors
+"(0032,1030)",ReasonForStudy,Reason for Study,LO,descriptive: PS3.15 Clean Descriptors
+"(0032,1033)",RequestingService,Requesting Service,LO,descriptive: PS3.15 Clean Descriptors
+"(0032,1060)",RequestedProcedureDescription,Requested Procedure Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0032,1066)",ReasonForVisit,Reason for Visit,UT,descriptive: PS3.15 Clean Descriptors
+"(0032,1070)",RequestedContrastAgent,Requested Contrast Agent,LO,descriptive: PS3.15 Clean Descriptors
+"(0032,4000)",StudyComments,Study Comments,LT,descriptive: PS3.15 Clean Descriptors
+"(0038,0040)",DischargeDiagnosisDescription,Discharge Diagnosis Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0038,0062)",ServiceEpisodeDescription,Service Episode Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0038,0500)",PatientState,Patient State,LO,descriptive: PS3.15 Clean Descriptors
+"(0038,4000)",VisitComments,Visit Comments,LT,descriptive: PS3.15 Clean Descriptors
+"(003A,0020)",MultiplexGroupLabel,Multiplex Group Label,SH,descriptive: PS3.15 Clean Descriptors
+"(003A,0203)",ChannelLabel,Channel Label,SH,descriptive: PS3.15 Clean Descriptors
+"(003A,020C)",ChannelDerivationDescription,Channel Derivation Description,LO,descriptive: PS3.15 Clean Descriptors
+"(003A,0329)",WaveformFilterDescription,Waveform Filter Description,ST,descriptive: PS3.15 Clean Descriptors
+"(003A,032B)",FilterLookupTableDescription,Filter Lookup Table Description,ST,descriptive: PS3.15 Clean Descriptors
+"(0040,0007)",ScheduledProcedureStepDescription,Scheduled Procedure Step Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0040,0254)",PerformedProcedureStepDescription,Performed Procedure Step Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0040,0280)",CommentsOnThePerformedProcedureStep,Comments on the Performed Procedure Step,ST,descriptive: PS3.15 Clean Descriptors
+"(0040,0310)",CommentsOnRadiationDose,Comments on Radiation Dose,ST,descriptive: PS3.15 Clean Descriptors
+"(0040,051A)",ContainerDescription,Container Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0040,0556)",AcquisitionContextDescription,Acquisition Context Description,ST,descriptive: PS3.15 Clean Descriptors
+"(0040,0600)",SpecimenShortDescription,Specimen Short Description,LO,descriptive: PS3.15 Clean Descriptors
+"(0040,0602)",SpecimenDetailedDescription,Specimen Detailed Description,UT,descriptive: PS3.15 Clean Descriptors
+"(0040,1002)",ReasonForTheRequestedProcedure,Reason for the Requested Procedure,LO,descriptive: PS3.15 Clean Descriptors
+"(0040,1400)",RequestedProcedureComments,Requested Procedure Comments,LT,descriptive: PS3.15 Clean Descriptors
+"(0040,2001)",ReasonForTheImagingServiceRequest,Reason for the Imaging Service Request,LO,descriptive: PS3.15 Clean Descriptors
+"(0040,2400)",ImagingServiceRequestComments,Imaging Service Request Comments,LT,descriptive: PS3.15 Clean Descriptors
+"(0050,0021)",LongDeviceDescription,Long Device Description,ST,descriptive: PS3.15 Clean Descriptors
+"(006A,0005)",AnnotationGroupLabel,Annotation Group Label,LO,descriptive: PS3.15 Clean Descriptors
+"(006A,0006)",AnnotationGroupDescription,Annotation Group Description,UT,descriptive: PS3.15 Clean Descriptors
+"(0070,0006)",UnformattedTextValue,Unformatted Text Value,ST,descriptive: PS3.15 Clean Descriptors
+"(0072,0066)",SelectorLOValue,Selector LO Value,LO,descriptive: PS3.15 Clean Descriptors
+"(0072,0068)",SelectorLTValue,Selector LT Value,LT,descriptive: PS3.15 Clean Descriptors
+"(0072,006C)",SelectorSHValue,Selector SH Value,SH,descriptive: PS3.15 Clean Descriptors
+"(0072,006E)",SelectorSTValue,Selector ST Value,ST,descriptive: PS3.15 Clean Descriptors
+"(0072,0070)",SelectorUTValue,Selector UT Value,UT,descriptive: PS3.15 Clean Descriptors
+"(2200,0002)",LabelText,Label Text,UT,descriptive: PS3.15 Clean Descriptors
+"(3002,0121)",PositionAcquisitionTemplateName,Position Acquisition Template Name,LO,descriptive: PS3.15 Clean Descriptors
+"(3002,0123)",PositionAcquisitionTemplateDescription,Position Acquisition Template Description,LT,descriptive: PS3.15 Clean Descriptors
+"(3006,0002)",StructureSetLabel,Structure Set Label,SH,descriptive: PS3.15 Clean Descriptors
+"(3006,0004)",StructureSetName,Structure Set Name,LO,descriptive: PS3.15 Clean Descriptors
+"(3006,0006)",StructureSetDescription,Structure Set Description,ST,descriptive: PS3.15 Clean Descriptors
+"(3006,0026)",ROIName,ROI Name,LO,descriptive: PS3.15 Clean Descriptors
+"(3006,0028)",ROIDescription,ROI Description,ST,descriptive: PS3.15 Clean Descriptors
+"(3006,0038)",ROIGenerationDescription,ROI Generation Description,LO,descriptive: PS3.15 Clean Descriptors
+"(3006,0085)",ROIObservationLabel,ROI Observation Label,SH,descriptive: PS3.15 Clean Descriptors
+"(3006,0088)",ROIObservationDescription,ROI Observation Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,0002)",RTPlanLabel,RT Plan Label,SH,descriptive: PS3.15 Clean Descriptors
+"(300A,0003)",RTPlanName,RT Plan Name,LO,descriptive: PS3.15 Clean Descriptors
+"(300A,0004)",RTPlanDescription,RT Plan Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,000B)",TreatmentSites,Treatment Sites,LO,descriptive: PS3.15 Clean Descriptors
+"(300A,000E)",PrescriptionDescription,Prescription Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,0016)",DoseReferenceDescription,Dose Reference Description,LO,descriptive: PS3.15 Clean Descriptors
+"(300A,0072)",FractionGroupDescription,Fraction Group Description,LO,descriptive: PS3.15 Clean Descriptors
+"(300A,00C3)",BeamDescription,Beam Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,00DD)",BolusDescription,Bolus Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,0196)",FixationDeviceDescription,Fixation Device Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,01A6)",ShieldingDeviceDescription,Shielding Device Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,01B2)",SetupTechniqueDescription,Setup Technique Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,02EB)",CompensatorDescription,Compensator Description,LT,descriptive: PS3.15 Clean Descriptors
+"(300A,0608)",TreatmentPositionGroupLabel,Treatment Position Group Label,LO,descriptive: PS3.15 Clean Descriptors
+"(300A,0619)",RadiationDoseIdentificationLabel,Radiation Dose Identification Label,LO,descriptive: PS3.15 Clean Descriptors
+"(300A,0623)",RadiationDoseInVivoMeasurementLabel,Radiation Dose In-Vivo Measurement Label,LO,descriptive: PS3.15 Clean Descriptors
+"(300A,062A)",RTToleranceSetLabel,RT Tolerance Set Label,LO,descriptive: PS3.15 Clean Descriptors
+"(300A,0676)",EquipmentFrameOfReferenceDescription,Equipment Frame of Reference Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,067C)",RadiationGenerationModeLabel,Radiation GenerationMode Label,SH,descriptive: PS3.15 Clean Descriptors
+"(300A,067D)",RadiationGenerationModeDescription,Radiation GenerationMode Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,0734)",TreatmentToleranceViolationDescription,Treatment Tolerance Violation Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,0742)",InterlockDescription,Interlock Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,0783)",InterlockOriginDescription,Interlock Origin Description,ST,descriptive: PS3.15 Clean Descriptors
+"(300A,078E)",PatientTreatmentPreparationProcedureParameterDescription,Patient Treatment Preparation Procedure Parameter Description,LT,descriptive: PS3.15 Clean Descriptors
+"(300A,0792)",PatientTreatmentPreparationMethodDescription,Patient Treatment Preparation Method Description,LT,descriptive: PS3.15 Clean Descriptors
+"(300A,0794)",PatientSetupPhotoDescription,Patient Setup Photo Description,LT,descriptive: PS3.15 Clean Descriptors
+"(300A,079A)",DisplacementReferenceLabel,Displacement Reference Label,LO,descriptive: PS3.15 Clean Descriptors
+"(300C,0113)",ReasonForOmissionDescription,Reason for Omission Description,LO,descriptive: PS3.15 Clean Descriptors
+"(3010,000F)",ConceptualVolumeCombinationDescription,Conceptual Volume Combination Description,ST,descriptive: PS3.15 Clean Descriptors
+"(3010,0017)",ConceptualVolumeDescription,Conceptual Volume Description,ST,descriptive: PS3.15 Clean Descriptors
+"(3010,0033)",UserContentLabel,User Content Label,SH,descriptive: PS3.15 Clean Descriptors
+"(3010,0034)",UserContentLongLabel,User Content Long Label,LO,descriptive: PS3.15 Clean Descriptors
+"(3010,0035)",EntityLabel,Entity Label,SH,descriptive: PS3.15 Clean Descriptors
+"(3010,0036)",EntityName,Entity Name,LO,descriptive: PS3.15 Clean Descriptors
+"(3010,0037)",EntityDescription,Entity Description,ST,descriptive: PS3.15 Clean Descriptors
+"(3010,0038)",EntityLongLabel,Entity Long Label,LO,descriptive: PS3.15 Clean Descriptors
+"(3010,0054)",RTPrescriptionLabel,RT Prescription Label,LO,descriptive: PS3.15 Clean Descriptors
+"(3010,0056)",RTTreatmentApproachLabel,RT Treatment Approach Label,LO,descriptive: PS3.15 Clean Descriptors
+"(3010,005A)",RTPhysicianIntentNarrative,RT Physician Intent Narrative,UT,descriptive: PS3.15 Clean Descriptors
+"(3010,005C)",ReasonForSuperseding,Reason for Superseding,ST,descriptive: PS3.15 Clean Descriptors
+"(3010,0061)",PriorTreatmentDoseDescription,Prior Treatment Dose Description,UT,descriptive: PS3.15 Clean Descriptors
+"(3010,0077)",TreatmentSite,Treatment Site,LO,descriptive: PS3.15 Clean Descriptors
+"(3010,007A)",TreatmentTechniqueNotes,Treatment Technique Notes,UT,descriptive: PS3.15 Clean Descriptors
+"(3010,007B)",PrescriptionNotes,Prescription Notes,UT,descriptive: PS3.15 Clean Descriptors
+"(3010,007F)",FractionationNotes,Fractionation Notes,UT,descriptive: PS3.15 Clean Descriptors
+"(4008,010B)",InterpretationText,Interpretation Text,ST,descriptive: PS3.15 Clean Descriptors
+"(4008,0115)",InterpretationDiagnosisDescription,Interpretation Diagnosis Description,LT,descriptive: PS3.15 Clean Descriptors
+"(4008,0300)",Impressions,Impressions,ST,descriptive: PS3.15 Clean Descriptors
+"(4008,4000)",ResultsComments,Results Comments,ST,descriptive: PS3.15 Clean Descriptors
+"(0010,0016)",,Pronoun Comment,,descriptive: PS3.15 Clean Descriptors (newer tag)
+"(0010,0042)",,Sex Parameters for Clinical Use Category Comment,,descriptive: PS3.15 Clean Descriptors (newer tag)
+"(0010,0045)",,Gender Identity Comment,,descriptive: PS3.15 Clean Descriptors (newer tag)
+"(0016,002B)",,Maker Note,,descriptive: PS3.15 Clean Descriptors (newer tag)
+"(0016,004B)",,Device Setting Description,,descriptive: PS3.15 Clean Descriptors (newer tag)
+"(0040,B03B)",,Montage Name,,descriptive: PS3.15 Clean Descriptors (newer tag)
+"(0040,B03F)",,Montage Channel Label,,descriptive: PS3.15 Clean Descriptors (newer tag)
+"(0400,0565)",,Reason for the Attribute Modification,,descriptive: PS3.15 Clean Descriptors (newer tag)
+"(3004,007F)",,Dose Calculation Model Name,,descriptive: PS3.15 Clean Descriptors (newer tag)
+"(0008,0418)",TransactionStatusComment,Transaction Status Comment,LT,descriptive: added on review
+"(0018,003A)",InterventionDescription,Intervention Description,ST,descriptive: added on review
+"(0018,9908)",PotentialReasonsForProcedure,Potential Reasons for Procedure,UC,descriptive: added on review
+"(0018,991A)",InstructionPerformanceComment,Instruction Performance Comment,UT,descriptive: added on review
+"(0022,112C)",CalculationComment,Calculation Comment,LT,descriptive: added on review
+"(0024,0044)",CommentsOnPatientPerformanceOfVisualField,Comments on Patient's Performance of Visual Field,LT,descriptive: added on review
+"(0028,6022)",FrameOfInterestDescription,Frame of Interest Description,LO,descriptive: added on review
+"(0040,0255)",PerformedProcedureTypeDescription,Performed Procedure Type Description,LO,descriptive: added on review
+"(0040,0400)",CommentsOnTheScheduledProcedureStep,Comments on the Scheduled Procedure Step,LT,descriptive: added on review
+"(0040,1060)",RequestedProcedureDescriptionTrial,Requested Procedure Description (Trial),LO,descriptive: added on review
+"(0040,A160)",TextValue,Text Value,UT,descriptive: added on review
+"(0040,A224)",IdentificationDescriptionTrial,Identification Description (Trial),ST,descriptive: added on review
+"(0040,A33A)",ReportStatusCommentTrial,Report Status Comment (Trial),ST,descriptive: added on review
+"(0040,A492)",CompletionFlagDescription,Completion Flag Description,LO,descriptive: added on review
+"(0042,0010)",DocumentTitle,Document Title,ST,descriptive: added on review
+"(0044,0011)",SubstanceAdministrationNotes,Substance Administration Notes,LO,descriptive: added on review
+"(0044,0106)",AssertionComments,Assertion Comments,UT,descriptive: added on review
+"(0062,0005)",SegmentLabel,Segment Label,LO,descriptive: added on review
+"(0062,0006)",SegmentDescription,Segment Description,ST,descriptive: added on review
+"(0066,0004)",SurfaceComments,Surface Comments,LT,descriptive: added on review
+"(0070,0081)",ContentDescription,Content Description,LO,descriptive: added on review
+"(0074,1006)",ProcedureStepProgressDescription,Procedure Step Progress Description,ST,descriptive: added on review
+"(0074,100C)",ContactDisplayName,Contact Display Name,LO,descriptive: added on review
+"(0074,1238)",ReasonForCancellation,Reason for Cancellation,LT,descriptive: added on review
+"(0082,0003)",AssessmentSummaryDescription,Assessment Summary Description,UT,descriptive: added on review
+"(0082,000A)",ObservationDescription,Observation Description,UT,descriptive: added on review
+"(0100,0424)",SOPAuthorizationComment,SOP Authorization Comment,LT,descriptive: added on review
+"(2000,0050)",FilmSessionLabel,Film Session Label,LO,descriptive: added on review
+"(3002,0003)",RTImageName,RT Image Name,LO,descriptive: added on review
+"(3002,0004)",RTImageDescription,RT Image Description,ST,descriptive: added on review
+"(3004,0006)",DoseComment,Dose Comment,LO,descriptive: added on review
+"(3008,0066)",OverrideReason,Override Reason,ST,descriptive: added on review
+"(3008,0202)",TreatmentStatusComment,Treatment Status Comment,ST,descriptive: added on review
+"(300A,0402)",SetupImageComment,Setup Image Comment,ST,descriptive: added on review
+"(300A,0730)",TreatmentTerminationDescription,Treatment Termination Description,ST,descriptive: added on review
+"(50XX,200E)",AudioComments,Audio Comments,LT,descriptive: added on review
+"(60XX,0022)",OverlayDescription,Overlay Description,LO,descriptive: added on review
+"(0008,0050)",AccessionNumber,Accession Number,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0008,0080)",InstitutionName,Institution Name,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0008,0081)",InstitutionAddress,Institution Address,ST,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0008,0092)",ReferringPhysicianAddress,Referring Physician's Address,ST,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0008,0094)",ReferringPhysicianTelephoneNumbers,Referring Physician's Telephone Numbers,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0008,0201)",TimezoneOffsetFromUTC,Timezone Offset From UTC,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0008,1010)",StationName,Station Name,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0008,1040)",InstitutionalDepartmentName,Institutional Department Name,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,0021)",IssuerOfPatientID,Issuer of Patient ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,1000)",OtherPatientIDs,Other Patient IDs,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,1040)",PatientAddress,Patient's Address,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,1050)",InsurancePlanIdentification,Insurance Plan Identification,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,1080)",MilitaryRank,Military Rank,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,1081)",BranchOfService,Branch of Service,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,1090)",MedicalRecordLocator,Medical Record Locator,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,2150)",CountryOfResidence,Country of Residence,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,2152)",RegionOfResidence,Region of Residence,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,2154)",PatientTelephoneNumbers,Patient's Telephone Numbers,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,2155)",PatientTelecomInformation,Patient's Telecom Information,LT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,2160)",EthnicGroup,Ethnic Group,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,21F0)",PatientReligiousPreference,Patient's Religious Preference,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0010,2299)",ResponsibleOrganization,Responsible Organization,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0010)",ClinicalTrialSponsorName,Clinical Trial Sponsor Name,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0020)",ClinicalTrialProtocolID,Clinical Trial Protocol ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0021)",ClinicalTrialProtocolName,Clinical Trial Protocol Name,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0022)",IssuerOfClinicalTrialProtocolID,Issuer of Clinical Trial Protocol ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0030)",ClinicalTrialSiteID,Clinical Trial Site ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0031)",ClinicalTrialSiteName,Clinical Trial Site Name,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0032)",IssuerOfClinicalTrialSiteID,Issuer of Clinical Trial Site ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0040)",ClinicalTrialSubjectID,Clinical Trial Subject ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0041)",IssuerOfClinicalTrialSubjectID,Issuer of Clinical Trial Subject ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0042)",ClinicalTrialSubjectReadingID,Clinical Trial Subject Reading ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0043)",IssuerOfClinicalTrialSubjectReadingID,Issuer of Clinical Trial Subject Reading ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0050)",ClinicalTrialTimePointID,Clinical Trial Time Point ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0055)",IssuerOfClinicalTrialTimePointID,Issuer of Clinical Trial Time Point ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0060)",ClinicalTrialCoordinatingCenterName,Clinical Trial Coordinating Center Name,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0071)",ClinicalTrialSeriesID,Clinical Trial Series ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0073)",IssuerOfClinicalTrialSeriesID,Issuer of Clinical Trial Series ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0081)",ClinicalTrialProtocolEthicsCommitteeName,Clinical Trial Protocol Ethics Committee Name,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0012,0082)",ClinicalTrialProtocolEthicsCommitteeApprovalNumber,Clinical Trial Protocol Ethics Committee Approval Number,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0016,004D)",CameraOwnerName,Camera Owner Name,UT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0016,004F)",LensMake,Lens Make,UT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0016,0050)",LensModel,Lens Model,UT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0016,0051)",LensSerialNumber,Lens Serial Number,UT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0016,0078)",GPSSatellites,GPS Satellites,UT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0016,0082)",GPSMapDatum,GPS Map Datum,UT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,1000)",DeviceSerialNumber,Device Serial Number,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,1004)",PlateID,Plate ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,1005)",GeneratorID,Generator ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,1007)",CassetteID,Cassette ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,1008)",GantryID,Gantry ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,1009)",UniqueDeviceIdentifier,Unique Device Identifier,UT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,1010)",SecondaryCaptureDeviceID,Secondary Capture Device ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,1011)",HardcopyCreationDeviceID,Hardcopy Creation Device ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,700A)",DetectorID,Detector ID,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,9367)",XRaySourceID,X-Ray Source ID,UC,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,9371)",XRayDetectorID,X-Ray Detector ID,UC,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0018,9373)",XRayDetectorLabel,X-Ray Detector Label,ST,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0020,0010)",StudyID,Study ID,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0020,3406)",ModifiedImageDescription,Modified Image Description,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0028,4000)",ImagePresentationComments,Image Presentation Comments,LT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0032,0012)",StudyIDIssuer,Study ID Issuer,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0032,1020)",ScheduledStudyLocation,Scheduled Study Location,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0038,0010)",AdmissionID,Admission ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0038,0011)",IssuerOfAdmissionID,Issuer of Admission ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0038,001E)",ScheduledPatientInstitutionResidence,Scheduled Patient Institution Residence,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0038,0050)",SpecialNeeds,Special Needs,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0038,0060)",ServiceEpisodeID,Service Episode ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0038,0061)",IssuerOfServiceEpisodeID,Issuer of Service Episode ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0038,0300)",CurrentPatientLocation,Current Patient Location,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0038,0400)",PatientInstitutionResidence,Patient's Institution Residence,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,0009)",ScheduledProcedureStepID,Scheduled Procedure Step ID,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,0010)",ScheduledStationName,Scheduled Station Name,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,0011)",ScheduledProcedureStepLocation,Scheduled Procedure Step Location,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,0012)",PreMedication,Pre-Medication,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,0242)",PerformedStationName,Performed Station Name,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,0243)",PerformedLocation,Performed Location,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,0253)",PerformedProcedureStepID,Performed Procedure Step ID,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,050A)",SpecimenAccessionNumber,Specimen Accession Number,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,0512)",ContainerIdentifier,Container Identifier,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,0551)",SpecimenIdentifier,Specimen Identifier,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,06FA)",SlideIdentifier,Slide Identifier,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,1001)",RequestedProcedureID,Requested Procedure ID,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,1004)",PatientTransportArrangements,Patient Transport Arrangements,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,1005)",RequestedProcedureLocation,Requested Procedure Location,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,1102)",PersonAddress,Person's Address,ST,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,1103)",PersonTelephoneNumbers,Person's Telephone Numbers,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,1104)",PersonTelecomInformation,Person's Telecom Information,LT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,2009)",OrderEntererLocation,Order Enterer's Location,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,2010)",OrderCallbackPhoneNumber,Order Callback Phone Number,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,2011)",OrderCallbackTelecomInformation,Order Callback Telecom Information,LT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,2016)",PlacerOrderNumberImagingServiceRequest,Placer Order Number / Imaging Service Request,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,2017)",FillerOrderNumberImagingServiceRequest,Filler Order Number / Imaging Service Request,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,3001)",ConfidentialityConstraintOnPatientDataDescription,Confidentiality Constraint on Patient Data Description,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,4036)",HumanPerformerOrganization,Human Performer's Organization,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,A027)",VerifyingOrganization,Verifying Organization,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,A353)",AddressTrial,Address (Trial),ST,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0040,A354)",TelephoneNumberTrial,Telephone Number (Trial),LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0050,001B)",ContainerComponentID,Container Component ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0050,0020)",DeviceDescription,Device Description,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0072,006D)",SelectorUNValue,Selector UN Value,UN,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0088,0904)",TopicTitle,Topic Title,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0088,0906)",TopicSubject,Topic Subject,ST,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0088,0910)",TopicAuthor,Topic Author,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0088,0912)",TopicKeywords,Topic Keywords,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0400,0563)",ModifyingSystem,Modifying System,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(0400,0564)",SourceOfPreviousValues,Source of Previous Values,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(2030,0020)",TextString,Text String,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(2200,0005)",BarcodeValue,Barcode Value,LT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(3008,0105)",SourceSerialNumber,Source Serial Number,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(300A,00B2)",TreatmentMachineName,Treatment Machine Name,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(300A,0216)",SourceManufacturer,Source Manufacturer,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(300A,0611)",RTAccessoryHolderSlotID,RT Accessory Holder Slot ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(300A,0615)",RTAccessoryDeviceSlotID,RT Accessory Device Slot ID,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(3010,001B)",DeviceAlternateIdentifier,Device Alternate Identifier,UC,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(3010,002D)",DeviceLabel,Device Label,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(3010,0043)",ManufacturerDeviceIdentifier,Manufacturer's Device Identifier,ST,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(4000,0010)",Arbitrary,Arbitrary,LT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(4000,4000)",TextComments,Text Comments,LT,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(4008,0040)",ResultsID,Results ID,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(4008,0042)",ResultsIDIssuer,Results ID Issuer,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(4008,011A)",DistributionAddress,Distribution Address,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(4008,0200)",InterpretationID,Interpretation ID,SH,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(4008,0202)",InterpretationIDIssuer,Interpretation ID Issuer,LO,identifying: PS3.15 Basic Profile (backstop to the recipe)
+"(60XX,4000)",OverlayComments,Overlay Comments,LT,identifying: PS3.15 Basic Profile (backstop to the recipe)

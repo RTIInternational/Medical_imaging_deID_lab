@@ -115,6 +115,11 @@ include-package-data = true
 [tool.setuptools.packages.find]
 include = ["deid_lab*"]
 
+# The GLiNER header scan's tag list (deid_lab/processors/header_gliner.py
+# reads it at run time), so it must be in the wheel, not only the checkout.
+[tool.setuptools.package-data]
+deid_lab = ["data/*.csv"]
+
 [tool.black]
 line-length = 100
 

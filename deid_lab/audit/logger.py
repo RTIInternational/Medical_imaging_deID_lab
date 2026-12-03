@@ -150,6 +150,8 @@ class AuditLogger:
             # ⚠️ PHI when non-empty: original header values, recorded only
             # under header_mode=review. Empty on every ordinary run.
             "header_values": audit.header_values,
+            # Tags, labels and counts of the GLiNER header scan; never text.
+            "header_gliner": audit.header_gliner,
             "tag_based_boxes_skipped": audit.tag_based_boxes_skipped,
             "id_resolution": audit.id_resolution,
             "processing_time_sec": audit.processing_time_sec,

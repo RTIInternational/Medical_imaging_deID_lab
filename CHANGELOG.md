@@ -14,7 +14,7 @@ released yet.
 ### Added
 
 - **`RunConfig` — one configuration schema** behind the CLI, the notebook and
-  the Python API, with a `validate()` preflight returning twenty-six checks as
+  the Python API, with a `validate()` preflight returning twenty-nine checks as
   a report rather than raising. `--strict` refuses to start on an error.
 - **`DeidRunner`** — discovery, selection and processing as three steps.
 - **Four capability axes**: `--header-mode`, `--pixel-mode`, `--pixel-scope`
@@ -355,6 +355,39 @@ released yet.
   masked value that is not a valid UID, and an original listed twice with
   different masked values; the loader refuses the same. No UID is written to
   the audit or the preflight report.
+- **`--header-gliner`, `--header-gliner-add-tags` and
+  `--header-gliner-skip-tags` for `scan` and `redact`**
+  (`RunConfig.header_gliner`, `.header_gliner_add_tags`,
+  `.header_gliner_skip_tags`; default off). The recipe keeps a tag or
+  blanks it; it cannot read one, so a surname typed into `StudyDescription`
+  survived every run. With the scan on, the free text left in the header
+  after the recipe is given to GLiNER — the run's own `gliner_labels` and
+  `gliner_threshold`, one batched call per file — and each entity becomes its
+  label in brackets: `John Smith came to the office on 12/11/2026` →
+  `[name] came to the office on [date]`. The same text elsewhere in the value
+  goes too, and of two overlapping entities the longer wins. The tags read
+  are an explicit list shipped as `deid_lab/data/header_scan_tags.csv`: 294
+  from DICOM PS3.15 2026e Table E.1-1 (the Clean Descriptors Option, the
+  Basic Profile's free-text identifying attributes as a backstop to the
+  recipe, and 37 found on review), adjusted per run by the two tag options,
+  which take a keyword, `(gggg,eeee)` or `ggggeeee`. The pre-AI package read
+  every LO/LT/SH/ST/UC/UN/UT element instead; on the test set that was 30
+  false positives (software versions read as zip codes, `US` as a country)
+  against 3 patient names. Top level only, no private tags. A value with no
+  finding is not rewritten, so a run with the scan on and nothing found is
+  byte-identical to one with it off; multi-valued tags are read and rewritten
+  value by value; UN only when it decodes as text within 10,000 bytes; long
+  values are chunked to GLiNER's window. **`PatientID` and `PatientName` are
+  never scanned** — the ID lookup writes the masked ID into exactly those
+  two — and adding either is refused by preflight (check 27) and by the
+  processor. `--header-mode review` records the findings, as a redact run
+  would make them after the recipe, and changes nothing. The audit's new
+  `header_gliner` field records tags, keywords, labels and counts, never the
+  text; a masked value longer than its VR allows is cut to the limit and
+  recorded. A GLiNER failure fails the file rather than writing it unscanned.
+  Preflight also refuses a bad skip list (check 28) and warns when the
+  settings would do nothing (check 29). The configuration notebook sets all
+  three and shows the findings.
 
 ### Fixed
 
