@@ -15,6 +15,11 @@ What the processor does with them (``DICOMProcessor._apply_uid_lookup``):
   rest of the file is processed as normal. The operator: "it shouldn't occur,
   but if it does it shouldn't stop the processing of the file". The file is
   never skipped for it.
+* **Except** ``SOPInstanceUID``: a value with no row gets a freshly generated
+  UID (``pydicom.uid.generate_uid``), counted as generated rather than
+  blanked -- an empty one makes the file non-conformant, and pydicom refuses
+  to write it (operator, 2026-12-02). The new UID differs per file, so the
+  same unmatched original does not map to the same new UID across files.
 * Whatever happens to ``SOPInstanceUID`` happens to the file meta's
   ``MediaStorageSOPInstanceUID`` too, or the file contradicts itself.
 * **Top-level elements only.** A UID inside a sequence -- a referenced study,
@@ -47,6 +52,7 @@ from deid_lab.ids import read_lookup_rows
 __all__ = [
     "NO_UID_LOOKUP",
     "FILE_META_FOLLOWERS",
+    "GENERATED_WHEN_UNMATCHED",
     "UID_MAX_LENGTH",
     "is_valid_uid",
     "normalise_uid_tag",
@@ -62,6 +68,12 @@ NO_UID_LOOKUP: Mapping[str, str] = MappingProxyType({})
 #: A dataset tag whose file-meta twin must change with it.
 FILE_META_FOLLOWERS: Mapping[str, str] = MappingProxyType(
     {"SOPInstanceUID": "MediaStorageSOPInstanceUID"})
+
+#: Tags whose unmatched value gets a freshly generated UID rather than being
+#: blanked. ``SOPInstanceUID`` only: it is Type 1, and with it the file meta's
+#: ``MediaStorageSOPInstanceUID``, which pydicom will not write empty
+#: (operator, 2026-12-02). Every other unmatched UID is blanked.
+GENERATED_WHEN_UNMATCHED = frozenset({"SOPInstanceUID"})
 
 #: PS3.5 9.1: a UID is at most 64 characters.
 UID_MAX_LENGTH = 64

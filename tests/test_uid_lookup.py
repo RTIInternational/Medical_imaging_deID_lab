@@ -187,59 +187,30 @@ class TestAValueWithNoRowIsBlanked:
 
     def test_no_uid_is_written_to_the_audit(self, tmp_path):
         study = table(tmp_path, "s.csv", [(STUDY, MASKED_STUDY)])
+        series = table(tmp_path, "r.csv", [("9.9.9", "2.25.9")])
         sop = table(tmp_path, "i.csv", [("9.9.9", "2.25.9")])
-        audit, _out = run_bytes(build_processor(
+        audit, out = run_bytes(build_processor(
             enable_ocr=False,
-            uid_lookup={"StudyInstanceUID": study, "SOPInstanceUID": sop}),
+            uid_lookup={"StudyInstanceUID": study, "SeriesInstanceUID": series,
+                        "SOPInstanceUID": sop}),
             uid_dataset())
         record = json.dumps(AuditLogger._audit_to_dict(audit))
-        for uid in (STUDY, SOP, MASKED_STUDY):
+        for uid in (STUDY, SERIES, SOP, MASKED_STUDY, str(out.SOPInstanceUID)):
             assert uid not in record
 
-    @pytest.mark.parametrize("entry", ["bytes", "file"])
-    def test_a_blanked_sop_instance_uid_blanks_the_file_meta_and_still_writes(
-            self, tmp_path, entry):
-        """pydicom refuses an empty (0002,0003) when it enforces the file
-        format; the file must still be written, and read back, as Part 10."""
-        path = table(tmp_path, "i.csv", [("9.9.9", "2.25.9")])
-        processor = build_processor(enable_ocr=False,
-                                    uid_lookup={"SOPInstanceUID": path})
-        ds = uid_dataset()
-        if entry == "bytes":
-            audit, data = processor.process_bytes(dataset_bytes(ds), "x.dcm")
-        else:
-            source = tmp_path / "in.dcm"
-            ds.save_as(str(source), enforce_file_format=True)
-            audit = processor.process_file(str(source), str(tmp_path / "o.dcm"))
-            data = (tmp_path / "o.dcm").read_bytes() if audit.success else None
-        assert audit.success, audit.errors
-        assert audit.uids_blanked == {"SOPInstanceUID": 1}
-        assert data[128:132] == b"DICM"
-        out = pydicom.dcmread(io.BytesIO(data))
-        assert out.SOPInstanceUID == ""
-        assert out.file_meta.MediaStorageSOPInstanceUID == ""
-        assert out.file_meta.TransferSyntaxUID == ds.file_meta.TransferSyntaxUID
-        assert out.file_meta.MediaStorageSOPClassUID == ds.SOPClassUID
-        assert out.StudyInstanceUID == STUDY
-        assert (out.Rows, out.Columns) == (32, 64)
-        assert out.PixelData == ds.PixelData
-
-    @pytest.mark.parametrize("row,expected", [
-        ((SOP, MASKED_SOP), MASKED_SOP), (("9.9.9", "2.25.9"), "")])
-    def test_the_file_meta_follows_at_the_header_step(self, tmp_path, row,
-                                                      expected):
+    def test_the_file_meta_follows_at_the_header_step(self, tmp_path):
         """Not left to the writer. pydicom's save re-syncs a *differing*
         instance UID, which hides this in the output bytes -- but until then
         the dataset would hold the original UID in its file meta for every
         step between header work and the save."""
-        path = table(tmp_path, "i.csv", [row])
+        path = table(tmp_path, "i.csv", [(SOP, MASKED_SOP)])
         processor = build_processor(enable_ocr=False,
                                     uid_lookup={"SOPInstanceUID": path})
         ds = uid_dataset()
         audit = FileAuditLog(file_path="x", file_type="dicom", input_hash="h")
         assert processor._apply_header_actions(ds, audit) is True
-        assert (ds.SOPInstanceUID or "") == expected
-        assert ds.file_meta.MediaStorageSOPInstanceUID == expected
+        assert ds.SOPInstanceUID == MASKED_SOP
+        assert ds.file_meta.MediaStorageSOPInstanceUID == MASKED_SOP
 
     def test_a_dataset_with_no_file_meta_is_handled(self, tmp_path):
         path = table(tmp_path, "i.csv", [(SOP, MASKED_SOP)])
@@ -256,6 +227,130 @@ class TestAValueWithNoRowIsBlanked:
         assert "StudyInstanceUID" in ds and not ds.StudyInstanceUID
         assert audit.uids_blanked == {"StudyInstanceUID": 1}
         assert not hasattr(ds, "file_meta")
+
+
+# ─────────────────────────────────────────── unmatched SOPInstanceUID ──
+class TestAnUnmatchedSopInstanceUidGetsANewUid:
+    """Operator, 2026-12-02: not blanked -- a freshly generated UID, copied to
+    MediaStorageSOPInstanceUID, and the audit says it was not in the table and
+    a new UID was generated. Everything else unmatched is still blanked."""
+
+    NO_ROW = [("9.9.9", "2.25.9")]
+
+    def _processor(self, tmp_path, **kw):
+        path = table(tmp_path, "i.csv", self.NO_ROW)
+        return build_processor(enable_ocr=False,
+                               uid_lookup={"SOPInstanceUID": path}, **kw)
+
+    @pytest.mark.parametrize("entry", ["bytes", "file"])
+    def test_written_by_the_normal_save_and_conformant(self, tmp_path, entry,
+                                                       monkeypatch):
+        """(a) Every save is pydicom's enforce_file_format=True, and the file
+        it writes can be written that way again."""
+        saves = []
+        real = pydicom.dataset.Dataset.save_as
+
+        def spy(self, *args, **kwargs):
+            saves.append(kwargs.get("enforce_file_format"))
+            return real(self, *args, **kwargs)
+
+        processor = self._processor(tmp_path)
+        ds = uid_dataset()
+        source = tmp_path / "in.dcm"
+        ds.save_as(str(source), enforce_file_format=True)
+        monkeypatch.setattr(pydicom.dataset.Dataset, "save_as", spy)
+        if entry == "bytes":
+            audit, data = processor.process_bytes(dataset_bytes(ds), "x.dcm")
+        else:
+            audit = processor.process_file(str(source), str(tmp_path / "o.dcm"))
+            data = (tmp_path / "o.dcm").read_bytes()
+        monkeypatch.undo()
+
+        assert audit.success, audit.errors
+        assert saves and all(flag is True for flag in saves)
+        out = pydicom.dcmread(io.BytesIO(data))           # no force: Part 10
+        new_uid = out.SOPInstanceUID
+        assert new_uid and is_valid_uid(new_uid)
+        assert out.file_meta.MediaStorageSOPInstanceUID == new_uid
+        out.save_as(io.BytesIO(), enforce_file_format=True)   # conformant
+        assert out.PixelData == ds.PixelData and out.StudyInstanceUID == STUDY
+
+    def test_the_new_uid_differs_from_the_original_and_per_file(self, tmp_path):
+        """(b) And differs between files: one unmatched original does not map
+        to one new UID across a run."""
+        processor = self._processor(tmp_path)
+        _a, first = run_bytes(processor, uid_dataset())
+        _b, second = run_bytes(processor, uid_dataset())
+        assert first.SOPInstanceUID not in (SOP, "")
+        assert second.SOPInstanceUID not in (SOP, "", first.SOPInstanceUID)
+
+    def test_counted_as_generated_not_blanked_or_masked(self, tmp_path):
+        """(c)"""
+        audit, _out = run_bytes(self._processor(tmp_path), uid_dataset())
+        assert audit.uids_generated == {"SOPInstanceUID": 1}
+        assert audit.uids_blanked == {} and audit.uids_masked == {}
+        row = AuditLogger._audit_to_dict(audit)
+        assert row["uids_generated"] == {"SOPInstanceUID": 1}
+
+    def test_the_log_says_a_new_uid_was_generated(self, tmp_path, caplog):
+        with caplog.at_level("WARNING", logger="deid_lab"):
+            run_bytes(self._processor(tmp_path), uid_dataset())
+        (line,) = [r.getMessage() for r in caplog.records
+                   if "SOPInstanceUID" in r.getMessage()]
+        assert "no row" in line and "new UID was generated" in line
+        assert SOP not in line
+
+    def test_study_and_series_are_still_blanked(self, tmp_path):
+        """(d)"""
+        processor = build_processor(enable_ocr=False, uid_lookup={
+            "StudyInstanceUID": table(tmp_path, "s.csv", self.NO_ROW),
+            "SeriesInstanceUID": table(tmp_path, "r.csv", self.NO_ROW),
+            "SOPInstanceUID": table(tmp_path, "i.csv", self.NO_ROW)})
+        audit, out = run_bytes(processor, uid_dataset())
+        assert (out.StudyInstanceUID, out.SeriesInstanceUID) == ("", "")
+        assert audit.uids_blanked == {"StudyInstanceUID": 1,
+                                      "SeriesInstanceUID": 1}
+        assert audit.uids_generated == {"SOPInstanceUID": 1}
+
+    def test_review_reports_generate_and_writes_nothing(self, tmp_path):
+        """(e)"""
+        processor = self._processor(tmp_path, header_mode=HeaderMode.REVIEW)
+        ds = uid_dataset()
+        audit, data = processor.process_bytes(dataset_bytes(ds), "x.dcm")
+        assert audit.success, audit.errors
+        out = pydicom.dcmread(io.BytesIO(data))
+        assert out.SOPInstanceUID == SOP
+        assert out.file_meta.MediaStorageSOPInstanceUID == SOP
+        assert audit.uid_lookup_review == {"SOPInstanceUID": "generate"}
+        assert audit.uids_generated == {} and audit.uids_blanked == {}
+
+    def test_the_file_meta_follows_at_the_header_step(self, tmp_path):
+        ds = uid_dataset()
+        audit = FileAuditLog(file_path="x", file_type="dicom", input_hash="h")
+        assert self._processor(tmp_path)._apply_header_actions(ds, audit)
+        assert ds.SOPInstanceUID not in (SOP, "")
+        assert ds.file_meta.MediaStorageSOPInstanceUID == ds.SOPInstanceUID
+
+    def test_a_dataset_with_no_file_meta_is_handled(self, tmp_path):
+        ds = Dataset()
+        ds.SOPInstanceUID = SOP
+        audit = FileAuditLog(file_path="x", file_type="dicom", input_hash="h")
+        assert self._processor(tmp_path)._apply_header_actions(ds, audit)
+        assert ds.SOPInstanceUID not in (SOP, "") and \
+            is_valid_uid(ds.SOPInstanceUID)
+        assert not hasattr(ds, "file_meta")
+
+    def test_a_multi_valued_element_keeps_the_blank_rule(self, tmp_path):
+        """Generation is for SOPInstanceUID alone; a VM>1 element with a value
+        missing from its table is still blanked whole."""
+        path = table(tmp_path, "f.csv", [("1.2.3", "2.25.1")])
+        ds = uid_dataset()
+        ds.FailedSOPInstanceUIDList = ["1.2.3", "1.2.4"]
+        audit, out = run_bytes(build_processor(
+            enable_ocr=False, uid_lookup={"FailedSOPInstanceUIDList": path}), ds)
+        assert not out.FailedSOPInstanceUIDList
+        assert audit.uids_blanked == {"FailedSOPInstanceUIDList": 1}
+        assert audit.uids_generated == {}
 
 
 # ───────────────────────────────────────────────────────────────── order ──
@@ -422,24 +517,29 @@ class TestTheAudit:
     def test_the_fields_are_serialised(self):
         audit = FileAuditLog(file_path="p", file_type="dicom", input_hash="h",
                              uids_masked={"StudyInstanceUID": 1},
-                             uids_blanked={"SOPInstanceUID": 1},
+                             uids_blanked={"SeriesInstanceUID": 1},
+                             uids_generated={"SOPInstanceUID": 1},
                              uid_lookup_review={"SeriesInstanceUID": "blank"})
         row = AuditLogger._audit_to_dict(audit)
         assert row["uids_masked"] == {"StudyInstanceUID": 1}
-        assert row["uids_blanked"] == {"SOPInstanceUID": 1}
+        assert row["uids_blanked"] == {"SeriesInstanceUID": 1}
+        assert row["uids_generated"] == {"SOPInstanceUID": 1}
         assert row["uid_lookup_review"] == {"SeriesInstanceUID": "blank"}
 
     def test_the_summary_totals_them_per_tag(self, tmp_path):
         logger = AuditLogger(str(tmp_path))
-        for masked, blanked in (({"StudyInstanceUID": 1}, {}),
-                                ({"StudyInstanceUID": 1},
-                                 {"SOPInstanceUID": 1})):
+        for masked, blanked, generated in (
+                ({"StudyInstanceUID": 1}, {}, {"SOPInstanceUID": 1}),
+                ({"StudyInstanceUID": 1}, {"SeriesInstanceUID": 1},
+                 {"SOPInstanceUID": 1})):
             logger.log_file(FileAuditLog(file_path="p", file_type="dicom",
                                          input_hash="h", uids_masked=masked,
-                                         uids_blanked=blanked))
+                                         uids_blanked=blanked,
+                                         uids_generated=generated))
         summary = ReportGenerator(str(tmp_path)).generate_summary()
         assert summary["uids_masked"] == {"StudyInstanceUID": 2}
-        assert summary["uids_blanked"] == {"SOPInstanceUID": 1}
+        assert summary["uids_blanked"] == {"SeriesInstanceUID": 1}
+        assert summary["uids_generated"] == {"SOPInstanceUID": 2}
 
 
 # ────────────────────────────────────────────────────────── preflight ──
@@ -627,4 +727,5 @@ class TestTheOption:
 
 def test_the_audit_fields_have_defaults():
     names = {f.name for f in dataclasses.fields(FileAuditLog)}
-    assert {"uids_masked", "uids_blanked", "uid_lookup_review"} <= names
+    assert {"uids_masked", "uids_blanked", "uids_generated",
+            "uid_lookup_review"} <= names

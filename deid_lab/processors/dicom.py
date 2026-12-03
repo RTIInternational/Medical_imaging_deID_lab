@@ -11,9 +11,9 @@ from difflib import SequenceMatcher
 from typing import Mapping, Optional, Tuple
 
 import pydicom
-from pydicom.dataset import Dataset, FileMetaDataset, validate_file_meta
+from pydicom.dataset import Dataset
 from pydicom.multival import MultiValue
-from pydicom.uid import ExplicitVRBigEndian, ImplicitVRLittleEndian
+from pydicom.uid import generate_uid
 import numpy as np
 
 from deid_lab.types import (
@@ -53,6 +53,7 @@ from deid_lab.redaction.tag_based_boxes import (
 )
 from deid_lab.uid_lookup import (
     FILE_META_FOLLOWERS,
+    GENERATED_WHEN_UNMATCHED,
     NO_UID_LOOKUP,
     load_uid_tables,
 )
@@ -214,7 +215,9 @@ class DICOMProcessor:
                 masked UID, CSV or TSV, read by the patient-ID table's parser.
                 Only tags given a table are touched; a value with no row in
                 its tag's table is **blanked** and counted, and the file is
-                processed as normal. ``SOPInstanceUID`` takes the file meta's
+                processed as normal -- except ``SOPInstanceUID``, which gets
+                a freshly generated UID instead (counted as generated).
+                ``SOPInstanceUID`` takes the file meta's
                 ``MediaStorageSOPInstanceUID`` with it. **Top-level elements
                 only** -- a UID inside a sequence is not looked at. Runs
                 before the recipe, under ``header_mode=redact``; ``review``
@@ -580,7 +583,7 @@ class DICOMProcessor:
             parent = os.path.dirname(output_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            self._save(dcm, output_path, audit)
+            dcm.save_as(output_path, enforce_file_format=True)
             audit.output_hash = self._compute_file_hash(output_path)
             audit.success = True
 
@@ -683,7 +686,7 @@ class DICOMProcessor:
 
             # Serialise processed DICOM to bytes
             buf = io.BytesIO()
-            self._save(dcm, buf, audit)
+            dcm.save_as(buf, enforce_file_format=True)
             output_bytes = buf.getvalue()
 
             # Optionally persist to disk as well
@@ -850,14 +853,21 @@ class DICOMProcessor:
         is masked only if every value has a row; otherwise the whole element
         is blanked, so no original value survives beside masked ones.
 
-        ``SOPInstanceUID`` takes ``MediaStorageSOPInstanceUID`` with it, or
-        the file meta contradicts the dataset. A dataset with no
-        ``file_meta`` at all is masked without one.
+        **Except** ``SOPInstanceUID`` (:data:`GENERATED_WHEN_UNMATCHED`): a
+        value with no row gets a freshly generated UID instead, counted in
+        ``audit.uids_generated`` (operator, 2026-12-02). An empty one cannot
+        be written as a conformant Part 10 file -- pydicom refuses an empty
+        ``MediaStorageSOPInstanceUID``. The new UID differs per file, so one
+        unmatched original does not map to one new UID across files.
 
-        ``review`` changes nothing and records ``mask`` / ``blank`` /
-        ``absent`` per tag in ``audit.uid_lookup_review``; ``off`` does
-        nothing. **Top-level elements only**: a UID inside a sequence is not
-        looked at, by the operator's decision.
+        ``SOPInstanceUID`` takes ``MediaStorageSOPInstanceUID`` with it,
+        masked or generated, or the file meta contradicts the dataset. A
+        dataset with no ``file_meta`` at all is masked without one.
+
+        ``review`` changes nothing and records ``mask`` / ``generate`` /
+        ``blank`` / ``absent`` per tag in ``audit.uid_lookup_review``; ``off``
+        does nothing. **Top-level elements only**: a UID inside a sequence is
+        not looked at, by the operator's decision.
 
         No UID is logged or audited -- tag keywords and counts only.
         """
@@ -873,14 +883,26 @@ class DICOMProcessor:
             values = list(value) if isinstance(value, MultiValue) else [value]
             masked = [table.get(str(v).strip()) for v in values]
             matched = all(m is not None for m in masked)
+            # VM 1 by definition; a multi-valued element keeps the blank rule.
+            generate = (not matched and keyword in GENERATED_WHEN_UNMATCHED
+                        and not isinstance(value, MultiValue))
 
             if reviewing:
-                audit.uid_lookup_review[keyword] = "mask" if matched else "blank"
+                audit.uid_lookup_review[keyword] = (
+                    "mask" if matched else "generate" if generate else "blank")
                 continue
 
             if matched:
                 new_value = masked if isinstance(value, MultiValue) else masked[0]
                 counts = audit.uids_masked
+            elif generate:
+                new_value = generate_uid()
+                counts = audit.uids_generated
+                logger.warning(
+                    "%s: %s has no row in its UID lookup table, so a new UID "
+                    "was generated; the rest of the file is processed as "
+                    "normal", audit.file_path, keyword,
+                )
             else:
                 new_value = None
                 counts = audit.uids_blanked
@@ -895,49 +917,8 @@ class DICOMProcessor:
             follower = FILE_META_FOLLOWERS.get(keyword)
             file_meta = getattr(dcm, "file_meta", None)
             if follower and file_meta is not None:
-                setattr(file_meta, follower, new_value if matched else "")
-
-    def _save(self, dcm: Dataset, target, audit: FileAuditLog) -> None:
-        """Write *dcm* as a Part 10 file -- the one save both entry points use.
-
-        Always ``enforce_file_format=True``, as before, except in the one case
-        it cannot be: ``SOPInstanceUID`` was blanked by UID masking and is
-        still empty. pydicom refuses an empty ``MediaStorageSOPInstanceUID``
-        under that flag, which would turn "blank it and carry on" into a
-        failed file. That case takes the same steps the flag takes -- transfer
-        syntax, class UID, version and implementation elements, group length,
-        a preamble and ``DICM`` -- minus that single refusal.
-        """
-        if not (audit.uids_blanked.get("SOPInstanceUID")
-                and not dcm.get("SOPInstanceUID")):
-            dcm.save_as(target, enforce_file_format=True)
-            return
-
-        meta = getattr(dcm, "file_meta", None)
-        if meta is None:
-            meta = dcm.file_meta = FileMetaDataset()
-        if "TransferSyntaxUID" not in meta:
-            # What dcmwrite infers, and no more.
-            encoding = getattr(dcm, "original_encoding", (None, None))
-            if encoding == (True, True):
-                meta.TransferSyntaxUID = ImplicitVRLittleEndian
-            elif encoding == (False, False):
-                meta.TransferSyntaxUID = ExplicitVRBigEndian
-        sop_class = dcm.get("SOPClassUID")
-        if "MediaStorageSOPClassUID" not in meta or (
-                sop_class and sop_class != meta.MediaStorageSOPClassUID):
-            meta.MediaStorageSOPClassUID = sop_class
-        # validate_file_meta adds the version and implementation elements and
-        # checks the rest are present; given a stand-in so its one refusal --
-        # the empty instance UID -- is the only check skipped.
-        meta.MediaStorageSOPInstanceUID = "1"
-        validate_file_meta(meta, enforce_standard=True)
-        meta.MediaStorageSOPInstanceUID = ""
-        if "FileMetaInformationGroupLength" not in meta:
-            meta.FileMetaInformationGroupLength = 0     # set on write
-        if not getattr(dcm, "preamble", None):
-            dcm.preamble = b"\x00" * 128
-        dcm.save_as(target, enforce_file_format=False)
+                setattr(file_meta, follower,
+                        new_value if new_value is not None else "")
 
     def _apply_header_actions(
         self,

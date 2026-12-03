@@ -357,16 +357,19 @@ class FileAuditLog:
     # layout's boxes -- a coverage gap that would otherwise be invisible.
     transitions_dropped: List[Dict[str, int]] = field(default_factory=list)
     #: UID masking (``uid_lookup``), per tag keyword: how many values were
-    #: replaced from that tag's table, and how many were **blanked** because
-    #: the file's value had no row in it. Counts and keywords only -- never a
-    #: UID. ``SOPInstanceUID`` counts once, though ``MediaStorageSOPInstanceUID``
+    #: replaced from that tag's table; how many were **blanked** because the
+    #: file's value had no row in it; and, for ``SOPInstanceUID`` only, how
+    #: many had no row and were given a **newly generated UID** instead of
+    #: being blanked. Counts and keywords only -- never a UID.
+    #: ``SOPInstanceUID`` counts once, though ``MediaStorageSOPInstanceUID``
     #: in the file meta changed with it. Empty unless ``header_mode`` is
     #: ``redact`` and a table was given.
     uids_masked: Dict[str, int] = field(default_factory=dict)
     uids_blanked: Dict[str, int] = field(default_factory=dict)
+    uids_generated: Dict[str, int] = field(default_factory=dict)
     #: ``header_mode="review"`` only: what masking *would* do per tag with a
-    #: table -- ``"mask"``, ``"blank"`` (no row) or ``"absent"`` -- with the
-    #: dataset left unchanged.
+    #: table -- ``"mask"``, ``"generate"`` (no row, ``SOPInstanceUID``),
+    #: ``"blank"`` (no row) or ``"absent"`` -- with the dataset left unchanged.
     uid_lookup_review: Dict[str, str] = field(default_factory=dict)
     # Which rule of deid_lab.ids decided this file's patient ID, and what it
     # saw. errors already carries the skip messages, but counting them would

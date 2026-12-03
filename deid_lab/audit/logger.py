@@ -144,6 +144,8 @@ class AuditLogger:
             # Counts per tag keyword; never a UID.
             "uids_masked": audit.uids_masked,
             "uids_blanked": audit.uids_blanked,
+            # Not in the table, so a new UID was generated (SOPInstanceUID).
+            "uids_generated": audit.uids_generated,
             "uid_lookup_review": audit.uid_lookup_review,
             # ⚠️ PHI when non-empty: original header values, recorded only
             # under header_mode=review. Empty on every ordinary run.
@@ -318,10 +320,13 @@ class ReportGenerator:
             # without a report having to parse error strings.
             "id_rules": {},
             "files_with_id_conflict": 0,
-            # UID masking totals by tag keyword. A non-zero uids_blanked means
-            # some file carried a UID its tag's table had no row for.
+            # UID masking totals by tag keyword. A non-zero uids_blanked or
+            # uids_generated means some file carried a UID its tag's table had
+            # no row for: blanked, or -- SOPInstanceUID -- replaced by a newly
+            # generated UID.
             "uids_masked": {},
             "uids_blanked": {},
+            "uids_generated": {},
             "file_types": {},
         }
 
@@ -364,7 +369,7 @@ class ReportGenerator:
                 if resolution.get("conflict"):
                     summary["files_with_id_conflict"] += 1
 
-                for key in ("uids_masked", "uids_blanked"):
+                for key in ("uids_masked", "uids_blanked", "uids_generated"):
                     for tag, count in (data.get(key) or {}).items():
                         summary[key][tag] = summary[key].get(tag, 0) + count
 

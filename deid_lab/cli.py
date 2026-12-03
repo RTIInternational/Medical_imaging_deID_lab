@@ -279,8 +279,10 @@ def _shared_options(fn):
                            "TAG=FILE (repeatable, one table per tag); TAG is "
                            "a keyword or hex, e.g. StudyInstanceUID or "
                            "0020000D. The table is CSV/TSV: original UID, "
-                           "masked UID. A UID with no row is blanked and the "
-                           "file still processed. Top-level elements only; "
+                           "masked UID. A UID with no row is blanked (a "
+                           "SOPInstanceUID gets a newly generated UID "
+                           "instead) and the file still processed. "
+                           "Top-level elements only; "
                            "runs before the recipe (default: no UIDs masked)"),
         click.option("--probe-magic/--no-probe-magic", default=True,
                       help="Range-request unrecognised S3 keys for DICM magic bytes "

@@ -139,7 +139,8 @@ class RunConfig:
     #: Keys may be keywords or hex (``"0020000D"``, ``"(0020,000D)"``) and are
     #: normalised to keywords on construction, into a copy. Each table is two
     #: columns, original UID and masked UID. Only these tags are masked; a
-    #: value with no row is blanked and counted, never skipped. Empty (the
+    #: value with no row is blanked and counted, never skipped -- except
+    #: ``SOPInstanceUID``, which gets a newly generated UID. Empty (the
     #: default) leaves every UID as it is. ``validate()`` check 26.
     uid_lookup: Dict[str, str] = field(default_factory=dict)
 
