@@ -183,7 +183,7 @@ class TestMatchPatientTags:
     def test_a_surname_read_as_two_words_would_be_redacted(self):
         """The review inherits the processor's any-word rule unchanged.
 
-        'FALL TEST' scores under 0.75 against each name token as a whole
+        'MOCK TEST' scores under 0.75 against each name token as a whole
         box; its words match. A review that left it amber while the run
         redacted it would misreport the run.
         """
@@ -191,11 +191,11 @@ class TestMatchPatientTags:
 
         def load(name):
             return make_dataset(rows=32, cols=64,
-                                patient_name="FALL TEST^JOHN",
+                                patient_name="MOCK TEST^JOHN",
                                 patient_id="PT001234")
 
         ocr = StubOCR(boxes=[
-            TextBox(x=4, y=4, width=40, height=10, text="FALL TEST"),
+            TextBox(x=4, y=4, width=40, height=10, text="MOCK TEST"),
             TextBox(x=4, y=18, width=30, height=10, text="HR 72"),
         ])
         review = review_batch([a_group("a.dcm")], load, ocr, StubPII(),
@@ -203,7 +203,7 @@ class TestMatchPatientTags:
         frame = review.groups[0].frames[0]
 
         assert [(a.text, a.pii_type) for a in frame.would_redact] == [
-            ("FALL TEST", "PATIENT_NAME")]
+            ("MOCK TEST", "PATIENT_NAME")]
         assert [a.text for a in frame.left_on_image] == ["HR 72"]
 
 

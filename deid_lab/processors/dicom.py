@@ -1306,8 +1306,8 @@ class DICOMProcessor:
            in token order, that any word matches gives the label.
 
         The word check is there because the whole-box ratio falls the more
-        of the name OCR reads: for PatientName ``FALL TEST^JOHN`` a box
-        reading ``FALL TEST`` scores 0.615 against "fall" and 0.571 against
+        of the name OCR reads: for PatientName ``MOCK TEST^JOHN`` a box
+        reading ``MOCK TEST`` scores 0.615 against "mock" and 0.615 against
         "test", so the surname was left on the image. Labels that share a
         word with the name (``TEST PATTERN``) are over-redacted; accepted.
         """

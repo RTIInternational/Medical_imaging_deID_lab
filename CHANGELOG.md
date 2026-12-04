@@ -395,8 +395,8 @@ released yet.
 - **`--match-patient-tags` missed a name OCR read as more than one word.**
   Each part of `PatientName` and the `PatientID` was compared with the whole
   text of an OCR box, and the more of the name a box held, the lower it
-  scored: for `FALL TEST^JOHN`, a box reading `FALL TEST` scored 0.62 against
-  `fall` and 0.57 against `test`, under the 0.75 threshold, so the surname
+  scored: for `MOCK TEST^JOHN`, a box reading `MOCK TEST` scored 0.62 against
+  `mock` and 0.62 against `test`, under the 0.75 threshold, so the surname
   stayed on the image. `Patient ID: PT001234` was missed the same way. Each
   word of a box is now compared as well, and a box is flagged if any word
   matches; the whole-box comparison is kept, so nothing it caught is lost

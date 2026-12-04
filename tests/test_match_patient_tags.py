@@ -19,8 +19,8 @@ Two checks, either of which flags a box:
    token, in token order, that any word matches gives the label.
 
 The second check exists because the whole-box ratio falls as OCR reads more
-of the name: for PatientName ``FALL TEST^JOHN``, a box reading ``FALL TEST``
-scores 0.615 against 'fall' and 0.571 against 'test' and was missed, so the
+of the name: for PatientName ``MOCK TEST^JOHN``, a box reading ``MOCK TEST``
+scores 0.615 against 'mock' and 0.615 against 'test' and was missed, so the
 surname stayed on the image.  Over-redacting a label that shares a word with
 the name (``TEST PATTERN`` when the surname is TEST) is accepted.
 
@@ -33,15 +33,15 @@ Measured ratios used below, whole box:
     'pt001234 doe' vs 'pt001234' 0.800  match   (so it stays PATIENT_ID)
     'd0e'      vs 'doe'      0.667  no match
     'hr 72'    vs 'pt001234' 0.154  no match
-    'fall test'       vs 'fall' 0.615, vs 'test' 0.571  no match
-    'name: fall test' vs 'fall' 0.421                    no match
-    'fall test john'  vs 'john' 0.444                    no match
+    'mock test'       vs 'mock' 0.615, vs 'test' 0.615  no match
+    'name: mock test' vs 'mock' 0.421                    no match
+    'mock test john'  vs 'john' 0.444                    no match
     'doe, jane'       vs 'jane' 0.615                    no match
     'patient id: pt001234' vs 'pt001234' 0.571           no match
     'id pt001234 doe' vs 'pt001234' 0.696                no match
 
 and best single word against any token:
-    'fall', 'test', 'john', 'doe', 'pt001234'  1.000  match
+    'mock', 'test', 'john', 'doe', 'pt001234'  1.000  match
     'text'    vs 'test'  0.750  match
     'johnson' vs 'john'  0.727  no match
     'first'   vs 'test'  0.444  no match
@@ -173,7 +173,7 @@ class TestMatching:
 
 
 NAME, ID = "PATIENT_NAME", "PATIENT_ID"
-FALL_TEST_JOHN = {"fall": NAME, "test": NAME, "john": NAME}
+MOCK_TEST_JOHN = {"mock": NAME, "test": NAME, "john": NAME}
 
 
 def match(texts, tokens, **kwargs):
@@ -187,32 +187,32 @@ class TestAnyWordMatching:
     """A box is flagged if the whole box, or any one word of it, matches.
 
     Calls ``_apply_patient_tag_matching`` directly, with the name tokens of
-    ``FALL TEST^JOHN``. The ratios are in the module docstring.
+    ``MOCK TEST^JOHN``. The ratios are in the module docstring.
     """
 
     @pytest.mark.parametrize("text, expected", [
         ("JOHN", NAME),
-        ("123789", None),
+        ("580246", None),
         ("First Name", None),
         ("Middle", None),
-        ("FALL TEST", NAME),            # missed by the whole-box check
+        ("MOCK TEST", NAME),            # missed by the whole-box check
         ("04", None),
         ("20", None),
         ("1996", None),
-        ("Name: FALL TEST", NAME),
-        ("FALL TEST JOHN", NAME),
-        ("JOHN FALL TEST", NAME),
+        ("Name: MOCK TEST", NAME),
+        ("MOCK TEST JOHN", NAME),
+        ("JOHN MOCK TEST", NAME),
         ("TEST PATTERN", NAME),         # over-redaction, accepted
         ("Text", NAME),                 # 0.75 vs 'test', whole box and word
-        ("Fall Risk", NAME),            # over-redaction, accepted
+        ("Mock Exam", NAME),            # over-redaction, accepted
         ("Johnson", None),              # 0.727 vs 'john'
     ])
     def test_name_strings(self, text, expected):
-        assert match([text], FALL_TEST_JOHN) == [expected]
+        assert match([text], MOCK_TEST_JOHN) == [expected]
 
     def test_a_surname_read_as_two_words_is_caught(self):
         """The case the whole-box check missed: 0.615 and 0.571."""
-        assert match(["FALL TEST"], FALL_TEST_JOHN) == [NAME]
+        assert match(["MOCK TEST"], MOCK_TEST_JOHN) == [NAME]
 
     def test_an_id_after_its_label_is_caught(self):
         """'Patient ID: PT001234' scores 0.571 whole; the word is 1.0."""
@@ -237,7 +237,7 @@ class TestAnyWordMatching:
 
     def test_a_word_exactly_at_the_threshold_matches(self):
         """'jahn' vs 'john' is 0.75; the whole box 'name: jahn' is 0.43."""
-        assert match(["Name: JAHN"], FALL_TEST_JOHN) == [NAME]
+        assert match(["Name: JAHN"], MOCK_TEST_JOHN) == [NAME]
 
     def test_trailing_punctuation_still_matches(self):
         assert match(["DOE."], {"doe": NAME, "jane": NAME}) == [NAME]
@@ -248,11 +248,11 @@ class TestAnyWordMatching:
 
     def test_a_box_already_typed_is_left_alone(self):
         """Whole-box and word matches alike: an existing label is kept."""
-        found = boxes("JOHN", "FALL TEST")
+        found = boxes("JOHN", "MOCK TEST")
         for box in found:
             box.pii_type = "DATE_TEXT"
 
-        DICOMProcessor._apply_patient_tag_matching(found, FALL_TEST_JOHN)
+        DICOMProcessor._apply_patient_tag_matching(found, MOCK_TEST_JOHN)
 
         assert [b.pii_type for b in found] == ["DATE_TEXT", "DATE_TEXT"]
 
@@ -297,7 +297,7 @@ class TestAnyWordMatching:
         assert match(["", " ", "J"], {"jo": NAME}) == [None, None, None]
 
     def test_no_tokens_matches_nothing(self):
-        assert match(["FALL TEST"], {}) == [None]
+        assert match(["MOCK TEST"], {}) == [None]
 
 
 class TestAnyWordMatchingEndToEnd:
@@ -305,24 +305,24 @@ class TestAnyWordMatchingEndToEnd:
         """Through process_bytes: the surname box is redacted on the image."""
         processor = build_processor(
             ocr=StubOCR(boxes=boxes(
-                "FALL TEST", "Patient ID: PT001234", "Johnson", "HR 72")),
+                "MOCK TEST", "Patient ID: PT001234", "Johnson", "HR 72")),
             pii=StubPII(),
             match_patient_tags=True,
         )
         ds = make_dataset(frame_fill=lambda i: 10,
-                          patient_name="FALL TEST^JOHN", patient_id="PT001234")
+                          patient_name="MOCK TEST^JOHN", patient_id="PT001234")
 
         audit, out_bytes = processor.process_bytes(dataset_bytes(ds), "u.dcm")
 
         assert labels(audit) == {
-            ("FALL TEST", "PATIENT_NAME"),
+            ("MOCK TEST", "PATIENT_NAME"),
             ("Patient ID: PT001234", "PATIENT_ID"),
         }
 
         import io
 
         arr = pydicom.dcmread(io.BytesIO(out_bytes), force=True).pixel_array
-        assert np.all(arr[8:20, 4:44] == 255), "'FALL TEST' box redacted"
+        assert np.all(arr[8:20, 4:44] == 255), "'MOCK TEST' box redacted"
         assert np.all(arr[22:34, 4:44] == 255), "ID box redacted"
         assert np.all(arr[36:48, 4:44] == 10), "'Johnson' box untouched"
         assert np.all(arr[50:62, 4:44] == 10), "'HR 72' box untouched"
