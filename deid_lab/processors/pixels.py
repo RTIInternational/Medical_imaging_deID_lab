@@ -34,7 +34,58 @@ __all__ = [
     "decompress_if_needed",
     "normalize_to_uint8",
     "has_pixel_data",
+    "DECODED_AS_RGB",
+    "decoded_photometric",
+    "label_as_decoded",
 ]
+
+#: Colour encodings that pydicom 3's ``pixel_array`` hands back as **RGB**.
+#: ``YBR_FULL`` / ``YBR_FULL_422`` are converted by pydicom itself
+#: (``as_rgb=True`` is the default, for JPEG and native data alike);
+#: ``YBR_ICT`` / ``YBR_RCT`` come back as RGB from every JPEG 2000 plugin.
+#: The array is always pixel-interleaved, whatever ``PlanarConfiguration``
+#: said. ``tests/test_ybr_write_back.py`` checks this set against pydicom's
+#: own decoder metadata, so a pydicom upgrade that changes it fails there.
+DECODED_AS_RGB = frozenset({"YBR_FULL", "YBR_FULL_422", "YBR_ICT", "YBR_RCT"})
+
+
+def decoded_photometric(dcm: Dataset) -> str:
+    """The photometric interpretation of what ``pixel_array`` returns.
+
+    Not always the header's: a ``YBR_FULL_422`` ultrasound cine decodes to
+    RGB. Anything that draws on the decoded array (a fill colour, an
+    outline) or writes it back must describe *that* array, not the header.
+    """
+    photometric = str(dcm.get("PhotometricInterpretation", "") or "").strip().upper()
+    try:
+        samples = int(dcm.get("SamplesPerPixel", 1) or 1)
+    except (TypeError, ValueError):
+        samples = 1
+    if samples >= 3 and photometric in DECODED_AS_RGB:
+        return "RGB"
+    return photometric
+
+
+def label_as_decoded(dcm: Dataset) -> None:
+    """Make the header describe decoded pixels just written to ``PixelData``.
+
+    Call it wherever ``dcm.PixelData = <array from pixel_array>.tobytes()``
+    happens. Without it a ``YBR_FULL_422`` file was written with RGB bytes
+    under a YBR label: a third more data than the header allows, so pydicom
+    refused to read the output -- 26 of 27 redacted ultrasound files in the
+    local test set (2026-12-07). A ``YBR_FULL`` one stayed readable with
+    every colour shifted. pydicom's own ``decompress()`` makes the same two
+    changes. Idempotent; a monochrome or RGB dataset keeps its label.
+    """
+    decoded = decoded_photometric(dcm)
+    if decoded and decoded != str(dcm.get("PhotometricInterpretation", "")).strip().upper():
+        dcm.PhotometricInterpretation = decoded
+    try:
+        samples = int(dcm.get("SamplesPerPixel", 1) or 1)
+    except (TypeError, ValueError):
+        samples = 1
+    if samples > 1:
+        dcm.PlanarConfiguration = 0
 
 
 def apply_windowing(pixel_array: np.ndarray, window_center, window_width) -> np.ndarray:
@@ -261,6 +312,7 @@ def decompress_if_needed(dcm: Dataset, pixel_already_raw: bool = False):
         try:
             pixel_array = safe_pixel_array(dcm)
             dcm.PixelData = pixel_array.tobytes()
+            label_as_decoded(dcm)
             dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
             logger.debug("Pixel data decompressed successfully")
         except Exception as e:

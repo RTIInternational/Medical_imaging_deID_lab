@@ -36,6 +36,12 @@ BT.601 conversion, whose chroma coefficients sum to zero, so any neutral
 colour lands on ``mid``. That means arbitrary colours convert correctly too,
 which is what ``tag_based_boxes`` needs for its JSON-supplied RGB values.
 
+⚠️ The YBR row is for an array that is *in* YBR. pydicom 3's ``pixel_array``
+returns RGB for ``YBR_FULL`` / ``YBR_FULL_422`` (and ``YBR_ICT`` / ``_RCT``),
+so :func:`image_fill_context` reports the **decoded** photometric. Reading the
+header instead painted every "white" box on the test set's ultrasound as
+salmon ``(255, 128, 128)`` (fixed 2026-12-07).
+
 BitsStored
 ----------
 A 16-bit container often stores 12 bits, so full scale is 4095 rather than
@@ -53,6 +59,7 @@ from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from deid_lab.processors.pixels import decoded_photometric
 from deid_lab.types import FillColor
 
 __all__ = ["resolve_fill", "resolve_rgb", "image_fill_context", "resolve_for"]
@@ -93,13 +100,18 @@ def image_fill_context(dcm, array: np.ndarray) -> dict:
     Returns a kwargs dict for :func:`resolve_fill` / :func:`resolve_rgb`.
     Falls back to the array alone when *dcm* is ``None`` or silent, so a
     caller without a dataset still gets sane MONOCHROME2 behaviour.
+
+    *array* is taken to be what ``pixel_array`` returned, so the photometric
+    is the **decoded** one (:func:`~deid_lab.processors.pixels.decoded_photometric`):
+    a ``YBR_FULL_422`` file decodes to RGB, and a fill resolved in YBR space
+    painted "white" as salmon ``(255, 128, 128)`` on that RGB array.
     """
     samples = array.shape[2] if array.ndim >= 3 and array.shape[-1] in (3, 4) else 1
     photometric = "RGB" if samples >= 3 else "MONOCHROME2"
     bits_stored = None
 
     if dcm is not None:
-        photometric = str(getattr(dcm, "PhotometricInterpretation", photometric))
+        photometric = decoded_photometric(dcm) or photometric
         samples = int(getattr(dcm, "SamplesPerPixel", samples) or samples)
         raw_bits = getattr(dcm, "BitsStored", None)
         if raw_bits is not None:

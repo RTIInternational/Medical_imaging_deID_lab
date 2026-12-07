@@ -371,6 +371,10 @@ class TestFillResolvesInTheImagesOwnSpace:
     * **YBR, both colours.** White is ``(max, mid, mid)``; an
       all-channels-max fill is a coloured cast, not white. Ultrasound -- which
       is what tag-based banner rules exist for -- is routinely YBR.
+      ⚠️ Revised 2026-12-07: pydicom's ``pixel_array`` hands back *RGB* for
+      YBR, so the box is drawn on an RGB array and the file is written back
+      labelled RGB. The ``(max, mid, mid)`` this test used to expect was
+      salmon on that array. See ``test_ybr_write_back.py``.
     * **MONOCHROME2 with ``BitsStored`` narrower than ``BitsAllocated``**:
       65535 written into a 12-bit image, out of the declared range.
 
@@ -430,9 +434,10 @@ class TestFillResolvesInTheImagesOwnSpace:
         [
             ("RGB", (255, 255, 255), (255, 255, 255)),
             ("RGB", (0, 0, 0), (0, 0, 0)),
-            # YBR white is luma-max with neutral chroma, not all-channels-max.
-            ("YBR_FULL", (255, 255, 255), (255, 128, 128)),
-            ("YBR_FULL", (0, 0, 0), (0, 128, 128)),
+            # YBR decodes to RGB, is drawn on as RGB and written back as RGB:
+            # white is all-channels-max *in that array*, not (max, mid, mid).
+            ("YBR_FULL", (255, 255, 255), (255, 255, 255)),
+            ("YBR_FULL", (0, 0, 0), (0, 0, 0)),
         ],
     )
     def test_colour_fill(self, photometric, color, expected):
@@ -443,11 +448,13 @@ class TestFillResolvesInTheImagesOwnSpace:
             dataset_bytes(ds), "unit.dcm"
         )
 
-        written = raw_pixels(read_back(payload), (16, 16, 3), np.uint8)
+        out = read_back(payload)
+        written = raw_pixels(out, (16, 16, 3), np.uint8)
         assert tuple(written[0, 0]) == expected, (
             f"{photometric} asked for {color}, wrote {tuple(written[0, 0])}, "
             f"expected {expected}"
         )
+        assert out.PhotometricInterpretation == "RGB", "labelled as written"
 
     def test_undecodable_pixel_data_skips_the_step_rather_than_failing(self):
         """``YBR_FULL_422`` is chroma-subsampled, so full-size data is invalid.

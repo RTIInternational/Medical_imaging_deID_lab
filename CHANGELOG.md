@@ -395,6 +395,21 @@ released yet.
 
 ### Fixed
 
+- **Redacted colour ultrasound was written as a file nothing could read.**
+  pydicom decodes `YBR_FULL_422` and `YBR_FULL` pixels (JPEG or not) to RGB,
+  but every place a redacted or decompressed image was written back kept the
+  YBR label. For `YBR_FULL_422` the RGB data is a third more than the header
+  allows, so pydicom refused the output — in a normal redaction run, every
+  redacted ultrasound cine; with `--compression rle`, every ultrasound file,
+  redacted or not. For
+  `YBR_FULL` the file opened with every colour shifted. White boxes were
+  also painted salmon, because the fill colour was worked out for YBR and
+  drawn on RGB pixels; RGB stored plane by plane was written back
+  scrambled. The header now describes the pixels written
+  (`PhotometricInterpretation` RGB, `PlanarConfiguration` 0, as pydicom's
+  own `decompress()` sets them), the fill is resolved for RGB, and a file
+  whose pixels are not touched keeps its JPEG data and label. The redaction
+  boxes were always over the text, so no PHI was left visible.
 - **`--match-patient-tags` missed a name OCR read as more than one word.**
   Each part of `PatientName` and the `PatientID` was compared with the whole
   text of an OCR box, and the more of the name a box held, the lower it
