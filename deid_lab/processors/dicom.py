@@ -233,9 +233,9 @@ class DICOMProcessor:
                 ``{keyword: {original: masked}}``, as ``BatchPipeline`` hands
                 over so the files are read once. Wins over ``uid_lookup``.
 
-                ⚠️ ``compression`` re-encodes through pydicom's
-                ``compress()``, which assigns a fresh ``SOPInstanceUID``, so a
-                masked ``SOPInstanceUID`` does not survive a compressed run.
+                ``compression`` re-encodes through pydicom's ``compress()``,
+                which assigns a fresh ``SOPInstanceUID``; a ``SOPInstanceUID``
+                this lookup masked or generated is kept through it instead.
             header_gliner: Scan the free text left in the header with GLiNER,
                 after the recipe, and replace each entity with ``[label]``
                 (``header_mode=redact``) or record it only
@@ -495,9 +495,34 @@ class DICOMProcessor:
         """See :func:`deid_lab.processors.compression.prepare_for_compression`."""
         compression.prepare_for_compression(dcm, self.compression)
 
-    def _apply_compression(self, dcm: Dataset):
-        """See :func:`deid_lab.processors.compression.apply_compression`."""
-        compression.apply_compression(dcm, self.compression)
+    def _apply_compression(self, dcm: Dataset,
+                           audit: Optional[FileAuditLog] = None):
+        """See :func:`deid_lab.processors.compression.apply_compression`.
+
+        With *audit*, a ``SOPInstanceUID`` that :meth:`_apply_uid_lookup`
+        masked or generated in this file is kept through compression rather
+        than replaced by ``compress()``'s fresh one.
+        """
+        compression.apply_compression(
+            dcm, self.compression,
+            keep_instance_uid=self._instance_uid_came_from_lookup(dcm, audit))
+
+    @staticmethod
+    def _instance_uid_came_from_lookup(
+            dcm: Dataset, audit: Optional[FileAuditLog]) -> bool:
+        """Did the UID lookup write this file's ``SOPInstanceUID``, and is
+        there still one to keep?
+
+        A recipe ``BLANK`` runs after the lookup and wins; a blanked
+        ``SOPInstanceUID`` is then left to ``compress()`` to fill, exactly as
+        before UID lookup existed -- keeping it empty would leave a file that
+        cannot be written as Part 10.
+        """
+        if audit is None or not (
+                "SOPInstanceUID" in audit.uids_masked
+                or "SOPInstanceUID" in audit.uids_generated):
+            return False
+        return bool(str(dcm.get("SOPInstanceUID", "") or "").strip())
 
     def _load_lookup_table(self, lookup_table_path: str):
         """Load lookup table from a CSV or TSV file.
@@ -640,7 +665,7 @@ class DICOMProcessor:
 
             # Apply compression if requested
             if self.compression != "none":
-                self._apply_compression(dcm)
+                self._apply_compression(dcm, audit)
 
             # Save de-identified DICOM.  Creating the directory here, as
             # process_bytes already did, means a caller need not pre-create
@@ -747,7 +772,7 @@ class DICOMProcessor:
                 self._decompress_if_needed(dcm, pixel_already_raw=pixel_already_raw)
 
             if self.compression != "none":
-                self._apply_compression(dcm)
+                self._apply_compression(dcm, audit)
 
             # Serialise processed DICOM to bytes
             buf = io.BytesIO()

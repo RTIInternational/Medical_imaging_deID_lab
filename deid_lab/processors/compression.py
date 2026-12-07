@@ -192,11 +192,20 @@ def prepare_for_compression(dcm: Dataset, compression: str) -> None:
         logger.warning(f"Failed to prepare image for compression: {e}. Proceeding with original format.")
 
 
-def apply_compression(dcm: Dataset, compression: str) -> None:
+def apply_compression(dcm: Dataset, compression: str, *,
+                      keep_instance_uid: bool = False) -> None:
     """Apply compression to the DICOM file using pydicom.
+
+    pydicom's ``compress()`` gives the dataset a fresh ``SOPInstanceUID`` (and
+    ``MediaStorageSOPInstanceUID``) by default, once encoding has succeeded.
 
     Args:
         dcm: pydicom Dataset to compress
+        compression: one of :data:`VALID_COMPRESSION_METHODS`
+        keep_instance_uid: keep the dataset's ``SOPInstanceUID`` instead.
+            The DICOM processor passes ``True`` only when that UID was just
+            masked or generated from a UID lookup table, so the masked value
+            survives compression. Every other run keeps pydicom's default.
     """
     from pydicom.uid import (
         JPEG2000Lossless,
@@ -233,7 +242,8 @@ def apply_compression(dcm: Dataset, compression: str) -> None:
         # Use pydicom's compress() function which handles encoding and
         # encapsulation.  Serialised: see _ENCODE_LOCK.
         with _ENCODE_LOCK:
-            compress(dcm, target_uid)
+            compress(dcm, target_uid,
+                     generate_instance_uid=not keep_instance_uid)
         logger.debug(f"Transfer syntax set to {target_uid.name}")
 
     except Exception as e:

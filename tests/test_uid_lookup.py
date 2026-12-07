@@ -353,6 +353,84 @@ class TestAnUnmatchedSopInstanceUidGetsANewUid:
         assert audit.uids_generated == {}
 
 
+# ─────────────────────────────────────────────────────────── compression ──
+class TestCompressionKeepsTheSopInstanceUidTheLookupWrote:
+    """pydicom's ``compress()`` gives every file a fresh SOPInstanceUID by
+    default. Before 2026-12-07 that silently replaced a masked one while the
+    audit still said ``masked``. Now a SOPInstanceUID the lookup wrote is
+    kept; every other compressed file still gets a fresh UID."""
+
+    @staticmethod
+    def _sop_table(tmp_path, rows=((SOP, MASKED_SOP),)):
+        return {"SOPInstanceUID": table(tmp_path, "i.csv", list(rows))}
+
+    @pytest.mark.parametrize("entry", ["bytes", "file"])
+    def test_a_masked_uid_survives_compression(self, tmp_path, entry):
+        processor = build_processor(enable_ocr=False, compression="rle",
+                                    uid_lookup=self._sop_table(tmp_path))
+        ds = uid_dataset()
+        if entry == "bytes":
+            audit, data = processor.process_bytes(dataset_bytes(ds), "x.dcm")
+        else:
+            source = tmp_path / "in.dcm"
+            ds.save_as(str(source), enforce_file_format=True)
+            audit = processor.process_file(str(source), str(tmp_path / "o.dcm"))
+            data = (tmp_path / "o.dcm").read_bytes()
+        assert audit.success, audit.errors
+        out = pydicom.dcmread(io.BytesIO(data))            # no force: Part 10
+        assert out.file_meta.TransferSyntaxUID == pydicom.uid.RLELossless
+        assert out.SOPInstanceUID == MASKED_SOP
+        assert out.file_meta.MediaStorageSOPInstanceUID == MASKED_SOP
+        assert audit.uids_masked == {"SOPInstanceUID": 1}
+
+    def test_a_generated_uid_survives_compression(self, tmp_path, monkeypatch):
+        """The lookup's own generated UID, not a second one from compress()."""
+        monkeypatch.setattr("deid_lab.processors.dicom.generate_uid",
+                            lambda: "2.25.777")
+        processor = build_processor(
+            enable_ocr=False, compression="rle",
+            uid_lookup=self._sop_table(tmp_path, [("9.9.9", "2.25.9")]))
+        audit, out = run_bytes(processor, uid_dataset())
+        assert out.file_meta.TransferSyntaxUID == pydicom.uid.RLELossless
+        assert out.SOPInstanceUID == "2.25.777"
+        assert out.file_meta.MediaStorageSOPInstanceUID == "2.25.777"
+        assert audit.uids_generated == {"SOPInstanceUID": 1}
+
+    def test_a_masked_uid_makes_compressed_output_reproducible(self, tmp_path):
+        payload = dataset_bytes(uid_dataset())
+        outputs = [build_processor(enable_ocr=False, compression="rle",
+                                   uid_lookup=self._sop_table(tmp_path))
+                   .process_bytes(payload, "x.dcm")[1] for _ in range(2)]
+        assert outputs[0] == outputs[1]
+
+    def test_a_table_for_another_tag_leaves_compress_its_fresh_uid(self, tmp_path):
+        processor = build_processor(enable_ocr=False, compression="rle", uid_lookup={
+            "StudyInstanceUID": table(tmp_path, "s.csv", [(STUDY, MASKED_STUDY)])})
+        _audit, out = run_bytes(processor, uid_dataset())
+        assert out.StudyInstanceUID == MASKED_STUDY
+        assert out.SOPInstanceUID not in (SOP, MASKED_SOP, "")
+        assert out.file_meta.MediaStorageSOPInstanceUID == out.SOPInstanceUID
+
+    def test_review_writes_no_uid_so_compress_still_replaces_it(self, tmp_path):
+        processor = build_processor(enable_ocr=False, compression="rle",
+                                    header_mode=HeaderMode.REVIEW,
+                                    uid_lookup=self._sop_table(tmp_path))
+        audit, out = run_bytes(processor, uid_dataset())
+        assert audit.uid_lookup_review == {"SOPInstanceUID": "mask"}
+        assert out.SOPInstanceUID not in (SOP, MASKED_SOP, "")
+
+    def test_a_recipe_blank_after_masking_is_filled_by_compress(self, tmp_path):
+        """The recipe wins over the lookup; an empty SOPInstanceUID is then
+        left to compress() to fill, as before, rather than kept empty."""
+        processor = build_processor(recipe_with(blank=["SOPInstanceUID"]),
+                                    enable_ocr=False, compression="rle",
+                                    uid_lookup=self._sop_table(tmp_path))
+        audit, out = run_bytes(processor, uid_dataset())
+        assert audit.uids_masked == {"SOPInstanceUID": 1}
+        assert out.SOPInstanceUID not in (SOP, MASKED_SOP, "")
+        assert out.file_meta.MediaStorageSOPInstanceUID == out.SOPInstanceUID
+
+
 # ───────────────────────────────────────────────────────────────── order ──
 class TestItRunsBeforeTheRecipe:
     def test_a_recipe_blank_of_the_same_tag_still_wins(self, tmp_path):

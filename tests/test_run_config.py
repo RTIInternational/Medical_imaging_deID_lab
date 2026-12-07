@@ -602,6 +602,20 @@ class TestTheFifteenChecks:
         found = only(report, "compression-is-not-reproducible")
         assert len(found) == 1 and found[0].level == INFO
         assert "decoded pixels" in found[0].message
+        assert "for every file." in found[0].message
+
+    def test_a_sop_instance_uid_table_narrows_the_note(self, recipe, tmp_path):
+        """A masked SOPInstanceUID is kept through compression, so only the
+        files with no row (a generated UID) differ between runs."""
+        uids = tmp_path / "i.csv"
+        uids.write_text("original,masked\n1.2.3,2.25.1\n", encoding="utf-8")
+        for key in ("SOPInstanceUID", "00080018"):
+            report = config(recipe, compression="rle",
+                            uid_lookup={key: str(uids)}).validate()
+            (found,) = only(report, "compression-is-not-reproducible")
+            assert found.level == INFO
+            assert "has a row keeps the masked UID" in found.message
+            assert "for every file." not in found.message
 
     # ── row 16: not from the plan's table ─────────────────────────────────
     def test_in_place_blinding_without_identity_rows_is_a_warning(

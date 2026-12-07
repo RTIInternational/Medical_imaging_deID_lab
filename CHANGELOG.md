@@ -345,7 +345,10 @@ released yet.
   per file, so the same unmatched original does not map to the same new UID
   across files. `SOPInstanceUID` takes `MediaStorageSOPInstanceUID` with it,
   masked or generated, and every file is saved the normal way; a file with
-  no top-level `SOPInstanceUID` keeps its `MediaStorageSOPInstanceUID` as is. Top-level
+  no top-level `SOPInstanceUID` keeps its `MediaStorageSOPInstanceUID` as is.
+  `--compression` keeps a `SOPInstanceUID` masked or generated from its
+  table; pydicom's `compress()` would otherwise replace it with a fresh one,
+  as it still does for every other compressed file. Top-level
   elements only. Runs before the recipe, so a recipe `BLANK` still wins;
   `--header-mode review` records `mask`/`generate`/`blank`/`absent` per tag
   in `uid_lookup_review` and changes nothing. The UID-lookup preflight

@@ -1069,14 +1069,28 @@ def _compression_breaks_reproducibility_note(cfg: RunConfig):
     So the same input compressed twice gives different bytes and a different
     ``audit.output_hash``. Only matters to a verify-by-rerun workflow, hence
     a note.
+
+    Not for a ``SOPInstanceUID`` masked from its ``uid_lookup`` table: the
+    processor keeps that through compression, so those files compress the
+    same way every time. One with no row gets a generated UID, which does
+    differ per run.
     """
     if cfg.compression and cfg.compression != "none":
+        if "SOPInstanceUID" in cfg.uid_lookup:
+            detail = (
+                "for every file whose SOPInstanceUID has no row in its "
+                "uid_lookup table (it gets a generated UID). A file whose "
+                "SOPInstanceUID has a row keeps the masked UID through "
+                "compression and is reproducible.")
+        else:
+            detail = "for every file."
         return [Finding(
             "compression-is-not-reproducible", INFO,
             f"compression={cfg.compression!r} assigns a fresh "
             f"SOPInstanceUID per call, so output bytes and audit.output_hash "
-            f"differ between runs of the same input. Compare decoded pixels, "
-            f"not hashes. Uncompressed output is reproducible.",
+            f"differ between runs of the same input -- {detail} Compare "
+            f"decoded pixels, not hashes. Uncompressed output is "
+            f"reproducible.",
         )]
     return []
 
