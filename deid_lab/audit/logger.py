@@ -206,6 +206,102 @@ def audit_files(audit_dir) -> List[Path]:
     return sorted(found, key=lambda p: (run_id_of(p) is not None, p.name))
 
 
+def empty_header_gliner_totals() -> dict:
+    """The ``header_gliner`` entry of a summary with no file scanned."""
+    return {
+        "files_scanned": 0,
+        # By the scan's mode: "redact" rewrites, "review" only records.
+        "files_by_mode": {},
+        "files_with_findings": 0,
+        "values_scanned": 0,
+        "values_with_findings": 0,
+        "values_rewritten": 0,
+        "findings_by_label": {},
+        # By tag keyword, or "(gggg,eeee)" for a tag with none.
+        "findings_by_tag": {},
+        "values_truncated": 0,
+        "values_skipped": {},
+    }
+
+
+def _count(counts: dict, key, n) -> None:
+    counts[key] = counts.get(key, 0) + n
+
+
+def add_header_gliner(totals: dict, record) -> None:
+    """Add one file's ``header_gliner`` audit record to *totals*.
+
+    An empty or missing record -- the scan off, or an audit written before it
+    existed -- counts as not scanned. Tags, labels and counts only: the
+    record holds no header text, and nothing here reads any.
+    """
+    if not isinstance(record, dict) or not record:
+        return
+    totals["files_scanned"] += 1
+    _count(totals["files_by_mode"], record.get("mode") or "unknown", 1)
+    if record.get("values_with_findings"):
+        totals["files_with_findings"] += 1
+    for key in ("values_scanned", "values_with_findings", "values_rewritten"):
+        totals[key] += int(record.get(key) or 0)
+    for finding in record.get("findings") or ():
+        n = int(finding.get("count") or 0)
+        _count(totals["findings_by_label"], finding.get("label") or "?", n)
+        _count(totals["findings_by_tag"],
+               finding.get("keyword") or finding.get("tag") or "?", n)
+    for cut in record.get("truncated") or ():
+        totals["values_truncated"] += int(cut.get("count") or 0)
+    for reason, n in (record.get("skipped") or {}).items():
+        _count(totals["values_skipped"], reason, int(n or 0))
+
+
+def _by_count(counts: dict) -> str:
+    """``"name 2, date 1"``: largest first, then by name."""
+    return ", ".join(f"{key} {n:,}" for key, n in
+                     sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def summary_detail_lines(summary: dict) -> List[str]:
+    """The UID-lookup and header-scan totals of *summary*, as printable lines.
+
+    What ``deid-lab report`` and the notebook's report cell print below the
+    file counts. Each block appears only when its feature did something: UID
+    totals when any UID was masked, blanked or generated; the header scan
+    when any file was scanned. Tag keywords, labels and counts -- never a UID
+    or a header value.
+    """
+    lines: List[str] = []
+    uid_tags = sorted(set(summary.get("uids_masked") or {})
+                      | set(summary.get("uids_blanked") or {})
+                      | set(summary.get("uids_generated") or {}))
+    if uid_tags:
+        lines.append("UID lookup (values per tag)")
+        width = max(len(tag) for tag in uid_tags)
+        for tag in uid_tags:
+            lines.append(
+                f"  {tag:<{width}}  "
+                f"masked {(summary.get('uids_masked') or {}).get(tag, 0):,}  "
+                f"blanked {(summary.get('uids_blanked') or {}).get(tag, 0):,}  "
+                f"generated {(summary.get('uids_generated') or {}).get(tag, 0):,}")
+
+    scan = summary.get("header_gliner") or {}
+    if scan.get("files_scanned"):
+        modes = ", ".join(f"{mode} {n:,}" for mode, n in
+                          sorted(scan.get("files_by_mode", {}).items()))
+        lines.append("Header scan (GLiNER)")
+        lines.append(f"  files scanned        {scan['files_scanned']:,} ({modes})")
+        lines.append(f"  files with findings  {scan.get('files_with_findings', 0):,}")
+        lines.append(f"  values               {scan.get('values_scanned', 0):,} scanned, "
+                     f"{scan.get('values_with_findings', 0):,} with findings, "
+                     f"{scan.get('values_rewritten', 0):,} rewritten")
+        if scan.get("findings_by_label"):
+            lines.append(f"  findings by label    {_by_count(scan['findings_by_label'])}")
+            lines.append(f"  findings by tag      {_by_count(scan['findings_by_tag'])}")
+        lines.append(f"  values truncated     {scan.get('values_truncated', 0):,}")
+        if scan.get("values_skipped"):
+            lines.append(f"  values skipped       {_by_count(scan['values_skipped'])}")
+    return lines
+
+
 class ReportGenerator:
     """Generate audit reports from logs.
 
@@ -331,6 +427,9 @@ class ReportGenerator:
             "uids_masked": {},
             "uids_blanked": {},
             "uids_generated": {},
+            # What the GLiNER header scan did, over every file it ran on:
+            # tags, labels and counts. See empty_header_gliner_totals.
+            "header_gliner": empty_header_gliner_totals(),
             "file_types": {},
         }
 
@@ -376,6 +475,9 @@ class ReportGenerator:
                 for key in ("uids_masked", "uids_blanked", "uids_generated"):
                     for tag, count in (data.get(key) or {}).items():
                         summary[key][tag] = summary[key].get(tag, 0) + count
+
+                add_header_gliner(summary["header_gliner"],
+                                  data.get("header_gliner"))
 
                 file_type = data.get("file_type", "unknown")
                 summary["file_types"][file_type] = (

@@ -398,6 +398,16 @@ released yet.
   Preflight also refuses a bad skip list (check 28) and warns when the
   settings would do nothing (check 29). The configuration notebook sets all
   three and shows the findings.
+- **`deid-lab report` prints the header-scan and UID totals.** The summary
+  (`ReportGenerator.generate_summary()`) gains `header_gliner`: files
+  scanned, by mode; files with findings; values scanned, with findings and
+  rewritten; findings by label and by tag; values truncated and skipped —
+  over every run in the directory. An audit with the scan off, or written
+  before it existed, counts as not scanned. The command printed only the
+  file counts; it now also prints the UID values masked, blanked and
+  generated per tag, which the summary already held, and the header-scan
+  totals, each block only when that feature did something. The configuration
+  notebook's report cell prints the same. Tags, labels and counts only.
 
 ### Fixed
 

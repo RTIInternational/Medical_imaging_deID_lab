@@ -29,7 +29,7 @@ from deid_lab.observer import TqdmObserver
 from deid_lab.pdf.config import PdfReviewConfig
 from deid_lab.pdf.progress import TqdmPdfObserver
 from deid_lab.runner import DeidRunner, RunConfig
-from deid_lab.audit.logger import ReportGenerator
+from deid_lab.audit.logger import ReportGenerator, summary_detail_lines
 from deid_lab.utils.run_stamp import new_run_id
 from deid_lab.types import FillColor, HeaderMode, PixelMode, PixelScope
 from deid_lab.uid_lookup import normalise_uid_tag
@@ -759,7 +759,7 @@ def run(mark_pii, output, **kwargs):
 
 
 # ────────────────────────────────────────────────────────────
-# report (unchanged)
+# report
 # ────────────────────────────────────────────────────────────
 @cli.command()
 @click.option("--audit-dir", required=True,
@@ -781,6 +781,8 @@ def report(audit_dir, output):
         click.echo(f"Total files: {summary['total_files']}")
         click.echo(f"Successful: {summary['successful_files']}")
         click.echo(f"Failed: {summary['failed_files']}")
+        for line in summary_detail_lines(summary):
+            click.echo(line)
         click.echo(f"Report saved to: {output}")
 
     except Exception as e:

@@ -323,6 +323,25 @@ deid-lab report \
 | `--audit-dir DIR` | Path | **Yes** | Directory containing `audit.jsonl` log files. |
 | `--output FILE` | Path | **Yes** | Output CSV report path. |
 
+Besides the CSV it prints a summary over every run in the directory: files
+processed, succeeded and failed; then, when `--uid-lookup` changed any UID,
+the values masked, blanked and generated per tag; then, when `--header-gliner`
+ran on any file, the header scan's totals:
+
+```text
+Header scan (GLiNER)
+  files scanned        51 (redact 51)
+  files with findings  3
+  values               80 scanned, 3 with findings, 3 rewritten
+  findings by label    name 3
+  findings by tag      StudyDescription 3
+  values truncated     0
+```
+
+Tag keywords, labels and counts only, never a UID or a header value. The
+same totals are in `ReportGenerator.generate_summary()` under
+`uids_masked` / `uids_blanked` / `uids_generated` and `header_gliner`.
+
 ---
 
 ### Usage Examples
@@ -585,7 +604,7 @@ were given a newly generated UID instead — counts only, never a UID.
 derived from `DEID_UID_SECRET`, and so repeat in every run; never the key.
 `uid_lookup_review` is filled under `--header-mode review` instead: `mask`,
 `generate`, `blank` or `absent` per tag, with nothing changed. `deid-lab
-report`'s summary totals the three counts per tag.
+report`'s summary totals the three counts per tag, and prints them.
 
 `header_gliner` is filled when `--header-gliner` ran (empty otherwise):
 
@@ -603,7 +622,10 @@ report`'s summary totals the three counts per tag.
 It holds tags, labels and counts, **never** a header value or the text that was
 masked. `truncated` lists values cut to their VR's length after masking;
 `skipped` counts UN values not read (`un_too_large`, `un_not_text`) and listed
-tags whose VR in the file is not free text (`not_free_text_vr`).
+tags whose VR in the file is not free text (`not_free_text_vr`). `deid-lab
+report` totals these over every file scanned: files by mode, files with
+findings, values scanned / with findings / rewritten, findings by label and by
+tag, values truncated and skipped.
 
 ### Detected Text / PII Columns
 
