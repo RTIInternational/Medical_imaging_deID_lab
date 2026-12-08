@@ -842,7 +842,8 @@ class TestTheNotebook:
 class TestTheDocs:
     def test_the_changelog_counts_the_checks(self):
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        assert "twenty-nine checks" in text and "--header-gliner" in text
+        # Thirty since preflight row 30 (DEID_UID_SECRET, 2026-12-07).
+        assert "thirty checks" in text and "--header-gliner" in text
 
     def test_the_readme_rows(self):
         text = (ROOT / "README.md").read_text(encoding="utf-8")
