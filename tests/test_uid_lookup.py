@@ -32,7 +32,7 @@ from pydicom.dataset import Dataset
 from conftest import build_processor, dataset_bytes, make_dataset, recipe_with
 from deid_lab import cli
 from deid_lab.audit.logger import AuditLogger, ReportGenerator
-from deid_lab.findings import ERROR
+from deid_lab.findings import ERROR, INFO, WARN
 from deid_lab.observer import NullObserver
 from deid_lab.pipeline.batch import BatchPipeline
 from deid_lab.processors.dicom import DICOMProcessor
@@ -40,8 +40,10 @@ from deid_lab.runner import RunConfig
 from deid_lab.runner.config import PIPELINE_FIELDS
 from deid_lab.runner.runner import DeidRunner
 from deid_lab.types import FileAuditLog, HeaderMode, Recipe
-from deid_lab.uid_lookup import (NO_UID_LOOKUP, is_valid_uid, load_uid_tables,
-                                 normalise_uid_tag)
+from deid_lab.uid_lookup import (NO_UID_LOOKUP, UID_SECRET_ENV,
+                                 UID_SECRET_MIN_LENGTH, generated_uid,
+                                 is_valid_uid, load_uid_tables,
+                                 normalise_uid_tag, read_uid_secret)
 
 STUDY = "1.2.826.0.1.3680043.2.1125.1.11111111111111111111111111"
 SERIES = "1.2.826.0.1.3680043.2.1125.1.22222222222222222222222222"
@@ -385,8 +387,8 @@ class TestCompressionKeepsTheSopInstanceUidTheLookupWrote:
 
     def test_a_generated_uid_survives_compression(self, tmp_path, monkeypatch):
         """The lookup's own generated UID, not a second one from compress()."""
-        monkeypatch.setattr("deid_lab.processors.dicom.generate_uid",
-                            lambda: "2.25.777")
+        monkeypatch.setattr("deid_lab.uid_lookup.generate_uid",
+                            lambda *a, **kw: "2.25.777")
         processor = build_processor(
             enable_ocr=False, compression="rle",
             uid_lookup=self._sop_table(tmp_path, [("9.9.9", "2.25.9")]))
@@ -429,6 +431,145 @@ class TestCompressionKeepsTheSopInstanceUidTheLookupWrote:
         assert audit.uids_masked == {"SOPInstanceUID": 1}
         assert out.SOPInstanceUID not in (SOP, MASKED_SOP, "")
         assert out.file_meta.MediaStorageSOPInstanceUID == out.SOPInstanceUID
+
+
+# ────────────────────────────────────────────────────── DEID_UID_SECRET ──
+SECRET = "k" * 40              # a test key, long enough to raise no warning
+OTHER_SECRET = "q" * 40
+UNMATCHED = "1.2.826.0.1.3680043.2.1125.1.44444444444444444444444444"
+
+
+class TestASecretMakesTheGeneratedUidRepeatable:
+    """Operator, 2026-12-07: with ``DEID_UID_SECRET`` set, an unmatched
+    SOPInstanceUID gets a UID derived from the original and the key, so the
+    same original gets the same new UID in every file and every run. Unset,
+    it stays random. The key reaches no config, audit or log."""
+
+    NO_ROW = [("9.9.9", "2.25.9")]
+
+    def _processor(self, tmp_path, **kw):
+        path = table(tmp_path, "i.csv", self.NO_ROW)
+        return build_processor(enable_ocr=False,
+                               uid_lookup={"SOPInstanceUID": path}, **kw)
+
+    # -- the derivation -------------------------------------------------------
+    def test_the_same_original_and_key_give_the_same_valid_uid(self):
+        first = generated_uid(SOP, SECRET.encode())
+        assert first == generated_uid(SOP, SECRET.encode())
+        assert is_valid_uid(first) and first != SOP
+        assert first.startswith(pydicom.uid.PYDICOM_ROOT_UID)
+
+    def test_another_key_or_original_gives_another_uid(self):
+        base = generated_uid(SOP, SECRET.encode())
+        assert generated_uid(SOP, OTHER_SECRET.encode()) != base
+        assert generated_uid(UNMATCHED, SECRET.encode()) != base
+
+    def test_it_is_keyed_not_a_plain_hash_of_the_original(self):
+        """Without the key, a guessed original cannot be checked against the
+        new UID: a key-less derivation would give the same UID as this."""
+        assert generated_uid(SOP, SECRET.encode()) != \
+            pydicom.uid.generate_uid(entropy_srcs=[SOP])
+
+    def test_no_key_is_random(self):
+        assert generated_uid(SOP, None) != generated_uid(SOP, None)
+
+    @pytest.mark.parametrize("value,expected", [
+        (None, None), ("", None), (SECRET, SECRET.encode())])
+    def test_the_variable_is_read(self, monkeypatch, value, expected):
+        if value is not None:
+            monkeypatch.setenv(UID_SECRET_ENV, value)
+        assert read_uid_secret() == expected
+
+    # -- the processor --------------------------------------------------------
+    def test_the_same_uid_across_files_and_processors(self, tmp_path,
+                                                      monkeypatch):
+        monkeypatch.setenv(UID_SECRET_ENV, SECRET)
+        uids = set()
+        for _run in range(2):
+            processor = self._processor(tmp_path)
+            for _file in range(2):
+                audit, out = run_bytes(processor, uid_dataset())
+                assert out.file_meta.MediaStorageSOPInstanceUID == \
+                    out.SOPInstanceUID
+                uids.add(out.SOPInstanceUID)
+        assert uids == {generated_uid(SOP, SECRET.encode())}
+        assert audit.uids_generated == {"SOPInstanceUID": 1}
+        assert audit.uids_generated_from_secret is True
+        row = AuditLogger._audit_to_dict(audit)
+        assert row["uids_generated_from_secret"] is True
+
+    def test_another_key_gives_another_uid(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(UID_SECRET_ENV, SECRET)
+        _a, first = run_bytes(self._processor(tmp_path), uid_dataset())
+        monkeypatch.setenv(UID_SECRET_ENV, OTHER_SECRET)
+        _b, second = run_bytes(self._processor(tmp_path), uid_dataset())
+        assert first.SOPInstanceUID != second.SOPInstanceUID
+
+    def test_unset_stays_random_and_the_audit_says_so(self, tmp_path):
+        processor = self._processor(tmp_path)
+        audit, first = run_bytes(processor, uid_dataset())
+        _b, second = run_bytes(processor, uid_dataset())
+        assert first.SOPInstanceUID != second.SOPInstanceUID
+        assert audit.uids_generated == {"SOPInstanceUID": 1}
+        assert audit.uids_generated_from_secret is False
+
+    def test_the_key_is_read_once_when_the_processor_is_built(
+            self, tmp_path, monkeypatch):
+        """One run, one key: changing the variable mid-run changes nothing."""
+        monkeypatch.setenv(UID_SECRET_ENV, SECRET)
+        processor = self._processor(tmp_path)
+        monkeypatch.setenv(UID_SECRET_ENV, OTHER_SECRET)
+        _a, out = run_bytes(processor, uid_dataset())
+        assert out.SOPInstanceUID == generated_uid(SOP, SECRET.encode())
+
+    def test_a_matched_uid_is_masked_as_before(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(UID_SECRET_ENV, SECRET)
+        processor = build_processor(enable_ocr=False, uid_lookup={
+            "SOPInstanceUID": table(tmp_path, "i.csv", [(SOP, MASKED_SOP)])})
+        audit, out = run_bytes(processor, uid_dataset())
+        assert out.SOPInstanceUID == MASKED_SOP
+        assert audit.uids_generated == {}
+        assert audit.uids_generated_from_secret is False
+
+    def test_review_writes_nothing(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(UID_SECRET_ENV, SECRET)
+        processor = self._processor(tmp_path, header_mode=HeaderMode.REVIEW)
+        audit, out = run_bytes(processor, uid_dataset())
+        assert out.SOPInstanceUID == SOP
+        assert audit.uid_lookup_review == {"SOPInstanceUID": "generate"}
+        assert audit.uids_generated_from_secret is False
+
+    def test_compressed_output_is_reproducible(self, tmp_path, monkeypatch):
+        """With the 37a1e9b fix, the generated UID is kept through
+        compress(), so two runs write the same bytes."""
+        monkeypatch.setenv(UID_SECRET_ENV, SECRET)
+        payload = dataset_bytes(uid_dataset())
+        outputs = [self._processor(tmp_path, compression="rle")
+                   .process_bytes(payload, "x.dcm")[1] for _ in range(2)]
+        assert outputs[0] == outputs[1]
+        out = pydicom.dcmread(io.BytesIO(outputs[0]))
+        assert out.file_meta.TransferSyntaxUID == pydicom.uid.RLELossless
+        assert out.SOPInstanceUID == generated_uid(SOP, SECRET.encode())
+
+    def test_the_key_reaches_no_audit_log_or_preflight(self, tmp_path,
+                                                       monkeypatch, caplog):
+        monkeypatch.setenv(UID_SECRET_ENV, SECRET)
+        with caplog.at_level("DEBUG"):
+            processor = self._processor(tmp_path, compression="rle")
+            audit, _out = run_bytes(processor, uid_dataset())
+            AuditLogger(str(tmp_path / "audit")).log_file(audit)
+            report = RunConfig(
+                recipe_path=str(tmp_path / "r.dicom"), input_path="in",
+                compression="rle",
+                uid_lookup={"SOPInstanceUID": table(tmp_path, "j.csv",
+                                                    self.NO_ROW)},
+            ).validate(check_recipe_conformance=False)
+        written = "".join(p.read_text(encoding="utf-8")
+                          for p in (tmp_path / "audit").rglob("*") if p.is_file())
+        assert written and SECRET not in written
+        assert SECRET not in caplog.text
+        assert all(SECRET not in f.message and SECRET not in (f.remedy or "")
+                   for f in report.findings)
 
 
 # ───────────────────────────────────────────────────────────────── order ──
@@ -629,7 +770,9 @@ def _findings(tmp_path, uid_lookup, **kw):
 
 
 class TestPreflight:
-    def test_usable_tables_are_clean(self, tmp_path):
+    def test_usable_tables_are_clean(self, tmp_path, monkeypatch):
+        # With a key: unset, the SOPInstanceUID table adds row 30's note.
+        monkeypatch.setenv(UID_SECRET_ENV, SECRET)
         assert _findings(tmp_path, {
             "StudyInstanceUID": table(tmp_path, "s.csv", [(STUDY, MASKED_STUDY)]),
             "(0008,0018)": table(tmp_path, "i.tsv", [(SOP, MASKED_SOP)],
@@ -705,6 +848,44 @@ class TestPreflight:
     def test_an_agreeing_duplicate_is_fine(self, tmp_path):
         assert _findings(tmp_path, {"StudyInstanceUID": table(
             tmp_path, "t.csv", [(STUDY, "2.25.1"), (STUDY, "2.25.1")])}) == {}
+
+
+class TestPreflightOnTheUidSecret:
+    """Row 30: only a SOPInstanceUID table under header_mode=redact
+    generates a UID, so only then does the key matter."""
+
+    @staticmethod
+    def _sop(tmp_path):
+        return {"SOPInstanceUID": table(tmp_path, "i.csv", [(SOP, MASKED_SOP)])}
+
+    def test_unset_is_a_note(self, tmp_path):
+        found = _findings(tmp_path, self._sop(tmp_path))
+        assert set(found) == {"generated-uids-are-random"}
+        assert found["generated-uids-are-random"].level == INFO
+        assert UID_SECRET_ENV in found["generated-uids-are-random"].remedy
+
+    def test_a_short_key_is_a_warning(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(UID_SECRET_ENV, "x" * (UID_SECRET_MIN_LENGTH - 1))
+        found = _findings(tmp_path, self._sop(tmp_path))
+        assert set(found) == {"uid-secret-is-short"}
+        assert found["uid-secret-is-short"].level == WARN
+
+    def test_a_long_key_is_clean(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(UID_SECRET_ENV, "x" * UID_SECRET_MIN_LENGTH)
+        assert _findings(tmp_path, self._sop(tmp_path)) == {}
+
+    def test_hex_spelling_counts(self, tmp_path):
+        found = _findings(tmp_path, {"00080018": table(
+            tmp_path, "i.csv", [(SOP, MASKED_SOP)])})
+        assert set(found) == {"generated-uids-are-random"}
+
+    def test_not_without_a_sop_instance_uid_table(self, tmp_path):
+        assert _findings(tmp_path, {"StudyInstanceUID": table(
+            tmp_path, "s.csv", [(STUDY, MASKED_STUDY)])}) == {}
+
+    @pytest.mark.parametrize("mode", ["review", "off"])
+    def test_not_when_nothing_is_generated(self, tmp_path, mode):
+        assert _findings(tmp_path, self._sop(tmp_path), header_mode=mode) == {}
 
 
 class TestNormalisation:

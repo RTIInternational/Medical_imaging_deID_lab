@@ -294,7 +294,7 @@ point.
 | `--replace-path-ids` / `--no-replace-path-ids` | Flag | `--no-replace-path-ids` | Rewrite the patient ID in **output paths** from the lookup table. Independent of the header: replacing one is not replacing the other. |
 | `--fuzzy-lookup` / `--no-fuzzy-lookup` | Flag | `--no-fuzzy-lookup` | Partial/substring matching for lookup-table `PatientID` replacement. |
 | `--skip-unmatched` / `--no-skip-unmatched` | Flag | `--no-skip-unmatched` | Skip files whose `PatientID` is not in the lookup table. ⚠️ With no lookup table supplied this skips **every file**. |
-| `--uid-lookup TAG=FILE` | Repeatable | — (no UIDs masked) | Mask one UID tag from its own lookup table, one table per tag: `--uid-lookup StudyInstanceUID=study_uids.csv --uid-lookup SeriesInstanceUID=series_uids.tsv`. TAG is a keyword or hex (`0020000D`, `(0020,000D)`). The table is CSV or TSV with a header row, then two columns — original UID, masked UID — read like `--lookup-table`. Only tags given a table are touched. A UID with **no row is blanked**, counted in the audit (`uids_blanked`), and the rest of the file processed as normal; it is never skipped for this. The exception is `SOPInstanceUID`: with no row it gets a **newly generated UID** (counted in `uids_generated`), different for every file. `SOPInstanceUID` takes the file meta's `MediaStorageSOPInstanceUID` with it; a file with no top-level `SOPInstanceUID` keeps its `MediaStorageSOPInstanceUID` as it is. **Top-level elements only** — a UID inside a sequence is not masked. Runs before the recipe, so a recipe `BLANK` of the same tag still wins; `--header-mode review` records what it would do and changes nothing. Preflight refuses a tag that is not a UID attribute, a type UID such as `SOPClassUID` or `TransferSyntaxUID`, an unreadable table, a masked value that is not a valid UID, and an original listed twice with different masked values. `--compression` normally gives every file a fresh `SOPInstanceUID`; a `SOPInstanceUID` masked or generated from its table is kept through compression instead. |
+| `--uid-lookup TAG=FILE` | Repeatable | — (no UIDs masked) | Mask one UID tag from its own lookup table, one table per tag: `--uid-lookup StudyInstanceUID=study_uids.csv --uid-lookup SeriesInstanceUID=series_uids.tsv`. TAG is a keyword or hex (`0020000D`, `(0020,000D)`). The table is CSV or TSV with a header row, then two columns — original UID, masked UID — read like `--lookup-table`. Only tags given a table are touched. A UID with **no row is blanked**, counted in the audit (`uids_blanked`), and the rest of the file processed as normal; it is never skipped for this. The exception is `SOPInstanceUID`: with no row it gets a **newly generated UID** (counted in `uids_generated`): random, so different in every file and every run, unless the **`DEID_UID_SECRET` environment variable** is set. Then the new UID is derived from the original UID and that key (HMAC-SHA512), so the same original gets the same new UID in every file and every run, and without the key it can be neither traced back nor checked against a guessed original. Keep the key out of any config file; preflight notes an unset key and warns on one under 32 characters, and the audit's `uids_generated_from_secret` says which happened. `SOPInstanceUID` takes the file meta's `MediaStorageSOPInstanceUID` with it; a file with no top-level `SOPInstanceUID` keeps its `MediaStorageSOPInstanceUID` as it is. **Top-level elements only** — a UID inside a sequence is not masked. Runs before the recipe, so a recipe `BLANK` of the same tag still wins; `--header-mode review` records what it would do and changes nothing. Preflight refuses a tag that is not a UID attribute, a type UID such as `SOPClassUID` or `TransferSyntaxUID`, an unreadable table, a masked value that is not a valid UID, and an original listed twice with different masked values. `--compression` normally gives every file a fresh `SOPInstanceUID`; a `SOPInstanceUID` masked or generated from its table is kept through compression instead. |
 
 #### Safety and discovery
 
@@ -555,6 +555,7 @@ Each file processed generates a log entry (JSONL):
   "uids_masked": {"StudyInstanceUID": 1},
   "uids_blanked": {},
   "uids_generated": {},
+  "uids_generated_from_secret": false,
   "uid_lookup_review": {},
   "id_resolution": {
     "rule": "header_matched",
@@ -580,6 +581,8 @@ boxes. It is a coverage gap, not a statistic.
 UIDs `--uid-lookup` replaced from a table, the ones it blanked because the
 tag's table had no row for them, and the `SOPInstanceUID`s that had no row and
 were given a newly generated UID instead — counts only, never a UID.
+`uids_generated_from_secret` is `true` when those generated UIDs were
+derived from `DEID_UID_SECRET`, and so repeat in every run; never the key.
 `uid_lookup_review` is filled under `--header-mode review` instead: `mask`,
 `generate`, `blank` or `absent` per tag, with nothing changed. `deid-lab
 report`'s summary totals the three counts per tag.

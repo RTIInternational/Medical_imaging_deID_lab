@@ -13,7 +13,6 @@ from typing import Mapping, Optional, Tuple
 import pydicom
 from pydicom.dataset import Dataset
 from pydicom.multival import MultiValue
-from pydicom.uid import generate_uid
 import numpy as np
 
 from deid_lab.types import (
@@ -57,7 +56,9 @@ from deid_lab.uid_lookup import (
     FILE_META_FOLLOWERS,
     GENERATED_WHEN_UNMATCHED,
     NO_UID_LOOKUP,
+    generated_uid,
     load_uid_tables,
+    read_uid_secret,
 )
 from deid_lab.utils.dicom_detection import has_dicom_magic
 
@@ -221,7 +222,10 @@ class DICOMProcessor:
                 Only tags given a table are touched; a value with no row in
                 its tag's table is **blanked** and counted, and the file is
                 processed as normal -- except ``SOPInstanceUID``, which gets
-                a freshly generated UID instead (counted as generated).
+                a newly generated UID instead (counted as generated): random,
+                or derived from the original when the ``DEID_UID_SECRET``
+                environment variable is set, read once here (see
+                :func:`deid_lab.uid_lookup.generated_uid`).
                 ``SOPInstanceUID`` takes the file meta's
                 ``MediaStorageSOPInstanceUID`` with it. **Top-level elements
                 only** -- a UID inside a sequence is not looked at. Runs
@@ -342,6 +346,9 @@ class DICOMProcessor:
             self.uid_lookup_tables = load_uid_tables(uid_lookup)
         for keyword, table in self.uid_lookup_tables.items():
             logger.info("✓ UID lookup: %d entries for %s", len(table), keyword)
+        # Read once, so one run uses one key. ⚠️ Never logged or audited:
+        # only whether it was set reaches the audit.
+        self._uid_secret = read_uid_secret()
 
         # --- Bounding-box rules (tag-based) --------------------------------
         if bounding_box_rules is not None:
@@ -944,11 +951,13 @@ class DICOMProcessor:
         is blanked, so no original value survives beside masked ones.
 
         **Except** ``SOPInstanceUID`` (:data:`GENERATED_WHEN_UNMATCHED`): a
-        value with no row gets a freshly generated UID instead, counted in
+        value with no row gets a newly generated UID instead, counted in
         ``audit.uids_generated`` (operator, 2026-12-02). An empty one cannot
         be written as a conformant Part 10 file -- pydicom refuses an empty
-        ``MediaStorageSOPInstanceUID``. The new UID differs per file, so one
-        unmatched original does not map to one new UID across files.
+        ``MediaStorageSOPInstanceUID``. With ``DEID_UID_SECRET`` set the new
+        UID is derived from the original, so it is the same in every file
+        and run, and ``audit.uids_generated_from_secret`` is True; unset, it
+        is random and differs per file.
 
         ``SOPInstanceUID`` takes ``MediaStorageSOPInstanceUID`` with it,
         masked or generated, or the file meta contradicts the dataset. A
@@ -986,8 +995,9 @@ class DICOMProcessor:
                 new_value = masked if isinstance(value, MultiValue) else masked[0]
                 counts = audit.uids_masked
             elif generate:
-                new_value = generate_uid()
+                new_value = generated_uid(str(value).strip(), self._uid_secret)
                 counts = audit.uids_generated
+                audit.uids_generated_from_secret = self._uid_secret is not None
                 logger.warning(
                     "%s: %s has no row in its UID lookup table, so a new UID "
                     "was generated; the rest of the file is processed as "

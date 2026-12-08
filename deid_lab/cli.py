@@ -311,7 +311,9 @@ def _shared_options(fn):
                            "0020000D. The table is CSV/TSV: original UID, "
                            "masked UID. A UID with no row is blanked (a "
                            "SOPInstanceUID gets a newly generated UID "
-                           "instead) and the file still processed. "
+                           "instead: random, or the same every run when the "
+                           "DEID_UID_SECRET environment variable holds a key) "
+                           "and the file still processed. "
                            "Top-level elements only; "
                            "runs before the recipe (default: no UIDs masked)"),
         click.option("--probe-magic/--no-probe-magic", default=True,

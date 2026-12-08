@@ -316,6 +316,17 @@ def _no_scan_csv_left_in_the_working_directory():
         f"in -- run the scan in tmp_path (monkeypatch.chdir, or pass --pii-output)")
 
 
+@pytest.fixture(autouse=True)
+def _no_uid_secret_from_the_shell(monkeypatch):
+    """Every test starts with ``DEID_UID_SECRET`` unset (2026-12-07).
+
+    A key exported in the shell that runs pytest would otherwise turn random
+    generated UIDs repeatable and change preflight rows 15 and 30. A test
+    that wants a key sets one with ``monkeypatch.setenv``.
+    """
+    monkeypatch.delenv("DEID_UID_SECRET", raising=False)
+
+
 @pytest.fixture
 def stub_ocr():
     return StubOCR()

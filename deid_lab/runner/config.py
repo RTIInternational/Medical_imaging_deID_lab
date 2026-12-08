@@ -41,7 +41,9 @@ from deid_lab.processors.header_gliner import check_header_tags
 from deid_lab.runner.discovery import path_is_excluded
 from deid_lab.types import (FillColor, FrameSampling, HeaderMode,
                             PixelMode, PixelScope)
-from deid_lab.uid_lookup import normalise_uid_lookup, uid_lookup_problems
+from deid_lab.uid_lookup import (UID_SECRET_ENV, UID_SECRET_MIN_LENGTH,
+                                  normalise_uid_lookup, read_uid_secret,
+                                  uid_lookup_problems)
 
 logger = logging.getLogger(__name__)
 
@@ -766,6 +768,47 @@ def _header_gliner_settings_take_effect(cfg: RunConfig):
     return found
 
 
+def _generated_uids_are_repeatable(cfg: RunConfig):
+    """Row 30. Where a generated ``SOPInstanceUID`` comes from (2026-12-07).
+
+    Only with a ``SOPInstanceUID`` table under ``header_mode=redact``, the
+    one case that generates a UID. ``DEID_UID_SECRET`` unset: a note that a
+    file with no row gets a random UID, different every run. Set but shorter
+    than :data:`~deid_lab.uid_lookup.UID_SECRET_MIN_LENGTH`: a warning, since
+    the derived UID is only as hard to work back from as the key is to guess.
+
+    ⚠️ Reports the key's length bound, never the key.
+    """
+    if ("SOPInstanceUID" not in cfg.uid_lookup
+            or cfg.header_mode is not HeaderMode.REDACT):
+        return []
+    secret = read_uid_secret()
+    if secret is None:
+        return [Finding(
+            "generated-uids-are-random", INFO,
+            f"{UID_SECRET_ENV} is not set, so a file whose SOPInstanceUID has "
+            f"no row in its uid_lookup table gets a random new UID: a "
+            f"different one in every run, and in every file sharing that "
+            f"original",
+            remedy=f"Set the {UID_SECRET_ENV} environment variable to a long "
+                   f"random key, kept outside the config, to derive the same "
+                   f"new UID from the same original every time.",
+        )]
+    if len(secret) < UID_SECRET_MIN_LENGTH:
+        return [Finding(
+            "uid-secret-is-short", WARN,
+            f"{UID_SECRET_ENV} is shorter than {UID_SECRET_MIN_LENGTH} "
+            f"characters. A generated SOPInstanceUID is derived from it, and "
+            f"anyone who can guess the key can check a guessed original UID "
+            f"against the new one",
+            remedy=f"Use a random key of {UID_SECRET_MIN_LENGTH} or more "
+                   f"characters, e.g. from python -c \"import secrets; "
+                   f"print(secrets.token_urlsafe(32))\". Changing it changes "
+                   f"every generated UID.",
+        )]
+    return []
+
+
 def _redacting_all_text_obscures_the_image(cfg: RunConfig):
     """Row 19 (7d-ii). ``redact`` + ``all_text`` blanks every text region.
 
@@ -1072,16 +1115,25 @@ def _compression_breaks_reproducibility_note(cfg: RunConfig):
 
     Not for a ``SOPInstanceUID`` masked from its ``uid_lookup`` table: the
     processor keeps that through compression, so those files compress the
-    same way every time. One with no row gets a generated UID, which does
-    differ per run.
+    same way every time. One with no row gets a generated UID, also kept,
+    which differs per run unless ``DEID_UID_SECRET`` is set (row 30) -- then
+    only a file with no top-level ``SOPInstanceUID`` at all is affected,
+    because ``compress()`` gives it one.
     """
     if cfg.compression and cfg.compression != "none":
         if "SOPInstanceUID" in cfg.uid_lookup:
-            detail = (
-                "for every file whose SOPInstanceUID has no row in its "
-                "uid_lookup table (it gets a generated UID). A file whose "
-                "SOPInstanceUID has a row keeps the masked UID through "
-                "compression and is reproducible.")
+            if read_uid_secret() is not None:
+                detail = (
+                    "only for a file with no top-level SOPInstanceUID, which "
+                    "compression gives one. With a SOPInstanceUID table and "
+                    f"{UID_SECRET_ENV} set, every other file is reproducible.")
+            else:
+                detail = (
+                    "for every file whose SOPInstanceUID has no row in its "
+                    "uid_lookup table (it gets a random generated UID; set "
+                    f"{UID_SECRET_ENV} to derive it repeatably). A file whose "
+                    "SOPInstanceUID has a row keeps the masked UID through "
+                    "compression and is reproducible.")
         else:
             detail = "for every file."
         return [Finding(
@@ -1141,4 +1193,5 @@ _CHECKS = (
     _header_gliner_add_tags_are_usable,             # 27 -- header_gliner_add_tags
     _header_gliner_skip_tags_are_usable,            # 28 -- header_gliner_skip_tags
     _header_gliner_settings_take_effect,            # 29 -- header_gliner
+    _generated_uids_are_repeatable,                 # 30 -- DEID_UID_SECRET
 )

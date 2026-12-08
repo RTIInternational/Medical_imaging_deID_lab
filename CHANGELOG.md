@@ -14,7 +14,7 @@ released yet.
 ### Added
 
 - **`RunConfig` — one configuration schema** behind the CLI, the notebook and
-  the Python API, with a `validate()` preflight returning twenty-nine checks as
+  the Python API, with a `validate()` preflight returning thirty checks as
   a report rather than raising. `--strict` refuses to start on an error.
 - **`DeidRunner`** — discovery, selection and processing as three steps.
 - **Four capability axes**: `--header-mode`, `--pixel-mode`, `--pixel-scope`
@@ -341,9 +341,15 @@ released yet.
   `uids_masked`), and the file processed as normal — never skipped. The
   exception is `SOPInstanceUID`: with no row it gets a newly generated UID
   (`pydicom.uid.generate_uid`), counted in `uids_generated`, because an empty
-  one cannot be written as a conformant file. ⚠️ The generated UID differs
-  per file, so the same unmatched original does not map to the same new UID
-  across files. `SOPInstanceUID` takes `MediaStorageSOPInstanceUID` with it,
+  one cannot be written as a conformant file. It is random by default, so
+  it differs per file and per run. With the `DEID_UID_SECRET` environment
+  variable set it is derived from the original UID and that key
+  (HMAC-SHA512) instead: the same original gets the same new UID in every
+  file and every run, and a compressed rerun is byte-identical. The key is
+  read once per processor and never written to a config, audit or log;
+  the audit's `uids_generated_from_secret` records whether it was used,
+  and preflight check 30 notes an unset key and warns on one under 32
+  characters. `SOPInstanceUID` takes `MediaStorageSOPInstanceUID` with it,
   masked or generated, and every file is saved the normal way; a file with
   no top-level `SOPInstanceUID` keeps its `MediaStorageSOPInstanceUID` as is.
   `--compression` keeps a `SOPInstanceUID` masked or generated from its

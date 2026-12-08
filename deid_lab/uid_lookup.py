@@ -15,11 +15,13 @@ What the processor does with them (``DICOMProcessor._apply_uid_lookup``):
   rest of the file is processed as normal. The operator: "it shouldn't occur,
   but if it does it shouldn't stop the processing of the file". The file is
   never skipped for it.
-* **Except** ``SOPInstanceUID``: a value with no row gets a freshly generated
-  UID (``pydicom.uid.generate_uid``), counted as generated rather than
-  blanked -- an empty one makes the file non-conformant, and pydicom refuses
-  to write it (operator, 2026-12-02). The new UID differs per file, so the
-  same unmatched original does not map to the same new UID across files.
+* **Except** ``SOPInstanceUID``: a value with no row gets a newly generated
+  UID, counted as generated rather than blanked -- an empty one makes the
+  file non-conformant, and pydicom refuses to write it (operator,
+  2026-12-02). See :func:`generated_uid` for where the new UID comes from:
+  random by default, or derived from the original and the
+  ``DEID_UID_SECRET`` environment variable, so it repeats across files and
+  runs.
 * Whatever happens to ``SOPInstanceUID`` happens to the file meta's
   ``MediaStorageSOPInstanceUID`` too, or the file contradicts itself.
 * **Top-level elements only.** A UID inside a sequence -- a referenced study,
@@ -41,11 +43,15 @@ than the tables do.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import os
 import re
 from types import MappingProxyType
 from typing import Dict, List, Mapping, Optional, Tuple
 
 from pydicom.datadict import dictionary_VR, keyword_for_tag, tag_for_keyword
+from pydicom.uid import generate_uid
 
 from deid_lab.ids import read_lookup_rows
 
@@ -54,6 +60,10 @@ __all__ = [
     "FILE_META_FOLLOWERS",
     "GENERATED_WHEN_UNMATCHED",
     "UID_MAX_LENGTH",
+    "UID_SECRET_ENV",
+    "UID_SECRET_MIN_LENGTH",
+    "read_uid_secret",
+    "generated_uid",
     "is_valid_uid",
     "normalise_uid_tag",
     "normalise_uid_lookup",
@@ -78,6 +88,17 @@ GENERATED_WHEN_UNMATCHED = frozenset({"SOPInstanceUID"})
 #: PS3.5 9.1: a UID is at most 64 characters.
 UID_MAX_LENGTH = 64
 
+#: The environment variable holding the key a generated ``SOPInstanceUID`` is
+#: derived from. Set, the same original UID gives the same new UID in every
+#: file and every run that uses the same value; unset or empty, a new UID is
+#: random. An environment variable rather than a setting, so the key is never
+#: written into a config file, an audit or a log (operator, 2026-12-07).
+UID_SECRET_ENV = "DEID_UID_SECRET"
+
+#: Below this many characters preflight warns (check 30): the derived UID is
+#: only as hard to work back from as the key is to guess.
+UID_SECRET_MIN_LENGTH = 32
+
 # Components of digits separated by dots; a component of more than one digit
 # may not start with 0; no empty component.
 _UID = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))*")
@@ -99,6 +120,37 @@ def is_valid_uid(value: str) -> bool:
     """Whether *value* is a syntactically valid DICOM UID."""
     return (isinstance(value, str) and 0 < len(value) <= UID_MAX_LENGTH
             and _UID.fullmatch(value) is not None)
+
+
+def read_uid_secret() -> Optional[bytes]:
+    """The ``DEID_UID_SECRET`` key as bytes, or ``None`` when unset or empty.
+
+    ⚠️ Never log, audit or print what this returns.
+    """
+    value = os.environ.get(UID_SECRET_ENV)
+    return value.encode("utf-8") if value else None
+
+
+def generated_uid(original: str, secret: Optional[bytes]) -> str:
+    """A new UID for an unmatched *original*.
+
+    With *secret* ``None``, a random one (``pydicom.uid.generate_uid()``), as
+    before 2026-12-07: the same original gets a different UID in every file
+    and every run.
+
+    With a *secret*, the UID is derived from ``HMAC-SHA512(secret,
+    original)``, formatted under pydicom's prefix by ``generate_uid``. The
+    same original and secret always give the same UID, so files sharing an
+    original instance UID still share one after masking, and a rerun writes
+    the same bytes. Without the secret, the new UID can be neither traced
+    back to the original nor checked against a guessed one -- which a plain
+    hash of the original would allow, UIDs being far from random.
+    """
+    if secret is None:
+        return generate_uid()
+    digest = hmac.new(secret, original.encode("utf-8"),
+                      hashlib.sha512).hexdigest()
+    return generate_uid(entropy_srcs=[digest])
 
 
 def normalise_uid_tag(tag) -> str:

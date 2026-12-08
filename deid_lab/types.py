@@ -367,6 +367,10 @@ class FileAuditLog:
     uids_masked: Dict[str, int] = field(default_factory=dict)
     uids_blanked: Dict[str, int] = field(default_factory=dict)
     uids_generated: Dict[str, int] = field(default_factory=dict)
+    #: Whether the UIDs counted in ``uids_generated`` were derived from the
+    #: ``DEID_UID_SECRET`` key -- the same in every run -- rather than random.
+    #: False when nothing was generated. Never the key itself.
+    uids_generated_from_secret: bool = False
     #: ``header_mode="review"`` only: what masking *would* do per tag with a
     #: table -- ``"mask"``, ``"generate"`` (no row, ``SOPInstanceUID``),
     #: ``"blank"`` (no row) or ``"absent"`` -- with the dataset left unchanged.

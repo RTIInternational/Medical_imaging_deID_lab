@@ -146,6 +146,8 @@ class AuditLogger:
             "uids_blanked": audit.uids_blanked,
             # Not in the table, so a new UID was generated (SOPInstanceUID).
             "uids_generated": audit.uids_generated,
+            # True: derived from DEID_UID_SECRET, repeatable; never the key.
+            "uids_generated_from_secret": audit.uids_generated_from_secret,
             "uid_lookup_review": audit.uid_lookup_review,
             # ⚠️ PHI when non-empty: original header values, recorded only
             # under header_mode=review. Empty on every ordinary run.

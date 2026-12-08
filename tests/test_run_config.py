@@ -616,6 +616,21 @@ class TestTheFifteenChecks:
             assert found.level == INFO
             assert "has a row keeps the masked UID" in found.message
             assert "for every file." not in found.message
+            assert "DEID_UID_SECRET" in found.message
+
+    def test_a_uid_secret_narrows_the_note_further(self, recipe, tmp_path,
+                                                   monkeypatch):
+        """With the key a generated SOPInstanceUID repeats too, so only a
+        file with no SOPInstanceUID at all -- compress() gives it one --
+        still differs between runs (2026-12-07)."""
+        monkeypatch.setenv("DEID_UID_SECRET", "k" * 40)
+        uids = tmp_path / "i.csv"
+        uids.write_text("original,masked\n1.2.3,2.25.1\n", encoding="utf-8")
+        report = config(recipe, compression="rle",
+                        uid_lookup={"SOPInstanceUID": str(uids)}).validate()
+        (found,) = only(report, "compression-is-not-reproducible")
+        assert "only for a file with no top-level SOPInstanceUID" in found.message
+        assert "k" * 40 not in found.message
 
     # ── row 16: not from the plan's table ─────────────────────────────────
     def test_in_place_blinding_without_identity_rows_is_a_warning(
