@@ -1188,8 +1188,7 @@ class DICOMProcessor:
                 "pixel data is left unchanged"
             )
             return False
-        dcm.PixelData = array.tobytes()
-        pixels.label_as_decoded(dcm)     # a YBR input decoded to RGB
+        pixels.write_pixels(dcm, array)   # 1-bit re-packed; YBR labelled RGB
         return True
 
     def _apply_tag_based_boxes(self, dcm: Dataset, audit: FileAuditLog) -> bool:
@@ -1282,8 +1281,7 @@ class DICOMProcessor:
                 )
                 return False
 
-            dcm.PixelData = final.tobytes()
-            pixels.label_as_decoded(dcm)     # a YBR input decoded to RGB
+            pixels.write_pixels(dcm, final)   # 1-bit re-packed; YBR labelled RGB
             audit.tag_based_boxes_drawn = audit_entries
 
             logger.info(

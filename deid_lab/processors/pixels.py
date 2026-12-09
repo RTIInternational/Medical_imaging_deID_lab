@@ -24,6 +24,7 @@ import logging
 
 import numpy as np
 from pydicom.dataset import Dataset
+from pydicom.pixels import pack_bits
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,8 @@ __all__ = [
     "DECODED_AS_RGB",
     "decoded_photometric",
     "label_as_decoded",
+    "encode_pixels",
+    "write_pixels",
 ]
 
 #: Colour encodings that pydicom 3's ``pixel_array`` hands back as **RGB**.
@@ -86,6 +89,39 @@ def label_as_decoded(dcm: Dataset) -> None:
         samples = 1
     if samples > 1:
         dcm.PlanarConfiguration = 0
+
+
+def _bits_allocated(dcm: Dataset) -> int:
+    try:
+        return int(dcm.get("BitsAllocated", 8) or 8)
+    except (TypeError, ValueError):
+        return 8
+
+
+def encode_pixels(dcm: Dataset, array: np.ndarray) -> bytes:
+    """``PixelData`` bytes for a decoded *array*, as the header describes them.
+
+    ``pixel_array`` unpacks 1-bit data (``BitsAllocated`` 1) to one byte per
+    pixel, so writing ``array.tobytes()`` back put eight times the data under
+    a header still saying one bit: pydicom then read the file as eight times
+    as many frames, and the run reported success (found 2026-12-08). Such an
+    array is packed again, frames contiguous, as PS3.5 8.1.1 stores them.
+    """
+    if _bits_allocated(dcm) == 1:
+        return pack_bits(np.asarray(array, dtype=np.uint8))
+    return array.tobytes()
+
+
+def write_pixels(dcm: Dataset, array: np.ndarray) -> None:
+    """Put a decoded *array* back into ``PixelData``, and label it as decoded.
+
+    The one way decoded pixels go back into a dataset -- every write-back
+    site calls this, so a rule about how they are stored (1-bit packing,
+    the YBR label) cannot reach some sites and miss others, which is how
+    bug #15's fix missed the processor.
+    """
+    dcm.PixelData = encode_pixels(dcm, array)
+    label_as_decoded(dcm)
 
 
 def apply_windowing(pixel_array: np.ndarray, window_center, window_width) -> np.ndarray:
@@ -311,8 +347,7 @@ def decompress_if_needed(dcm: Dataset, pixel_already_raw: bool = False):
         # Decompress pixel data by accessing pixel_array and reassigning as raw bytes
         try:
             pixel_array = safe_pixel_array(dcm)
-            dcm.PixelData = pixel_array.tobytes()
-            label_as_decoded(dcm)
+            write_pixels(dcm, pixel_array)
             dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
             logger.debug("Pixel data decompressed successfully")
         except Exception as e:

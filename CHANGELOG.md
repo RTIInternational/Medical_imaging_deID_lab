@@ -411,6 +411,14 @@ released yet.
 
 ### Fixed
 
+- **A redacted 1-bit image was written as eight times its frames.**
+  pydicom unpacks `BitsAllocated` 1 pixel data to a byte per pixel, and
+  every write-back stored those bytes under a header still saying one
+  bit, so a box or a redaction on a bit-packed image (a mask, a
+  segmentation) gave a file read back as eight times as many frames,
+  with nothing matching the source; the run reported success. Decoded
+  pixels now go back through one helper (`pixels.write_pixels`), which
+  packs 1-bit data again, frames contiguous, as PS3.5 stores them.
 - **Redacted colour ultrasound was written as a file nothing could read.**
   pydicom decodes `YBR_FULL_422` and `YBR_FULL` pixels (JPEG or not) to RGB,
   but every place a redacted or decompressed image was written back kept the
