@@ -12,7 +12,7 @@ from __future__ import annotations
 from click.testing import CliRunner
 
 from deid_lab import cli
-from deid_lab.audit.logger import (AuditLogger, ReportGenerator,
+from deid_lab.audit.logger import (AuditLogger, ReportGenerator, code_lines,
                                    empty_header_gliner_totals,
                                    summary_detail_lines)
 from deid_lab.types import FileAuditLog
@@ -111,7 +111,8 @@ class TestTheSummaryTotalsTheHeaderScan:
         summary = summary_of(tmp_path)
         assert summary["total_files"] == summary["successful_files"] == 1
         assert summary["uids_masked"] == {"StudyInstanceUID": 1}
-        assert set(summary) - {"header_gliner"} == {
+        # header_gliner is this file's; commits is test_code_version's.
+        assert set(summary) - {"header_gliner", "commits"} == {
             "runs", "total_files", "successful_files", "failed_files",
             "total_processing_time_sec", "avg_processing_time_sec",
             "total_tags_blanked", "total_tags_replaced", "total_tags_removed",
@@ -124,13 +125,17 @@ class TestTheSummaryTotalsTheHeaderScan:
 class TestThePrintedLines:
     def test_nothing_when_neither_feature_ran(self, tmp_path):
         write_run(tmp_path, {})
-        assert summary_detail_lines(summary_of(tmp_path)) == []
+        summary = summary_of(tmp_path)
+        # Only the Code line, which every report with records has.
+        assert summary_detail_lines(summary) == code_lines(summary)
+        assert len(code_lines(summary)) == 1
 
     def test_the_uid_totals_per_tag(self, tmp_path):
         write_run(tmp_path, {}, uids_masked={"StudyInstanceUID": 1},
                   uids_blanked={"SeriesInstanceUID": 1},
                   uids_generated={"SOPInstanceUID": 1})
-        lines = summary_detail_lines(summary_of(tmp_path))
+        summary = summary_of(tmp_path)
+        lines = summary_detail_lines(summary)[len(code_lines(summary)):]
         assert lines[0] == "UID lookup (values per tag)"
         assert [line.split() for line in lines[1:]] == [
             ["SOPInstanceUID", "masked", "0", "blanked", "0", "generated", "1"],

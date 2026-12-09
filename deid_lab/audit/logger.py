@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Iterator, List, Tuple
 import csv
 
+from deid_lab.code_version import code_version
 from deid_lab.types import FileAuditLog, JobMetadata
 from deid_lab.utils.run_stamp import new_run_id, run_id_of, stamped
 
@@ -159,6 +160,11 @@ class AuditLogger:
             "processing_time_sec": audit.processing_time_sec,
             "errors": audit.errors,
             "success": audit.success,
+            # The commit of deid_lab that wrote this record (None when it
+            # could not be found). On every line, not only in the job record:
+            # the job record is written when a run ends, so a run killed
+            # mid-batch leaves none.
+            "deid_lab_commit": code_version()["commit"],
         }
 
     @staticmethod
@@ -175,6 +181,8 @@ class AuditLogger:
             "processed_files": job.processed_files,
             "failed_files": job.failed_files,
             "errors": job.errors,
+            # {"commit", "source", "modified"}; never the repository URL.
+            "code_version": code_version(),
         }
 
 
@@ -260,16 +268,46 @@ def _by_count(counts: dict) -> str:
                      sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
+#: The ``commits`` key for records written before the commit was recorded.
+UNRECORDED = "unrecorded"
+
+
+def code_lines(summary: dict) -> List[str]:
+    """Which commit of deid_lab wrote the records *summary* covers.
+
+    One line when it was one commit; one line per commit, and a warning, when
+    the directory mixes runs of different code -- their totals are not one
+    result. Records written before the commit was recorded count as
+    ``unrecorded``. Nothing when there are no records.
+    """
+    commits = summary.get("commits") or {}
+    if not commits:
+        return []
+
+    def label(commit: str) -> str:
+        return commit if commit == UNRECORDED else commit[:7]
+
+    if len(commits) == 1:
+        (commit, n), = commits.items()
+        return [f"Code: commit {label(commit)} ({n:,} files)"]
+    ordered = sorted(commits.items(), key=lambda kv: (kv[0] == UNRECORDED, -kv[1], kv[0]))
+    width = max(len(label(commit)) for commit in commits)
+    lines = [f"Code: {len(commits)} commits -- these results come from different code"]
+    lines += [f"  {label(commit):<{width}}  {n:,} files" for commit, n in ordered]
+    return lines
+
+
 def summary_detail_lines(summary: dict) -> List[str]:
-    """The UID-lookup and header-scan totals of *summary*, as printable lines.
+    """The code, UID-lookup and header-scan lines of *summary*, printable.
 
     What ``deid-lab report`` and the notebook's report cell print below the
-    file counts. Each block appears only when its feature did something: UID
+    file counts: first which commit wrote the records (:func:`code_lines`),
+    then each block only when its feature did something: UID
     totals when any UID was masked, blanked or generated; the header scan
     when any file was scanned. Tag keywords, labels and counts -- never a UID
     or a header value.
     """
-    lines: List[str] = []
+    lines: List[str] = code_lines(summary)
     uid_tags = sorted(set(summary.get("uids_masked") or {})
                       | set(summary.get("uids_blanked") or {})
                       | set(summary.get("uids_generated") or {}))
@@ -431,6 +469,9 @@ class ReportGenerator:
             # tags, labels and counts. See empty_header_gliner_totals.
             "header_gliner": empty_header_gliner_totals(),
             "file_types": {},
+            # Files per deid_lab commit; UNRECORDED for records written
+            # before the commit was recorded, or when it could not be found.
+            "commits": {},
         }
 
         summary["runs"] = len(self.audit_files())
@@ -483,6 +524,8 @@ class ReportGenerator:
                 summary["file_types"][file_type] = (
                     summary["file_types"].get(file_type, 0) + 1
                 )
+                _count(summary["commits"],
+                       data.get("deid_lab_commit") or UNRECORDED, 1)
 
             if summary["total_files"] > 0:
                 summary["avg_processing_time_sec"] = (

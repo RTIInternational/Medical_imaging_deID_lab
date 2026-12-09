@@ -76,6 +76,13 @@ PDF packages above are ordinary runtime dependencies in `pyproject.toml`,
 so they install with everything else, from PyPI. Use plain `pip install`,
 which compiles every package as it installs (see the warnings below).
 
+⚠️ **Moving an existing environment to another commit needs
+`--force-reinstall --no-deps`.** The version number does not change between
+commits, so pip treats an installed `deid-lab` as already satisfied and keeps
+it — measured with pip 24.0 and 26.3, with or without `--upgrade`. Every run
+prints the commit it is running (see `deid_lab_commit` below), which is how
+to check.
+
 Then, in this order:
 
 1. **A dry run.** It opens and counts every PDF, prints the preflight
@@ -324,7 +331,16 @@ deid-lab report \
 | `--output FILE` | Path | **Yes** | Output CSV report path. |
 
 Besides the CSV it prints a summary over every run in the directory: files
-processed, succeeded and failed; then, when `--uid-lookup` changed any UID,
+processed, succeeded and failed; which commit of deid_lab wrote the records —
+one line, or one per commit with a warning when the directory mixes runs of
+different code (records from before the commit was recorded count as
+`unrecorded`):
+
+```text
+Code: commit 4148c2b (51 files)
+```
+
+then, when `--uid-lookup` changed any UID,
 the values masked, blanked and generated per tag; then, when `--header-gliner`
 ran on any file, the header scan's totals:
 
@@ -340,7 +356,8 @@ Header scan (GLiNER)
 
 Tag keywords, labels and counts only, never a UID or a header value. The
 same totals are in `ReportGenerator.generate_summary()` under
-`uids_masked` / `uids_blanked` / `uids_generated` and `header_gliner`.
+`uids_masked` / `uids_blanked` / `uids_generated` and `header_gliner`, and
+the files per commit under `commits`.
 
 ---
 
@@ -584,9 +601,21 @@ Each file processed generates a log entry (JSONL):
   },
   "processing_time_sec": 2.34,
   "errors": [],
-  "success": true
+  "success": true,
+  "deid_lab_commit": "4148c2b57795ff7afb14fa34c2ed36d77d684279"
 }
 ```
+
+`deid_lab_commit` is the commit of deid_lab that wrote the record: read from
+what pip recorded when it installed from git, or from the git checkout the
+package runs from; `null` when neither says. The job record
+(`<run>_job.json`) carries the same under `code_version`, with how it was
+found (`pip-vcs`, `git-checkout` or `unknown`) and, for a checkout, whether
+the package's files differ from that commit (`modified`). It is on every
+line because the job record is written when a run ends, so a run killed
+mid-batch leaves none. The run's first line prints it too:
+`DEID Lab v0.1.0 (commit 4148c2b)  —  mode: redact`. Never the repository
+URL, which can carry a token.
 
 ⚠️ **`detected_pii` holds the burned-in text the run exists to remove.** An
 audit directory is patient data. Do not place it inside the output directory
@@ -910,6 +939,7 @@ deid_lab/cli.py                      the terminal surface, and only a surface
 deid_lab/types.py                    enums and dataclasses shared by everything
 deid_lab/ids.py                      the seven-rule identity decision table
 deid_lab/findings.py                 one shape for every preflight finding
+deid_lab/code_version.py             which commit of deid_lab is running
 deid_lab/observer.py                 progress as events, not rendering
 deid_lab/logging_config.py           levels, handlers, third-party quieting
 

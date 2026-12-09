@@ -30,6 +30,7 @@ from deid_lab.pdf.config import PdfReviewConfig
 from deid_lab.pdf.progress import TqdmPdfObserver
 from deid_lab.runner import DeidRunner, RunConfig
 from deid_lab.audit.logger import ReportGenerator, summary_detail_lines
+from deid_lab.code_version import describe as describe_code_version
 from deid_lab.utils.run_stamp import new_run_id
 from deid_lab.types import FillColor, HeaderMode, PixelMode, PixelScope
 from deid_lab.uid_lookup import normalise_uid_tag
@@ -506,7 +507,7 @@ def _run_pipeline(mode: str, *, input_path, output, recipe, audit,
     # handed to DeidRunner rather than letting it mint its own, which is what
     # makes the audit's name match the log's.
     run_id = new_run_id()
-    click.echo(f"DEID Lab v{__version__}  —  mode: {mode}")
+    click.echo(f"DEID Lab v{__version__} ({describe_code_version()})  —  mode: {mode}")
     click.echo(f"Recipe : {recipe}")
     click.echo(f"Input  : {input_path}")
     if output:

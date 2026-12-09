@@ -42,6 +42,8 @@ FOREIGN_FLAGS = {
     "--no-deps", "--editable", "--channel", "--name", "--file",
     # pip's offline install of the PDF review's wheels (6-5)
     "--no-index", "--find-links",
+    # moving an installed environment to another commit (code_version)
+    "--force-reinstall",
 }
 
 

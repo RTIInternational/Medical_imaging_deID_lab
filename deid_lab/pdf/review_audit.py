@@ -63,6 +63,7 @@ from enum import Enum
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
 
 from deid_lab.audit.logger import AUDIT_NAME
+from deid_lab.code_version import code_version
 from deid_lab.pdf import memory
 from deid_lab.pdf.config import _GLINER_MODEL, PdfReviewConfig
 from deid_lab.pdf.facts import library_versions
@@ -146,7 +147,12 @@ def _versions() -> Dict[str, Any]:
     import deid_lab
 
     versions: Dict[str, Any] = {"python": platform.python_version(),
-                                "deid_lab": deid_lab.__version__}
+                                "deid_lab": deid_lab.__version__,
+                                # Recorded, deliberately NOT in the resume
+                                # fingerprint (config._result_versions): a
+                                # code update would otherwise refuse to
+                                # resume every unfinished review.
+                                "deid_lab_commit": code_version()["commit"]}
     versions.update(library_versions())
     for key, names in _PACKAGES:
         versions[key] = _distribution(names)

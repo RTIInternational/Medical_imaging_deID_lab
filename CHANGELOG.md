@@ -408,6 +408,22 @@ released yet.
   generated per tag, which the summary already held, and the header-scan
   totals, each block only when that feature did something. The configuration
   notebook's report cell prints the same. Tags, labels and counts only.
+- **Every run records which commit of deid_lab produced it.** The version
+  number is `0.1.0` throughout, so nothing a run wrote said which code wrote
+  it. `deid_lab/code_version.py` reads the commit pip recorded when it
+  installed from git (`direct_url.json`), or `HEAD` of the git checkout the
+  package runs from -- only when git tracks the package's own files there, so
+  an environment inside another repository is not described by it. Every
+  audit record gains `deid_lab_commit`; the job record gains `code_version`
+  (commit, how it was found, and whether a checkout's package files are
+  modified); the run banner prints it; the PDF review records it beside the
+  library versions but not in the resume fingerprint, so a code update does
+  not refuse to resume. `deid-lab report` and the notebook's report cell
+  print the commit, and list each with a warning when one directory mixes
+  runs of different code. The repository URL is never recorded. Found while
+  adding it: pip keeps an installed `deid-lab` whose version is unchanged, so
+  moving an environment to a new commit needs `--force-reinstall --no-deps`
+  (README).
 
 ### Fixed
 

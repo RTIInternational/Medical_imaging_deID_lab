@@ -43,7 +43,7 @@ RUN_START_KEYS = {"record", "config", "fingerprint", "fingerprint_items", "plan_
                   "threads", "memory_policy", "memory_estimate_bytes",
                   "memory_available_bytes", "page_limit", "dpi", "gliner_model", "census"}
 COMMON = {"record", "run_id", "time"}
-VERSION_KEYS = {"python", "deid_lab", "pypdfium2", "pdfium", "pypdf", "cryptography",
+VERSION_KEYS = {"python", "deid_lab", "deid_lab_commit", "pypdfium2", "pdfium", "pypdf", "cryptography",
                 "paddleocr", "paddle", "torch", "gliner", "transformers", "numpy", "opencv",
                 "opencv_distributions"}
 HEAVY = ("torch", "paddle", "paddleocr", "gliner", "transformers")
