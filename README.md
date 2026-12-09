@@ -231,7 +231,7 @@ deid-lab scan \
 | `--audit DIR` | Path | `{output}/audit` | No | Directory for JSONL audit logs. |
 | `--enable-ocr` / `--no-ocr` | Flag | `--enable-ocr` | No | Enable or disable OCR-based pixel scanning. |
 | `--use-gpu` / `--no-gpu` | Flag | `--no-gpu` | No | Use GPU for OCR inference. |
-| `--compression` | Choice | `none` | No | Output DICOM compression: `none`, `jpeg`, `jpeg2000`, `rle`. |
+| `--compression` | Choice | `none` | No | Output DICOM compression: `none`, `jpeg`, `jpeg2000`, `rle`. A file whose pixels are rewritten or compressed is written as Explicit VR Little Endian (or the chosen compression), a big-endian input included; a file left untouched keeps its transfer syntax. |
 | `--detect-all-text` / `--pii-only` | Flag | `--pii-only` | No | Log **all** OCR-detected text in CSV vs only PII matches. |
 | `--pii-output FILE` | Path | auto (scan) | No | CSV path for detected text/PII. Scan mode auto-generates if omitted. |
 | `--lookup-table FILE` | Path | — | No | TSV lookup table for PatientID/PatientName replacement. |
@@ -929,6 +929,7 @@ deid_lab/processors/dicom.py         DICOM de-identification
 deid_lab/processors/nifti.py         NIfTI/BIDS de-identification
 deid_lab/processors/frames.py        which frames to examine
 deid_lab/processors/pixels.py        pixel decode and encode
+deid_lab/processors/byte_order.py    big-endian input to little endian
 deid_lab/processors/compression.py   output codecs, and the encode lock
 deid_lab/processors/detections.py    one shape for detection records
 deid_lab/processors/header_gliner.py GLiNER over the header's free text

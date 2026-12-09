@@ -411,6 +411,19 @@ released yet.
 
 ### Fixed
 
+- **Big-endian input could not be redacted or compressed.** A file in
+  Explicit VR Big Endian (retired, still found in older archives) failed
+  whenever its pixels were changed or `--compression` was set: the output
+  is written little endian, and pydicom will not convert byte order on
+  save. Every big-endian file in pydicom's own test data failed (8-, 16-,
+  32- and 1-bit). Had the save gone through, compression would have read
+  16- and 32-bit pixels byte-swapped. Such a file is now converted first
+  (`processors/byte_order.py`): pixels are decoded with the byte order they
+  were read with and written little endian, and values held as raw bytes
+  -- OW, OL, OF, OD and OV: overlays, lookup tables, float data, an icon
+  image, inside sequences too -- are byte-swapped. UN values, whose type is
+  unknown, are kept as read, counted and logged. A file left untouched is
+  still written big endian, exactly as read.
 - **A redacted 1-bit image was written as eight times its frames.**
   pydicom unpacks `BitsAllocated` 1 pixel data to a byte per pixel, and
   every write-back stored those bytes under a header still saying one

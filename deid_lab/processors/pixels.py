@@ -26,6 +26,8 @@ import numpy as np
 from pydicom.dataset import Dataset
 from pydicom.pixels import pack_bits
 
+from deid_lab.processors import byte_order
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -106,9 +108,16 @@ def encode_pixels(dcm: Dataset, array: np.ndarray) -> bytes:
     a header still saying one bit: pydicom then read the file as eight times
     as many frames, and the run reported success (found 2026-12-08). Such an
     array is packed again, frames contiguous, as PS3.5 8.1.1 stores them.
+
+    Always **little endian**: a big-endian input decodes to a big-endian
+    array (``>i2``), and every dataset decoded pixels are written into is
+    little endian by then -- :func:`write_pixels` converts it first.
     """
     if _bits_allocated(dcm) == 1:
         return pack_bits(np.asarray(array, dtype=np.uint8))
+    array = np.asarray(array)
+    if array.dtype.itemsize > 1:
+        array = array.astype(array.dtype.newbyteorder("<"), copy=False)
     return array.tobytes()
 
 
@@ -119,7 +128,13 @@ def write_pixels(dcm: Dataset, array: np.ndarray) -> None:
     site calls this, so a rule about how they are stored (1-bit packing,
     the YBR label) cannot reach some sites and miss others, which is how
     bug #15's fix missed the processor.
+
+    A big-endian dataset is converted to Explicit VR Little Endian first
+    (:func:`~deid_lab.processors.byte_order.to_little_endian`): a rewritten
+    file is written little endian, and pydicom will not convert byte order
+    on save. *array* must already be decoded -- this replaces ``PixelData``.
     """
+    byte_order.to_little_endian(dcm)
     dcm.PixelData = encode_pixels(dcm, array)
     label_as_decoded(dcm)
 
@@ -352,8 +367,18 @@ def decompress_if_needed(dcm: Dataset, pixel_already_raw: bool = False):
             logger.debug("Pixel data decompressed successfully")
         except Exception as e:
             logger.warning(f"Failed to decompress pixel data: {e}. Leaving as-is.")
+    elif byte_order.is_big_endian(dcm):
+        # Compression of an untouched big-endian file: decode with the byte
+        # order it was read with, then convert. Relabelling alone would have
+        # read 16- and 32-bit pixels byte-swapped, had pydicom saved it.
+        array = safe_pixel_array(dcm) if has_pixel_data(dcm) else None
+        byte_order.to_little_endian(dcm)
+        if array is not None:
+            write_pixels(dcm, array)
     else:
-        # Already uncompressed — just ensure consistent transfer syntax
+        # Already uncompressed — just ensure consistent transfer syntax.
+        # A big-endian file whose pixels were written back was converted
+        # then (write_pixels), so it is little endian here.
         dcm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
 
 
